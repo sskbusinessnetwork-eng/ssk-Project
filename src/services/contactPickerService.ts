@@ -16,13 +16,6 @@ export type ContactPickerUnavailableReason =
   | 'permission_denied'
   | 'blocked';
 
-export type NativeBridgeType =
-  | 'capacitor'
-  | 'cordova'
-  | 'android-js'
-  | 'react-native'
-  | 'flutter';
-
 export interface ContactPickerRuntimeInfo {
   isInIframe: boolean;
   isSecureContext: boolean;
@@ -30,8 +23,6 @@ export interface ContactPickerRuntimeInfo {
   isAndroid: boolean;
   isIOS: boolean;
   isWebView: boolean;
-  hasNativeBridge: boolean;
-  nativeBridgeType: NativeBridgeType | null;
   hasWebContactPicker: boolean;
 }
 
@@ -41,16 +32,33 @@ export interface ContactPickerEnvironment {
 }
 
 export type ContactResolutionResult =
-  | { status: 'selected'; contact: PickedContact; source: 'native' | 'web' }
-  | { status: 'multiple_numbers'; name: string; phones: string[]; source: 'native' | 'web' }
-  | { status: 'no_phone'; name?: string; source: 'native' | 'web' }
-  | { status: 'cancelled'; source: 'native' | 'web' }
+  | { status: 'selected'; contact: PickedContact; source: 'web' }
+  | { status: 'multiple_numbers'; name: string; phones: string[]; source: 'web' }
+  | { status: 'no_phone'; name?: string; source: 'web' }
+  | { status: 'cancelled'; source: 'web' }
   | {
       status: 'unavailable';
       reason: ContactPickerUnavailableReason;
       errorName?: string;
       runtime: ContactPickerRuntimeInfo;
     };
+
+function logContactPickerDiag(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  details?: Record<string, unknown>
+): void {
+  if (typeof console === 'undefined') return;
+  const logger =
+    level === 'error'
+      ? console.error
+      : level === 'warn'
+        ? console.warn
+        : console.info;
+  if (typeof logger === 'function') {
+    logger(`[ContactPicker] ${event}`, details ?? {});
+  }
+}
 
 function unescapeVCardValue(value: string): string {
   return value
@@ -189,35 +197,6 @@ export function extractRawPhoneValue(rawTelItem: any): string {
   return String(rawTelItem).trim();
 }
 
-const ANDROID_JS_BRIDGE_KEYS = [
-  'AndroidContactPicker',
-  'SSKAndroidBridge',
-  'NativeContactPicker',
-  'Android'
-] as const;
-
-const ANDROID_JS_METHODS = [
-  'pickContact',
-  'selectContact',
-  'openContactPicker',
-  'openPhonebook'
-] as const;
-
-function getAndroidJsBridge(win: any): { bridge: any; methodName: string } | null {
-  if (!win || typeof win !== 'object') return null;
-  for (const key of ANDROID_JS_BRIDGE_KEYS) {
-    const candidate = win[key];
-    if (candidate && typeof candidate === 'object') {
-      for (const methodName of ANDROID_JS_METHODS) {
-        if (typeof candidate[methodName] === 'function') {
-          return { bridge: candidate, methodName };
-        }
-      }
-    }
-  }
-  return null;
-}
-
 export function detectContactPickerRuntime(env?: ContactPickerEnvironment): ContactPickerRuntimeInfo {
   const win = env?.windowObj ?? (typeof window !== 'undefined' ? (window as any) : undefined);
   const nav = env?.navigatorObj ?? (typeof navigator !== 'undefined' ? (navigator as any) : undefined);
@@ -234,27 +213,17 @@ export function detectContactPickerRuntime(env?: ContactPickerEnvironment): Cont
   const isSecureContext = Boolean(win ? win.isSecureContext ?? true : true);
   const userAgent = String(nav?.userAgent || '');
   const isAndroid = /Android/i.test(userAgent);
-  const isIOS = /iPad|iPhone|iPod/i.test(userAgent) || (userAgent.includes('Macintosh') && Number(nav?.maxTouchPoints || 0) > 1);
+  const isIOS =
+    /iPad|iPhone|iPod/i.test(userAgent) ||
+    (userAgent.includes('Macintosh') && Number(nav?.maxTouchPoints || 0) > 1);
 
-  let nativeBridgeType: NativeBridgeType | null = null;
-  if (win?.Capacitor?.Plugins?.Contacts && typeof win.Capacitor.Plugins.Contacts.pickContact === 'function') {
-    nativeBridgeType = 'capacitor';
-  } else if (nav?.contacts && typeof nav.contacts.pickContact === 'function') {
-    nativeBridgeType = 'cordova';
-  } else if (getAndroidJsBridge(win)) {
-    nativeBridgeType = 'android-js';
-  } else if (win?.ReactNativeWebView && typeof win.ReactNativeWebView.postMessage === 'function') {
-    nativeBridgeType = 'react-native';
-  } else if (win?.flutter_inappwebview && typeof win.flutter_inappwebview.callHandler === 'function') {
-    nativeBridgeType = 'flutter';
-  }
-
-  const hasWebViewToken =
+  const isWebView =
     /; wv\)/i.test(userAgent) ||
     /\bwv\b/i.test(userAgent) ||
-    /FBAN|FBAV|Instagram|Line\/|MicroMessenger|MiuiBrowser.*wv|HeyTapBrowser.*wv|VivoBrowser.*wv/i.test(userAgent);
+    /FBAN|FBAV|Instagram|Line\/|MicroMessenger|MiuiBrowser.*wv|HeyTapBrowser.*wv|VivoBrowser.*wv/i.test(
+      userAgent
+    );
 
-  const isWebView = Boolean(hasWebViewToken || nativeBridgeType);
   const hasWebContactPicker = Boolean(
     nav && 'contacts' in nav && nav.contacts && typeof nav.contacts.select === 'function'
   );
@@ -266,364 +235,7 @@ export function detectContactPickerRuntime(env?: ContactPickerEnvironment): Cont
     isAndroid,
     isIOS,
     isWebView,
-    hasNativeBridge: nativeBridgeType !== null,
-    nativeBridgeType,
     hasWebContactPicker
-  };
-}
-
-export interface NormalizedNativePayload {
-  status: 'picked' | 'cancelled' | 'permission_denied' | 'no_phone' | 'error';
-  name?: string;
-  phones: string[];
-  errorName?: string;
-}
-
-export function normalizeNativeContactPayload(rawPayload: any): NormalizedNativePayload {
-  if (rawPayload === null || rawPayload === undefined || rawPayload === '') {
-    return { status: 'cancelled', phones: [] };
-  }
-
-  let payload = rawPayload;
-  if (typeof payload === 'string') {
-    const trimmed = payload.trim();
-    if (!trimmed) return { status: 'cancelled', phones: [] };
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      try {
-        payload = JSON.parse(trimmed);
-      } catch {
-        const directPhone = normalizePickedPhoneNumber(trimmed);
-        return directPhone
-          ? { status: 'picked', phones: [directPhone] }
-          : { status: 'error', phones: [], errorName: 'InvalidPayload' };
-      }
-    } else {
-      if (/^(cancel|cancelled|canceled|abort|aborted)$/i.test(trimmed)) {
-        return { status: 'cancelled', phones: [] };
-      }
-      if (/permission|denied|not_allowed/i.test(trimmed)) {
-        return { status: 'permission_denied', phones: [], errorName: 'PermissionDenied' };
-      }
-      const directPhone = normalizePickedPhoneNumber(trimmed);
-      return directPhone
-        ? { status: 'picked', phones: [directPhone] }
-        : { status: 'error', phones: [], errorName: 'InvalidPayload' };
-    }
-  }
-
-  if (Array.isArray(payload)) {
-    if (payload.length === 0) return { status: 'cancelled', phones: [] };
-    payload = payload[0];
-  }
-
-  if (typeof payload !== 'object' || payload === null) {
-    return { status: 'error', phones: [], errorName: 'InvalidPayload' };
-  }
-
-  // Handle wrapped responses { contact: {...} } or { data: {...} } or { contacts: [...] }
-  if (payload.cancelled === true || payload.canceled === true || String(payload.status || '').toLowerCase() === 'cancelled' || String(payload.status || '').toLowerCase() === 'canceled') {
-    return { status: 'cancelled', phones: [] };
-  }
-
-  const errorCode = String(payload.error || payload.errorCode || payload.code || payload.reason || '').toLowerCase();
-  if (
-    payload.denied === true ||
-    payload.permissionDenied === true ||
-    String(payload.status || '').toLowerCase() === 'permission_denied' ||
-    errorCode.includes('permission') ||
-    errorCode.includes('denied') ||
-    errorCode === 'not_allowed'
-  ) {
-    return { status: 'permission_denied', phones: [], errorName: 'PermissionDenied' };
-  }
-
-  if (errorCode.includes('cancel') || errorCode.includes('abort')) {
-    return { status: 'cancelled', phones: [] };
-  }
-
-  if (payload.error && !payload.phone && !payload.phones && !payload.phoneNumbers && !payload.tel && !payload.contact && !payload.contacts && !payload.data) {
-    return { status: 'error', phones: [], errorName: String(payload.error) };
-  }
-
-  const target =
-    payload.contact ||
-    (Array.isArray(payload.contacts) && payload.contacts[0]) ||
-    payload.data ||
-    payload;
-
-  const rawName =
-    (typeof target?.name === 'string' && target.name) ||
-    (typeof target?.name?.display === 'string' && target.name.display) ||
-    (typeof target?.name?.formatted === 'string' && target.name.formatted) ||
-    (Array.isArray(target?.name) && target.name[0]) ||
-    target?.displayName ||
-    target?.fullName ||
-    '';
-  const name = rawName ? String(rawName).trim() : undefined;
-
-  const rawCandidates: any[] = [];
-  if (Array.isArray(target?.phones)) rawCandidates.push(...target.phones);
-  if (Array.isArray(target?.phoneNumbers)) rawCandidates.push(...target.phoneNumbers);
-  if (Array.isArray(target?.tel)) rawCandidates.push(...target.tel);
-  if (target?.phone) rawCandidates.push(target.phone);
-  if (target?.phoneNumber) rawCandidates.push(target.phoneNumber);
-  if (target?.number) rawCandidates.push(target.number);
-  if (target?.mobile) rawCandidates.push(target.mobile);
-
-  const phones = dedupePhoneNumbers(rawCandidates.map(extractRawPhoneValue));
-
-  if (phones.length === 0) {
-    return { status: 'no_phone', name, phones: [] };
-  }
-
-  return { status: 'picked', name, phones };
-}
-
-function classifyNativeError(err: any): 'cancelled' | 'permission_denied' | 'unsupported' | 'blocked' {
-  const name = String(err?.name || '');
-  const code = String(err?.code || '');
-  const msg = String(err?.message || err || '').toLowerCase();
-
-  if (name === 'AbortError' || code === '6' || msg.includes('cancel') || msg.includes('abort') || msg.includes('user dismissed')) {
-    return 'cancelled';
-  }
-  if (
-    name === 'NotAllowedError' ||
-    code === '20' ||
-    msg.includes('permission') ||
-    msg.includes('denied') ||
-    msg.includes('read_contacts')
-  ) {
-    return 'permission_denied';
-  }
-  if (msg.includes('unimplemented') || msg.includes('not implemented') || msg.includes('unavailable')) {
-    return 'unsupported';
-  }
-  return 'blocked';
-}
-
-async function waitForNativeAsyncCallback(
-  win: any,
-  trigger: () => any,
-  timeoutMs = 60000
-): Promise<any> {
-  return new Promise((resolve, reject) => {
-    if (!win) {
-      reject(new Error('Window unavailable'));
-      return;
-    }
-
-    let settled = false;
-    const prevReceiver = win.__sskReceiveNativeContact;
-    const prevAltReceiver = win.__receiveNativeContact;
-
-    const cleanup = () => {
-      if (timer) clearTimeout(timer);
-      if (prevReceiver === undefined) {
-        delete win.__sskReceiveNativeContact;
-      } else {
-        win.__sskReceiveNativeContact = prevReceiver;
-      }
-      if (prevAltReceiver === undefined) {
-        delete win.__receiveNativeContact;
-      } else {
-        win.__receiveNativeContact = prevAltReceiver;
-      }
-      if (typeof win.removeEventListener === 'function') {
-        win.removeEventListener('ssk-native-contact', handleCustomEvent);
-        win.removeEventListener('message', handlePostMessage);
-      }
-    };
-
-    const finish = (value: any) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-
-    const fail = (err: any) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
-    const handleCustomEvent = (event: any) => {
-      finish(event?.detail);
-    };
-
-    const handlePostMessage = (event: any) => {
-      const data = event?.data;
-      if (!data) return;
-      let parsed = data;
-      if (typeof data === 'string' && data.trim().startsWith('{')) {
-        try {
-          parsed = JSON.parse(data);
-        } catch {
-          return;
-        }
-      }
-      if (
-        typeof parsed === 'object' &&
-        (parsed.type === 'SSK_NATIVE_CONTACT' ||
-          parsed.type === 'NATIVE_CONTACT_SELECTED' ||
-          parsed.type === 'CONTACT_PICKED' ||
-          parsed.type === 'CONTACT_PICK_CANCELLED' ||
-          parsed.type === 'CONTACT_PICK_ERROR')
-      ) {
-        finish(parsed);
-      }
-    };
-
-    const timer = setTimeout(() => {
-      fail(Object.assign(new Error('Native contact picker timed out'), { name: 'TimeoutError' }));
-    }, timeoutMs);
-
-    win.__sskReceiveNativeContact = (data: any) => finish(data);
-    win.__receiveNativeContact = (data: any) => finish(data);
-
-    if (typeof win.addEventListener === 'function') {
-      win.addEventListener('ssk-native-contact', handleCustomEvent);
-      win.addEventListener('message', handlePostMessage);
-    }
-
-    try {
-      const result = trigger();
-      if (result !== undefined) {
-        if (result !== null && typeof result.then === 'function') {
-          result.then(finish, fail);
-        } else {
-          finish(result);
-        }
-      }
-    } catch (err) {
-      fail(err);
-    }
-  });
-}
-
-async function tryNativeAndroidBridge(
-  runtime: ContactPickerRuntimeInfo,
-  env?: ContactPickerEnvironment,
-  nativeTimeoutMs = 120000
-): Promise<ContactResolutionResult | null> {
-  const win = env?.windowObj ?? (typeof window !== 'undefined' ? (window as any) : undefined);
-  const nav = env?.navigatorObj ?? (typeof navigator !== 'undefined' ? (navigator as any) : undefined);
-
-  if (!runtime.hasNativeBridge) return null;
-
-  let rawResponse: any;
-
-  try {
-    if (runtime.nativeBridgeType === 'capacitor') {
-      const plugin = win.Capacitor.Plugins.Contacts;
-      if (typeof plugin.requestPermissions === 'function') {
-        const perm = await plugin.requestPermissions();
-        if (perm?.contacts === 'denied') {
-          return {
-            status: 'unavailable',
-            reason: 'permission_denied',
-            errorName: 'PermissionDenied',
-            runtime
-          };
-        }
-      }
-      rawResponse = await plugin.pickContact({
-        projection: { name: true, phones: true }
-      });
-    } else if (runtime.nativeBridgeType === 'cordova') {
-      rawResponse = await new Promise((resolve, reject) => {
-        nav.contacts.pickContact(
-          (contact: any) => resolve(contact),
-          (err: any) => reject(err)
-        );
-      });
-    } else if (runtime.nativeBridgeType === 'android-js') {
-      const found = getAndroidJsBridge(win);
-      if (!found) return null;
-      // Supports sync return values, Promises, or void methods calling back asynchronously
-      rawResponse = await waitForNativeAsyncCallback(
-        win,
-        () => found.bridge[found.methodName](),
-        nativeTimeoutMs
-      );
-    } else if (runtime.nativeBridgeType === 'react-native') {
-      rawResponse = await waitForNativeAsyncCallback(
-        win,
-        () => {
-          win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'PICK_CONTACT' }));
-          return undefined;
-        },
-        nativeTimeoutMs
-      );
-    } else if (runtime.nativeBridgeType === 'flutter') {
-      rawResponse = await win.flutter_inappwebview.callHandler('pickContact');
-    } else {
-      return null;
-    }
-  } catch (err: any) {
-    const classified = classifyNativeError(err);
-    if (classified === 'cancelled') {
-      return { status: 'cancelled', source: 'native' };
-    }
-    if (classified === 'permission_denied') {
-      return {
-        status: 'unavailable',
-        reason: 'permission_denied',
-        errorName: err?.name || 'PermissionDenied',
-        runtime
-      };
-    }
-    if (classified === 'unsupported') {
-      // Fall through to web Contact Picker API if bridge reported unavailable
-      return null;
-    }
-    return {
-      status: 'unavailable',
-      reason: 'blocked',
-      errorName: err?.name || 'NativeBridgeError',
-      runtime
-    };
-  }
-
-  const normalized = normalizeNativeContactPayload(rawResponse);
-  if (normalized.status === 'cancelled') {
-    return { status: 'cancelled', source: 'native' };
-  }
-  if (normalized.status === 'permission_denied') {
-    return {
-      status: 'unavailable',
-      reason: 'permission_denied',
-      errorName: normalized.errorName || 'PermissionDenied',
-      runtime
-    };
-  }
-  if (normalized.status === 'no_phone') {
-    return { status: 'no_phone', name: normalized.name, source: 'native' };
-  }
-  if (normalized.status === 'error') {
-    return {
-      status: 'unavailable',
-      reason: 'blocked',
-      errorName: normalized.errorName || 'NativePayloadError',
-      runtime
-    };
-  }
-
-  if (normalized.phones.length === 1) {
-    return {
-      status: 'selected',
-      contact: { phone: normalized.phones[0], name: normalized.name },
-      source: 'native'
-    };
-  }
-
-  return {
-    status: 'multiple_numbers',
-    name: normalized.name || 'Contact',
-    phones: normalized.phones,
-    source: 'native'
   };
 }
 
@@ -665,9 +277,18 @@ export function primeContactPickerCapabilities(
       if (normalized) {
         cachedWebContactProperties = normalized;
       }
+      logContactPickerDiag('info', 'supported_properties', {
+        properties: normalized
+      });
       return normalized;
     })
-    .catch(() => null);
+    .catch((err: any) => {
+      logContactPickerDiag('warn', 'supported_properties_error', {
+        errorName: err?.name || undefined,
+        errorMessage: err?.message || String(err)
+      });
+      return null;
+    });
 
   if (!env) {
     cachedPropertiesPromise = lookupPromise;
@@ -676,29 +297,53 @@ export function primeContactPickerCapabilities(
 }
 
 /**
- * Executes the cross-device contact picker priority chain:
- * 1. Native Android / Hybrid WebView bridge (Capacitor, Cordova, Android @JavascriptInterface, RN, Flutter)
- * 2. Browser Contact Picker API (`navigator.contacts.select`) with synchronous activation & capability negotiation
- * 3. Returns typed `'unavailable'` reason so UI guides manual number entry without cloud/external redirects
+ * Web-only native device contact picker using the standard Web Contact Picker API:
+ *   navigator.contacts.select(['name', 'tel'], { multiple: false })
+ *
+ * - Runs synchronously inside the user's click gesture (zero prior awaits/delays).
+ * - Web-only implementation using standard browser APIs only.
+ * - Never redirects to Google Contacts or any cloud phonebook.
+ * - Never uploads or stores the user's contact list.
  */
 export async function resolveContactSelection(options?: {
   env?: ContactPickerEnvironment;
-  nativeTimeoutMs?: number;
 }): Promise<ContactResolutionResult> {
   const env = options?.env;
   const nav = env?.navigatorObj ?? (typeof navigator !== 'undefined' ? (navigator as any) : undefined);
   const runtime = detectContactPickerRuntime(env);
 
-  // Priority 1: Native Android / WebView Bridge
-  if (runtime.hasNativeBridge) {
-    const nativeResult = await tryNativeAndroidBridge(runtime, env, options?.nativeTimeoutMs);
-    if (nativeResult) {
-      return nativeResult;
-    }
+  logContactPickerDiag('info', 'resolve_start', {
+    isAndroid: runtime.isAndroid,
+    isIOS: runtime.isIOS,
+    isWebView: runtime.isWebView,
+    isInIframe: runtime.isInIframe,
+    isSecureContext: runtime.isSecureContext,
+    hasWebContactPicker: runtime.hasWebContactPicker,
+    cachedProperties: cachedWebContactProperties,
+    userAgent: runtime.userAgent
+  });
+
+  // Web Contact Picker API is explicitly forbidden inside embedded iframes (e.g., AI Studio preview iframe)
+  if (runtime.isInIframe) {
+    logContactPickerDiag('warn', 'iframe_blocked', {
+      hasWebContactPicker: runtime.hasWebContactPicker,
+      isAndroid: runtime.isAndroid,
+      isIOS: runtime.isIOS
+    });
+    return {
+      status: 'unavailable',
+      reason: 'iframe_blocked',
+      runtime
+    };
   }
 
-  // Priority 2: Browser Contact Picker API (Android Chrome/Edge/Samsung Internet/iOS Safari flag on top-level HTTPS)
   if (!runtime.hasWebContactPicker) {
+    logContactPickerDiag('warn', 'web_api_unavailable', {
+      reason: 'unsupported',
+      isAndroid: runtime.isAndroid,
+      isIOS: runtime.isIOS,
+      isWebView: runtime.isWebView
+    });
     return {
       status: 'unavailable',
       reason: 'unsupported',
@@ -708,6 +353,10 @@ export async function resolveContactSelection(options?: {
 
   // Explicit HTTPS secure-context check before invoking Contact Picker API
   if (!runtime.isSecureContext) {
+    logContactPickerDiag('warn', 'insecure_context_blocked', {
+      reason: 'blocked',
+      errorName: 'SecurityError'
+    });
     return {
       status: 'unavailable',
       reason: 'blocked',
@@ -719,6 +368,9 @@ export async function resolveContactSelection(options?: {
   // Read cached properties synchronously (never await before select() to preserve user activation)
   const knownProps = cachedWebContactProperties;
   if (knownProps && !knownProps.includes('tel')) {
+    logContactPickerDiag('warn', 'tel_property_unsupported', {
+      cachedProperties: knownProps
+    });
     return {
       status: 'unavailable',
       reason: 'unsupported',
@@ -729,27 +381,46 @@ export async function resolveContactSelection(options?: {
     knownProps && !knownProps.includes('name') ? ['tel'] : ['name', 'tel'];
 
   try {
-    // Call select() immediately with zero prior awaits to preserve transient user activation
+    // Call navigator.contacts.select() synchronously with zero prior awaits
+    logContactPickerDiag('info', 'web_select_called', {
+      props: initialProps,
+      multiple: false
+    });
     let contacts: any[] | null = null;
     try {
       contacts = await nav.contacts.select(initialProps, { multiple: false });
     } catch (propErr: any) {
       const errName = String(propErr?.name || '');
+      logContactPickerDiag('warn', 'web_select_initial_error', {
+        props: initialProps,
+        errorName: errName || undefined,
+        errorMessage: propErr?.message || String(propErr)
+      });
       const canRetryTelOnly =
         errName === 'TypeError' || errName === 'NotSupportedError' || errName === 'InvalidAccessError';
 
       if (canRetryTelOnly) {
         if (initialProps.includes('name')) {
           try {
+            logContactPickerDiag('info', 'web_select_retry', {
+              props: ['tel'],
+              multiple: false
+            });
             contacts = await nav.contacts.select(['tel'], { multiple: false });
           } catch (telErr: any) {
             if (String(telErr?.name || '') === 'TypeError') {
+              logContactPickerDiag('info', 'web_select_retry_no_options', {
+                props: ['tel']
+              });
               contacts = await nav.contacts.select(['tel']);
             } else {
               throw telErr;
             }
           }
         } else if (errName === 'TypeError') {
+          logContactPickerDiag('info', 'web_select_retry_no_options', {
+            props: ['tel']
+          });
           contacts = await nav.contacts.select(['tel']);
         } else {
           throw propErr;
@@ -761,6 +432,7 @@ export async function resolveContactSelection(options?: {
 
     const contactList = Array.isArray(contacts) ? contacts : contacts ? [contacts] : [];
     if (contactList.length === 0) {
+      logContactPickerDiag('info', 'web_select_result', { status: 'cancelled', contactCount: 0 });
       return { status: 'cancelled', source: 'web' };
     }
 
@@ -781,10 +453,20 @@ export async function resolveContactSelection(options?: {
     const phones = dedupePhoneNumbers(telList.map(extractRawPhoneValue));
 
     if (phones.length === 0) {
+      logContactPickerDiag('info', 'web_select_result', {
+        status: 'no_phone',
+        contactCount: contactList.length,
+        hasName: Boolean(rawName)
+      });
       return { status: 'no_phone', name: rawName, source: 'web' };
     }
 
     if (phones.length === 1) {
+      logContactPickerDiag('info', 'web_select_result', {
+        status: 'selected',
+        phoneCount: 1,
+        hasName: Boolean(rawName)
+      });
       return {
         status: 'selected',
         contact: { phone: phones[0], name: rawName },
@@ -792,6 +474,11 @@ export async function resolveContactSelection(options?: {
       };
     }
 
+    logContactPickerDiag('info', 'web_select_result', {
+      status: 'multiple_numbers',
+      phoneCount: phones.length,
+      hasName: Boolean(rawName)
+    });
     return {
       status: 'multiple_numbers',
       name: rawName || 'Contact',
@@ -800,6 +487,13 @@ export async function resolveContactSelection(options?: {
     };
   } catch (err: any) {
     const errName = String(err?.name || '');
+    logContactPickerDiag(errName === 'AbortError' ? 'info' : 'error', 'web_select_error', {
+      errorName: errName || undefined,
+      errorCode: err?.code || undefined,
+      errorMessage: err?.message || String(err),
+      isInIframe: runtime.isInIframe,
+      isSecureContext: runtime.isSecureContext
+    });
 
     if (errName === 'AbortError') {
       return { status: 'cancelled', source: 'web' };

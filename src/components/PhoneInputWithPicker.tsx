@@ -97,24 +97,27 @@ function getNoticeMessage(reason: ModalNoticeReason, runtime?: ContactPickerRunt
     return 'This device contact has multiple phone numbers. Tap the number you want to fill into the field.';
   }
   if (reason === 'iframe_blocked') {
-    return 'Direct access to device contacts is blocked inside an embedded view. Open this website directly in your mobile browser (such as Chrome, Edge, or Samsung Internet on Android) to select a contact, or enter the phone number directly in the field.';
+    if (runtime?.isIOS) {
+      return 'Device contact selection is unavailable inside an embedded preview frame (such as the AI Studio preview), and iPhone Safari disables the Web Contact Picker API by default. Open this HTTPS website directly in a supported mobile browser like Android Chrome, or enter the phone number manually.';
+    }
+    return 'Device contact selection is blocked inside an embedded preview frame (such as the AI Studio preview). Open this HTTPS website directly in Android Chrome, Edge, or Samsung Internet to pick from your device contacts, or enter the phone number manually.';
   }
   if (runtime && !runtime.isSecureContext) {
-    return 'Direct device contact access requires a secure HTTPS connection. Open this site over HTTPS on a supported mobile browser, or enter the phone number directly in the field.';
+    return 'Direct device contact access requires a secure HTTPS connection. Open this website over HTTPS on a supported mobile browser (such as Android Chrome), or enter the phone number directly in the field.';
   }
   if (reason === 'permission_denied') {
-    return 'Contacts permission was denied or restricted on this device. Allow contacts access in your browser or app settings and tap Try Again, or enter the phone number directly in the field.';
+    return 'Contacts permission was denied or restricted on this device. Allow contacts access in your browser settings and tap Try Again, or enter the phone number directly in the field.';
   }
   if (reason === 'blocked') {
     return 'Your browser blocked opening the device contacts picker. Allow access and tap Try Again, or enter the phone number directly in the field.';
   }
   if (runtime?.isIOS) {
-    return 'This iOS browser does not allow direct access to device contacts by default. In Safari on iOS, you can enable "Contact Picker API" under Settings → Safari → Advanced → Feature Flags (or Experimental Features). Otherwise, please enter the phone number directly in the field.';
+    return 'iPhone Safari does not enable the Web Contact Picker API by default. You can optionally enable "Contact Picker API" under Settings → Safari → Advanced → Feature Flags (or Experimental Features). Otherwise, please enter the phone number directly in the field.';
   }
   if (runtime?.isAndroid) {
-    return 'Direct device contact selection is not supported in this Android browser or WebView. Open this website in Google Chrome, Microsoft Edge, Samsung Internet, or the SSK Android app to pick from your device contacts, or enter the phone number directly in the field.';
+    return 'This Android browser does not support the Web Contact Picker API. Open this HTTPS website directly in Google Chrome, Microsoft Edge, or Samsung Internet to pick from your device contacts, or enter the phone number directly in the field.';
   }
-  return 'Direct device contact selection is not supported by this browser. Native contact picking is available on supported mobile browsers (such as Chrome, Edge, or Samsung Internet on Android) or the SSK mobile app. Please enter the phone number directly in the field.';
+  return 'The Web Contact Picker API is not supported on this desktop browser. Use Android Chrome over HTTPS to pick from device contacts, or enter the phone number directly in the field.';
 }
 
 function ContactPickerFallbackModal({
@@ -161,7 +164,7 @@ function ContactPickerFallbackModal({
     Boolean(onRetryNative) &&
     (reason === 'permission_denied' || reason === 'blocked') &&
     Boolean(runtime?.isSecureContext !== false) &&
-    Boolean(runtime?.hasNativeBridge || runtime?.hasWebContactPicker);
+    Boolean(runtime?.hasWebContactPicker);
 
   return createPortal(
     <div
@@ -322,13 +325,30 @@ export function ContactPickerButton({
   }, []);
 
   const startContactSelection = () => {
-    if (disabled || isPickingRef.current) return;
+    if (disabled || isPickingRef.current) {
+      console.info('[ContactPicker] click_ignored', {
+        disabled,
+        isPickingInFlight: isPickingRef.current
+      });
+      return;
+    }
 
     isPickingRef.current = true;
+    console.info('[ContactPicker] click_fired');
     void pickPhoneFromContacts(
       onSelect,
       onContactSelect,
-      (reason, _errorName, runtime) => {
+      (reason, errorName, runtime) => {
+        console.warn('[ContactPicker] fallback_notice_opened', {
+          reason,
+          errorName,
+          isInIframe: runtime?.isInIframe,
+          isSecureContext: runtime?.isSecureContext,
+          isAndroid: runtime?.isAndroid,
+          isIOS: runtime?.isIOS,
+          isWebView: runtime?.isWebView,
+          hasWebContactPicker: runtime?.hasWebContactPicker
+        });
         setFallbackState({
           open: true,
           reason,
@@ -337,6 +357,9 @@ export function ContactPickerButton({
         });
       },
       (multiContact) => {
+        console.info('[ContactPicker] multiple_numbers_opened', {
+          phoneCount: multiContact.phones.length
+        });
         setFallbackState({
           open: true,
           reason: 'multiple_numbers',

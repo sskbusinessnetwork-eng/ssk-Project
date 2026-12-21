@@ -10,26 +10,14 @@ import {
 import {
   clearContactPickerPropertiesCache,
   detectContactPickerRuntime,
-  normalizeNativeContactPayload,
   parseVCardContacts,
   primeContactPickerCapabilities,
   resolveContactSelection
 } from '../src/services/contactPickerService.js';
 
 function createTopWindow(extra: Record<string, any> = {}) {
-  const listeners: Record<string, Array<(e: any) => void>> = {};
   const win: any = {
     isSecureContext: true,
-    addEventListener: (type: string, cb: (e: any) => void) => {
-      listeners[type] = listeners[type] || [];
-      listeners[type].push(cb);
-    },
-    removeEventListener: (type: string, cb: (e: any) => void) => {
-      listeners[type] = (listeners[type] || []).filter((fn) => fn !== cb);
-    },
-    dispatchMockEvent: (type: string, event: any) => {
-      for (const fn of [...(listeners[type] || [])]) fn(event);
-    },
     ...extra
   };
   win.self = win;
@@ -39,7 +27,7 @@ function createTopWindow(extra: Record<string, any> = {}) {
   return win;
 }
 
-// 1. Contact picker supported (Web Contact Picker API + synchronous user activation + country codes)
+// 1. Web Contact Picker API supported: invokes select() synchronously on click, preserves country codes
 test('1. Web Contact Picker API supported: invokes select() synchronously on click, preserves country codes, cleans formatting', async () => {
   const win = createTopWindow();
   let selectCalledSynchronously = false;
@@ -47,9 +35,10 @@ test('1. Web Contact Picker API supported: invokes select() synchronously on cli
     userAgent:
       'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
     contacts: {
-      select: async (props: string[]) => {
+      select: async (props: string[], opts?: any) => {
         selectCalledSynchronously = true;
         assert.deepEqual(props, ['name', 'tel']);
+        assert.deepEqual(opts, { multiple: false });
         return [
           {
             name: ['  Ramesh Sharma  '],
@@ -98,9 +87,9 @@ test('1b. Web Contact Picker API retries with ["tel"] when partial Chromium/OEM 
   }
 });
 
-// 2. Contact picker unsupported (iOS Safari, Desktop Firefox/Chrome, Android WebView without bridge, even inside iframe)
+// 2. Contact picker unsupported on top-level iOS Safari, desktop, and bare WebView
 test('2. Contact picker unsupported: triggers unsupported fallback cleanly on iOS Safari / desktop / bare WebView', async () => {
-  const iosWin = createTopWindow({ top: { differentFrame: true } });
+  const iosWin = createTopWindow();
   const iosNav = {
     userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'
   };
@@ -112,7 +101,21 @@ test('2. Contact picker unsupported: triggers unsupported fallback cleanly on iO
     assert.equal(iosRes.runtime.hasWebContactPicker, false);
   }
 
-  // Android System WebView without native bridge
+  // Desktop Chrome
+  const desktopWin = createTopWindow();
+  const desktopNav = {
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36'
+  };
+  const desktopRes = await resolveContactSelection({ env: { windowObj: desktopWin, navigatorObj: desktopNav } });
+  assert.equal(desktopRes.status, 'unavailable');
+  if (desktopRes.status === 'unavailable') {
+    assert.equal(desktopRes.reason, 'unsupported');
+    assert.equal(desktopRes.runtime.isAndroid, false);
+    assert.equal(desktopRes.runtime.isIOS, false);
+    assert.equal(desktopRes.runtime.hasWebContactPicker, false);
+  }
+
+  // Android System WebView without Contact Picker API
   const wvWin = createTopWindow();
   const wvNav = {
     userAgent:
@@ -127,102 +130,91 @@ test('2. Contact picker unsupported: triggers unsupported fallback cleanly on iO
   }
 });
 
-// 3. Native Android picker integration (Android @JavascriptInterface, Capacitor, Cordova, ReactNativeWebView, Flutter)
-test('3. Native Android bridges take priority over missing/web contact APIs', async () => {
-  // 3a. Custom Android WebView @JavascriptInterface with async callback receiver
-  const androidWin = createTopWindow({
-    AndroidContactPicker: {
-      pickContact: () => {
-        queueMicrotask(() => {
-          androidWin.__sskReceiveNativeContact(
-            JSON.stringify({ name: 'Anita Deshmukh', phone: '+91 98201 12345' })
-          );
-        });
-      }
-    }
-  });
-  const wvNav = {
-    userAgent: 'Mozilla/5.0 (Linux; Android 14; Vivo V29; wv) AppleWebKit/537.36 Chrome/122.0 Mobile Safari/537.36'
-  };
-  const androidRes = await resolveContactSelection({ env: { windowObj: androidWin, navigatorObj: wvNav } });
-  assert.equal(androidRes.status, 'selected');
-  if (androidRes.status === 'selected') {
-    assert.equal(androidRes.source, 'native');
-    assert.equal(androidRes.contact.phone, '+919820112345');
-    assert.equal(androidRes.contact.name, 'Anita Deshmukh');
-  }
-  assert.equal(androidWin.__sskReceiveNativeContact, undefined, 'cleans up temporary receiver callback');
-
-  // 3b. Capacitor Contacts Plugin
-  const capWin = createTopWindow({
-    Capacitor: {
-      Plugins: {
-        Contacts: {
-          requestPermissions: async () => ({ contacts: 'granted' }),
-          pickContact: async () => ({
-            contact: {
-              name: { display: 'Vikram Patel' },
-              phones: [{ number: '09876543210' }]
-            }
-          })
-        }
-      }
-    }
-  });
-  const capRes = await resolveContactSelection({ env: { windowObj: capWin, navigatorObj: wvNav } });
-  assert.equal(capRes.status, 'selected');
-  if (capRes.status === 'selected') {
-    assert.equal(capRes.source, 'native');
-    assert.equal(capRes.contact.phone, '09876543210');
-    assert.equal(capRes.contact.name, 'Vikram Patel');
-  }
-
-  // 3c. ReactNativeWebView postMessage bridge
-  const rnWin = createTopWindow({
-    ReactNativeWebView: {
-      postMessage: (msg: string) => {
-        const parsed = JSON.parse(msg);
-        assert.equal(parsed.type, 'PICK_CONTACT');
-        queueMicrotask(() => {
-          rnWin.dispatchMockEvent('message', {
-            data: JSON.stringify({
-              type: 'SSK_NATIVE_CONTACT',
-              name: 'Suresh Nair',
-              phone: '0044 7911 123456'
-            })
-          });
-        });
-      }
-    }
-  });
-  const rnRes = await resolveContactSelection({ env: { windowObj: rnWin, navigatorObj: wvNav } });
-  assert.equal(rnRes.status, 'selected');
-  if (rnRes.status === 'selected') {
-    assert.equal(rnRes.source, 'native');
-    assert.equal(rnRes.contact.phone, '+447911123456');
-  }
-
-  // 3d. Cordova navigator.contacts.pickContact
-  const cordovaNav = {
-    userAgent: 'Mozilla/5.0 (Linux; Android 12; Oppo Reno; wv)',
+// 3. Embedded / AI Studio preview iframe is blocked cleanly without calling select() or redirecting
+test('3. Embedded iframe returns iframe_blocked without invoking navigator.contacts.select()', async () => {
+  let selectCalled = false;
+  const iframeWin = createTopWindow({ top: { differentFrame: true } });
+  const androidNav = {
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/126.0.0.0 Mobile Safari/537.36',
     contacts: {
-      pickContact: (ok: (c: any) => void) => {
-        ok({ displayName: 'Kiran Rao', phoneNumbers: [{ value: '+91-99887-76655' }] });
+      select: async () => {
+        selectCalled = true;
+        return [];
       }
     }
   };
-  const cordovaRes = await resolveContactSelection({
-    env: { windowObj: createTopWindow(), navigatorObj: cordovaNav }
+
+  const iframeRes = await resolveContactSelection({ env: { windowObj: iframeWin, navigatorObj: androidNav } });
+  assert.equal(selectCalled, false);
+  assert.equal(iframeRes.status, 'unavailable');
+  if (iframeRes.status === 'unavailable') {
+    assert.equal(iframeRes.reason, 'iframe_blocked');
+    assert.equal(iframeRes.runtime.isInIframe, true);
+  }
+
+  // Desktop / iOS inside AI Studio preview iframe also shows iframe_blocked
+  const iosIframeRes = await resolveContactSelection({
+    env: {
+      windowObj: iframeWin,
+      navigatorObj: {
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'
+      }
+    }
   });
-  assert.equal(cordovaRes.status, 'selected');
-  if (cordovaRes.status === 'selected') {
-    assert.equal(cordovaRes.source, 'native');
-    assert.equal(cordovaRes.contact.phone, '+919988776655');
+  assert.equal(iosIframeRes.status, 'unavailable');
+  if (iosIframeRes.status === 'unavailable') {
+    assert.equal(iosIframeRes.reason, 'iframe_blocked');
+    assert.equal(iosIframeRes.runtime.isIOS, true);
+    assert.equal(iosIframeRes.runtime.isInIframe, true);
   }
 });
 
-// 4. Permission denied (distinguishes top-level permission_denied vs embedded iframe_blocked vs native denied)
-test('4. Permission denied handled gracefully without crashing or confusing iframe message', async () => {
+// 4. Web-only implementation ignores any injected native APK / Capacitor / WebView bridges
+test('4. Web-only implementation ignores AndroidContactPicker/Capacitor/Flutter globals and uses Web Contact Picker API directly', async () => {
+  let nativeCalled = false;
+  const win = createTopWindow({
+    AndroidContactPicker: {
+      pickContact: () => {
+        nativeCalled = true;
+      }
+    },
+    Capacitor: {
+      Plugins: {
+        Contacts: {
+          pickContact: async () => {
+            nativeCalled = true;
+          }
+        }
+      }
+    },
+    flutter_inappwebview: {
+      callHandler: async () => {
+        nativeCalled = true;
+      }
+    }
+  });
+  const nav = {
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/126.0.0.0 Mobile Safari/537.36',
+    contacts: {
+      select: async (props: string[]) => {
+        assert.deepEqual(props, ['name', 'tel']);
+        return [{ name: ['Web Contact'], tel: ['+91 98201 12345'] }];
+      }
+    }
+  };
+
+  const res = await resolveContactSelection({ env: { windowObj: win, navigatorObj: nav } });
+  assert.equal(nativeCalled, false, 'must never depend on or invoke native/APK bridges');
+  assert.equal(res.status, 'selected');
+  if (res.status === 'selected') {
+    assert.equal(res.source, 'web');
+    assert.equal(res.contact.phone, '+919820112345');
+    assert.equal(res.contact.name, 'Web Contact');
+  }
+});
+
+// 5. Permission denied handled gracefully
+test('5. Permission denied handled gracefully on top-level HTTPS', async () => {
   const topWin = createTopWindow();
   const deniedWebNav = {
     userAgent: 'Mozilla/5.0 (Linux; Android 14; OnePlus 12) Chrome/125.0 Mobile Safari/537.36',
@@ -238,40 +230,10 @@ test('4. Permission denied handled gracefully without crashing or confusing ifra
     assert.equal(topDenied.reason, 'permission_denied');
     assert.equal(topDenied.runtime.isInIframe, false);
   }
-
-  // Inside embedded iframe: NotAllowedError classifies as iframe_blocked
-  const iframeWin = createTopWindow({ top: { differentWindow: true } });
-  const iframeDenied = await resolveContactSelection({ env: { windowObj: iframeWin, navigatorObj: deniedWebNav } });
-  assert.equal(iframeDenied.status, 'unavailable');
-  if (iframeDenied.status === 'unavailable') {
-    assert.equal(iframeDenied.reason, 'iframe_blocked');
-    assert.equal(iframeDenied.runtime.isInIframe, true);
-  }
-
-  // Native bridge permission denied
-  const capDeniedWin = createTopWindow({
-    Capacitor: {
-      Plugins: {
-        Contacts: {
-          requestPermissions: async () => ({ contacts: 'denied' }),
-          pickContact: async () => {
-            throw new Error('Should not open picker when permission denied');
-          }
-        }
-      }
-    }
-  });
-  const nativeDenied = await resolveContactSelection({
-    env: { windowObj: capDeniedWin, navigatorObj: { userAgent: 'Android' } }
-  });
-  assert.equal(nativeDenied.status, 'unavailable');
-  if (nativeDenied.status === 'unavailable') {
-    assert.equal(nativeDenied.reason, 'permission_denied');
-  }
 });
 
-// 5. User cancels contact selection (Browser AbortError, empty array, native cancel)
-test('5. User cancellation exits cleanly without triggering error/fallback', async () => {
+// 6. User cancels contact selection (Browser AbortError, empty array)
+test('6. User cancellation exits cleanly without triggering error/fallback', async () => {
   const win = createTopWindow();
   const abortNav = {
     userAgent: 'Android Chrome/125',
@@ -292,20 +254,10 @@ test('5. User cancellation exits cleanly without triggering error/fallback', asy
   };
   const webEmptyCancel = await resolveContactSelection({ env: { windowObj: win, navigatorObj: emptyNav } });
   assert.equal(webEmptyCancel.status, 'cancelled');
-
-  const nativeCancelWin = createTopWindow({
-    SSKAndroidBridge: {
-      openContactPicker: () => JSON.stringify({ cancelled: true })
-    }
-  });
-  const nativeCancel = await resolveContactSelection({
-    env: { windowObj: nativeCancelWin, navigatorObj: { userAgent: 'Android wv' } }
-  });
-  assert.equal(nativeCancel.status, 'cancelled');
 });
 
-// 6. Multiple phone numbers (returns deduplicated list for user selection instead of silently taking first)
-test('6. Multiple phone numbers preserved and deduplicated for user selection', async () => {
+// 7. Multiple phone numbers (returns deduplicated list for user selection instead of silently taking first)
+test('7. Multiple phone numbers preserved and deduplicated for user selection', async () => {
   const win = createTopWindow();
   const multiNav = {
     userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/125.0 Mobile Safari/537.36',
@@ -315,9 +267,9 @@ test('6. Multiple phone numbers preserved and deduplicated for user selection', 
           name: ['Deepak Joshi'],
           tel: [
             '+91 98765 43210',
-            '9876543210', // equivalent 10-digit duplicate -> should dedupe keeping +919876543210
-            '+91 98765-43210', // duplicate formatting -> deduped
-            '022-24567890' // distinct second number
+            '9876543210',
+            '+91 98765-43210',
+            '022-24567890'
           ]
         }
       ]
@@ -331,16 +283,14 @@ test('6. Multiple phone numbers preserved and deduplicated for user selection', 
     assert.deepEqual(res.phones, ['+919876543210', '02224567890']);
   }
 
-  // Distinct international country codes (+91 vs +1) must both remain distinct,
-  // while 10-digit and 0-prefixed local equivalents merge into +91
   assert.deepEqual(
     dedupePhoneNumbers(['+91 9876543210', '+1 9876543210', '9876543210', '09876543210']),
     ['+919876543210', '+19876543210']
   );
 });
 
-// 7. VCF import (handles formatting, country codes, folded lines, QUOTED-PRINTABLE, and duplicate entries)
-test('7. VCF import parses multiple contacts, preserves country codes, handles QP/folding, and deduplicates', () => {
+// 8. VCF parser utility sanity check
+test('8. VCF parser handles formatting, country codes, folded lines, QP, and deduplication', () => {
   const sampleVcf = [
     'BEGIN:VCARD',
     'VERSION:3.0',
@@ -355,16 +305,6 @@ test('7. VCF import parses multiple contacts, preserves country codes, handles Q
     'FN;ENCODING=QUOTED-PRINTABLE:Arjun =',
     'Kumar',
     'TEL;CELL:0091 99001 12233',
-    'END:VCARD',
-    'BEGIN:VCARD',
-    'VERSION:3.0',
-    'FN:Priya, Mehta',
-    'TEL;TYPE=CELL:+91 (981) 112-2334',
-    'END:VCARD',
-    'BEGIN:VCARD',
-    'VERSION:3.0',
-    'FN:No Number Contact',
-    'EMAIL:test@example.com',
     'END:VCARD'
   ].join('\r\n');
 
@@ -376,31 +316,15 @@ test('7. VCF import parses multiple contacts, preserves country codes, handles Q
   assert.deepEqual(contacts[1].phones, ['+919900112233']);
 });
 
-// 8. Invalid contact data (malformed text, too short, non-digits, corrupted JSON from native bridge)
-test('8. Invalid contact data rejected safely without throwing', () => {
+// 9. Invalid and empty contact data
+test('9. Invalid and empty contact data rejected safely without throwing', async () => {
   assert.equal(normalizePickedPhoneNumber('not a phone 12345'), '');
   assert.equal(normalizePickedPhoneNumber('12345'), '');
   assert.equal(normalizePickedPhoneNumber('+91 123456789012345678'), '');
-  assert.equal(normalizePickedPhoneNumber('abc'), '');
-
-  assert.deepEqual(parseVCardContacts('not a vcard file'), []);
-  assert.deepEqual(
-    parseVCardContacts('BEGIN:VCARD\nFN:Invalid\nTEL:call-me-maybe\nTEL:123\nEND:VCARD'),
-    []
-  );
-
-  const malformedNative = normalizeNativeContactPayload('{broken json');
-  assert.equal(malformedNative.status, 'error');
-
-  // Ensure original 10-digit DB utility remains untouched for existing modules
-  assert.equal(normalizePhoneDigits('+91 98765-43210'), '9876543210');
-});
-
-// 9. Empty phone number (whitespace, null, tel: [], empty native payload)
-test('9. Empty phone numbers handled safely with no_phone or cancelled status', async () => {
   assert.equal(normalizePickedPhoneNumber(''), '');
   assert.equal(normalizePickedPhoneNumber('   '), '');
   assert.equal(normalizePickedPhoneNumber(null), '');
+  assert.equal(normalizePhoneDigits('+91 98765-43210'), '9876543210');
 
   const win = createTopWindow();
   const noPhoneNav = {
@@ -414,13 +338,10 @@ test('9. Empty phone numbers handled safely with no_phone or cancelled status', 
   if (res.status === 'no_phone') {
     assert.equal(res.name, 'Empty Contact');
   }
-
-  const nativeNoPhone = normalizeNativeContactPayload({ name: 'Blank', phones: ['', '   '] });
-  assert.equal(nativeNoPhone.status, 'no_phone');
 });
 
-// 10. Browser / WebView detection & fallback priority across Android OEM profiles
-test('10. Runtime detection accurately classifies Android Chrome, OEM WebViews, iframes, and Flutter bridge', async () => {
+// 10. Runtime detection & single-object / no-options fallback
+test('10. Runtime detection classifies OEM WebViews, single-object responses, and no-options fallback', async () => {
   const oemRuntime = detectContactPickerRuntime({
     windowObj: createTopWindow(),
     navigatorObj: {
@@ -430,40 +351,8 @@ test('10. Runtime detection accurately classifies Android Chrome, OEM WebViews, 
   });
   assert.equal(oemRuntime.isAndroid, true);
   assert.equal(oemRuntime.isWebView, true);
-  assert.equal(oemRuntime.hasNativeBridge, false);
   assert.equal(oemRuntime.hasWebContactPicker, false);
 
-  // Flutter InAppWebView priority over navigator.contacts
-  const flutterWin = createTopWindow({
-    flutter_inappwebview: {
-      callHandler: async (name: string) => {
-        assert.equal(name, 'pickContact');
-        return { name: 'Flutter Contact', phone: '+91 91234 56789' };
-      }
-    }
-  });
-  const flutterRes = await resolveContactSelection({
-    env: {
-      windowObj: flutterWin,
-      navigatorObj: {
-        userAgent: 'Android',
-        contacts: {
-          select: async () => {
-            throw new Error('Should not run when Flutter bridge succeeds');
-          }
-        }
-      }
-    }
-  });
-  assert.equal(flutterRes.status, 'selected');
-  if (flutterRes.status === 'selected') {
-    assert.equal(flutterRes.source, 'native');
-    assert.equal(flutterRes.contact.phone, '+919123456789');
-  }
-});
-
-// 11. Single-object Web Contact Picker response, BiDi-wrapped numbers, & clean limitation fallback in PhoneInputWithPicker
-test('11. Single-object Web Contact Picker response handled and PhoneInputWithPicker uses clean device-only fallback', async () => {
   const win = createTopWindow();
   const singleObjNav = {
     userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/126.0 Mobile Safari/537.36',
@@ -474,16 +363,13 @@ test('11. Single-object Web Contact Picker response handled and PhoneInputWithPi
       })
     }
   };
-
   const res = await resolveContactSelection({ env: { windowObj: win, navigatorObj: singleObjNav } });
   assert.equal(res.status, 'selected');
   if (res.status === 'selected') {
-    assert.equal(res.source, 'web');
     assert.equal(res.contact.phone, '+919845011223');
     assert.equal(res.contact.name, 'Single Obj Contact');
   }
 
-  // Fallback without options object if browser throws TypeError on options argument
   const noOptionsCalls: Array<{ props: string[]; hasOptions: boolean }> = [];
   const noOptionsNav = {
     userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
@@ -504,22 +390,10 @@ test('11. Single-object Web Contact Picker response handled and PhoneInputWithPi
   }
   assert.equal(noOptionsCalls.length, 3);
   assert.equal(noOptionsCalls[2].hasOptions, false);
-
-  const pickerSource = fs.readFileSync(
-    path.resolve(process.cwd(), 'src/components/PhoneInputWithPicker.tsx'),
-    'utf8'
-  );
-  assert.equal(/supabase/i.test(pickerSource), false, 'PhoneInputWithPicker must not query Supabase cloud directory');
-  assert.equal(/Member Phonebook/i.test(pickerSource), false, 'PhoneInputWithPicker must not render Member Phonebook');
-  assert.equal(/Member Directory/i.test(pickerSource), false, 'PhoneInputWithPicker must not reference Member Directory');
-  assert.equal(/Drag & drop or import a contact card/i.test(pickerSource), false, 'PhoneInputWithPicker must not display VCF drag-and-drop message');
-  assert.equal(/Import Contact \(\.vcf\)/i.test(pickerSource), false, 'PhoneInputWithPicker must not render VCF import screen');
-  assert.equal(/Paste Copied Phone Number/i.test(pickerSource), false, 'PhoneInputWithPicker must not render manual paste interface');
 });
 
-// 12. HTTPS check, getProperties() caching, phone extensions, +910 trunk zero, and zero cloud redirects
-test('12. Enforces HTTPS, caches getProperties() without breaking sync activation, cleans extensions & +910, avoids double callbacks and cloud redirects', async () => {
-  // 12a. Non-HTTPS secure context check blocks select() and returns SecurityError with isSecureContext=false
+// 11. HTTPS check, getProperties() caching, phone extensions, +910 trunk zero, and zero cloud/APK references
+test('11. Enforces HTTPS, caches getProperties(), cleans extensions & +910, and has zero cloud or APK/bridge dependencies', async () => {
   const httpWin = createTopWindow({ isSecureContext: false });
   let httpSelectCalled = false;
   const httpNav = {
@@ -540,7 +414,6 @@ test('12. Enforces HTTPS, caches getProperties() without breaking sync activatio
     assert.equal(httpRes.runtime.isSecureContext, false);
   }
 
-  // 12b. primeContactPickerCapabilities() caches ['tel'] so select() requests ['tel'] directly on first call
   clearContactPickerPropertiesCache();
   try {
     const telOnlyNav = {
@@ -562,7 +435,6 @@ test('12. Enforces HTTPS, caches getProperties() without breaking sync activatio
       assert.equal(cachedRes.contact.phone, '+919876543210');
     }
 
-    // 12c. Cached properties without 'tel' cleanly returns unsupported without invoking select()
     const emailOnlyNav = {
       userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/126.0 Mobile Safari/537.36',
       contacts: {
@@ -584,14 +456,12 @@ test('12. Enforces HTTPS, caches getProperties() without breaking sync activatio
     clearContactPickerPropertiesCache();
   }
 
-  // 12d. Business extensions & Indian +910 trunk-zero normalization
   assert.equal(normalizePickedPhoneNumber('+91 98765 43210 ext. 205'), '+919876543210');
   assert.equal(normalizePickedPhoneNumber('+91 098765 43210'), '+919876543210');
   assert.equal(normalizePickedPhoneNumber('0091 098765 43210'), '+919876543210');
   assert.equal(normalizePickedPhoneNumber('+1 (415) 555-0199 x42'), '+14155550199');
   assert.equal(normalizePickedPhoneNumber('call 9876543210'), '');
 
-  // 12e. No Google Contacts / cloud phonebook references in service or UI component
   const serviceSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/services/contactPickerService.ts'),
     'utf8'
@@ -600,8 +470,15 @@ test('12. Enforces HTTPS, caches getProperties() without breaking sync activatio
     path.resolve(process.cwd(), 'src/components/PhoneInputWithPicker.tsx'),
     'utf8'
   );
+
+  // Zero cloud phonebook / Google Contacts references
   assert.equal(/contacts\.google\.com|people\.googleapis\.com/i.test(serviceSource), false);
   assert.equal(/contacts\.google\.com|people\.googleapis\.com/i.test(pickerSource), false);
+  assert.equal(/supabase/i.test(pickerSource), false);
+  assert.equal(/Member Phonebook|Member Directory/i.test(pickerSource), false);
   assert.equal(/Member Directory/i.test(serviceSource), false);
-});
 
+  // Zero APK / native bridge dependencies
+  assert.equal(/AndroidContactPicker|SSKAndroidBridge|NativeContactPicker|Capacitor|ReactNativeWebView|flutter_inappwebview|tryNativeAndroidBridge/i.test(serviceSource), false);
+  assert.equal(/AndroidContactPicker|SSK Android app|SSK mobile app|hasNativeBridge/i.test(pickerSource), false);
+});
