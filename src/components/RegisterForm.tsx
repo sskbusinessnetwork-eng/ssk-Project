@@ -189,7 +189,14 @@ export function RegisterForm({ onSuccess }: RegisterFormProps) {
           required
           icon={<Phone size={14} />}
           value={formData.phone}
-          onChange={(value) => setFormData({ ...formData, phone: value })}
+          onChange={(value) => setFormData(prev => ({ ...prev, phone: value }))}
+          onContactSelect={({ phone, name }) =>
+            setFormData(prev => ({
+              ...prev,
+              phone,
+              displayName: !prev.displayName.trim() && name ? name : prev.displayName
+            }))
+          }
           placeholder="Enter phone number"
           className="w-full px-6 py-5 rounded-[2rem] border border-white/5 bg-[#111827] focus:bg-[#151C2E] focus:border-primary focus:ring-8 focus:ring-primary/5 outline-none transition-all font-bold text-white placeholder:text-neutral-500"
         />

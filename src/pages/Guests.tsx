@@ -837,21 +837,19 @@ SSK Business Network`;
                   />
                   <ContactPickerButton
                     onSelect={(phone) => {
-                      const prevPhone = formData.guestPhone;
                       setFormData(prev => ({
                         ...prev,
                         guestPhone: phone,
-                        guestWhatsapp: prev.guestWhatsapp === '' || prev.guestWhatsapp === prevPhone ? phone : prev.guestWhatsapp
+                        guestWhatsapp: prev.guestWhatsapp === '' || prev.guestWhatsapp === prev.guestPhone ? phone : prev.guestWhatsapp
                       }));
                       validatePhone(phone, formData.meetingId);
                     }}
                     onContactSelect={({ phone, name }) => {
-                      const prevPhone = formData.guestPhone;
                       setFormData(prev => ({
                         ...prev,
                         guestName: !prev.guestName.trim() && name ? name : prev.guestName,
                         guestPhone: phone,
-                        guestWhatsapp: prev.guestWhatsapp === '' || prev.guestWhatsapp === prevPhone ? phone : prev.guestWhatsapp
+                        guestWhatsapp: prev.guestWhatsapp === '' || prev.guestWhatsapp === prev.guestPhone ? phone : prev.guestWhatsapp
                       }));
                       validatePhone(phone, formData.meetingId);
                     }}

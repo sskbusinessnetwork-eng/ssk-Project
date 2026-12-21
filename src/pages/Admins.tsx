@@ -533,7 +533,14 @@ export function Admins() {
                   />
                   <ContactPickerButton
                     disabled={!!editingAdmin && editingAdmin.uid !== profile?.uid}
-                    onSelect={(phone) => setFormData({ ...formData, phone })}
+                    onSelect={(phone) => setFormData(prev => ({ ...prev, phone }))}
+                    onContactSelect={({ phone, name }) =>
+                      setFormData(prev => ({
+                        ...prev,
+                        phone,
+                        name: !prev.name.trim() && name ? name : prev.name
+                      }))
+                    }
                   />
                 </div>
               </div>

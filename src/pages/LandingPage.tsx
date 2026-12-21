@@ -1049,6 +1049,13 @@ const GuestRegistrationSection = React.memo(function GuestRegistrationSection({
                     required 
                     value={formData.phone} 
                     onChange={(value) => setFormData(prev => ({ ...prev, phone: value }))} 
+                    onContactSelect={({ phone, name }) =>
+                      setFormData(prev => ({
+                        ...prev,
+                        phone,
+                        fullName: !prev.fullName.trim() && name ? name : prev.fullName
+                      }))
+                    }
                     placeholder="e.g. +91 9..." 
                     className="w-full h-12 md:h-14 px-5 md:px-6 bg-[#F9FAFB] border border-[#E5E7EB] rounded-[12px] md:rounded-[16px] focus:bg-white focus:border-[#F97316] focus:ring-4 focus:ring-[#F97316]/10 outline-none transition-all font-medium text-[16px] sm:text-[14px] text-[#0F2040] placeholder:text-[#6B7280]" 
                   />

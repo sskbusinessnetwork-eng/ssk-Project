@@ -51,6 +51,10 @@ export function normalizePickedPhoneNumber(raw?: string | number | null): string
   str = str.replace(/^tel:/i, "").split(";")[0].trim();
   if (!str) return "";
 
+  // Strip trailing extension suffixes commonly saved in business contacts (e.g. "ext 101", "ext. 5", "x42")
+  str = str.replace(/\s*(?:ext\.?|extension|x)\s*\d+$/i, "").trim();
+  if (!str) return "";
+
   // Reject strings that look like arbitrary text mixed with letters
   // (after removing known scheme/formatting characters)
   const withoutAllowedPunctuation = str.replace(/[\s\-().+]/g, "");
@@ -66,6 +70,10 @@ export function normalizePickedPhoneNumber(raw?: string | number | null): string
   }
 
   if (hasLeadingPlus) {
+    // Normalize common Indian trunk-zero typo saved in contacts: "+91 098765 43210" -> "+919876543210"
+    if (digits.startsWith("910") && digits.length === 13) {
+      return `+91${digits.slice(3)}`;
+    }
     return `+${digits}`;
   }
 
@@ -73,6 +81,9 @@ export function normalizePickedPhoneNumber(raw?: string | number | null): string
   if (digits.startsWith("00") && digits.length >= 11) {
     const intlDigits = digits.slice(2);
     if (intlDigits.length >= 7 && intlDigits.length <= 15) {
+      if (intlDigits.startsWith("910") && intlDigits.length === 13) {
+        return `+91${intlDigits.slice(3)}`;
+      }
       return `+${intlDigits}`;
     }
   }

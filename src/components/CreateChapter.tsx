@@ -610,6 +610,19 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
               placeholder="e.g. 9876543210"
               value={leaders[pos].mobile}
               onChange={(value) => handleLeaderChange(pos, 'mobile', value)}
+              onContactSelect={({ phone, name }) => {
+                setLeaders(prev => ({
+                  ...prev,
+                  [pos]: {
+                    ...prev[pos],
+                    mobile: phone,
+                    fullName: !prev[pos].fullName.trim() && name ? name : prev[pos].fullName
+                  }
+                }));
+                if (errors[`${String(pos)}_mobile`]) {
+                  setErrors(prev => ({ ...prev, [`${String(pos)}_mobile`]: '' }));
+                }
+              }}
               className={`w-full h-[40px] pl-9 pr-4 bg-[#0F172A] border ${errors[`${String(pos)}_mobile`] ? 'border-red-500/50 focus:border-red-500' : 'border-white/10 focus:border-primary'} rounded-lg outline-none text-white placeholder-white/50 text-xs transition-all`}
           />
           {errors[`${String(pos)}_mobile`] && <p className="text-[10px] text-red-400 mt-1 flex items-center gap-1"><AlertCircle size={10} /> {errors[`${String(pos)}_mobile`]}</p>}

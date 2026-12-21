@@ -1592,7 +1592,16 @@ export function ThankYouSlips() {
                         placeholder="Customer Mobile Number"
                         className="w-full px-3 pr-10 py-2 rounded-[8px] border border-white/5 bg-[#111827] text-white text-xs outline-none focus:border-primary"
                       />
-                      <ContactPickerButton onSelect={(phone) => setFormData({ ...formData, contactPhone: phone })} />
+                      <ContactPickerButton
+                        onSelect={(phone) => setFormData(prev => ({ ...prev, contactPhone: phone }))}
+                        onContactSelect={({ phone, name }) =>
+                          setFormData(prev => ({
+                            ...prev,
+                            contactPhone: phone,
+                            customerName: !prev.customerName.trim() && name ? name : prev.customerName
+                          }))
+                        }
+                      />
                     </div>
                   </div>
 

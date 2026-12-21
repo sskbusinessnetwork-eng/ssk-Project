@@ -363,7 +363,16 @@ export function AddMemberForm() {
                 placeholder="e.g. 9876543210"
                 className="w-full h-11 pl-11 pr-11 bg-[#0F172A] border border-white/5 rounded-xl focus:border-primary outline-none transition-all text-sm font-medium text-white placeholder-neutral-500"
               />
-              <ContactPickerButton onSelect={(phone) => setFormData(prev => ({ ...prev, phone }))} />
+              <ContactPickerButton
+                onSelect={(phone) => setFormData(prev => ({ ...prev, phone }))}
+                onContactSelect={({ phone, name }) =>
+                  setFormData(prev => ({
+                    ...prev,
+                    phone,
+                    fullName: !prev.fullName.trim() && name ? name : prev.fullName
+                  }))
+                }
+              />
             </div>
           {errors.phone && <p className="text-red-500 text-[10px] mt-1 ml-1">{errors.phone}</p>}
           </div>

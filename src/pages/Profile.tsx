@@ -1026,7 +1026,16 @@ export function Profile() {
                   onChange={(e) => setReferralForm(prev => ({ ...prev, mobileNumber: e.target.value }))}
                   className="w-full h-11 px-4 pr-11 bg-[#151C2E] border border-white/5 rounded-[12px] text-white focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none transition-all font-bold text-sm"
                 />
-                <ContactPickerButton onSelect={(phone) => setReferralForm(prev => ({ ...prev, mobileNumber: phone }))} />
+                <ContactPickerButton
+                  onSelect={(phone) => setReferralForm(prev => ({ ...prev, mobileNumber: phone }))}
+                  onContactSelect={({ phone, name }) =>
+                    setReferralForm(prev => ({
+                      ...prev,
+                      mobileNumber: phone,
+                      customerName: !prev.customerName.trim() && name ? name : prev.customerName
+                    }))
+                  }
+                />
               </div>
             </div>
             <div className="space-y-1">

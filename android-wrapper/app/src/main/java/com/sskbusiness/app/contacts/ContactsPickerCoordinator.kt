@@ -105,7 +105,9 @@ class ContactsPickerCoordinator(
         if (hasContactsPermission) {
             launchSystemPicker(PickMode.FULL_CONTACT)
         } else {
-            permissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+            // Open the native Android phone-row picker directly with a one-time URI grant
+            // so we never prompt for unnecessary access to the entire contact list.
+            launchSystemPicker(PickMode.PHONE_ROW_ONLY)
         }
     }
 

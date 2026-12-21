@@ -627,11 +627,59 @@ async function tryNativeAndroidBridge(
   };
 }
 
+let cachedWebContactProperties: string[] | null = null;
+let cachedPropertiesPromise: Promise<string[] | null> | null = null;
+
+/**
+ * Resets cached `navigator.contacts.getProperties()` state (primarily for tests).
+ */
+export function clearContactPickerPropertiesCache(): void {
+  cachedWebContactProperties = null;
+  cachedPropertiesPromise = null;
+}
+
+/**
+ * Lazily queries and caches `navigator.contacts.getProperties()` outside click handlers
+ * so calling `navigator.contacts.select()` stays 100% synchronous during user activation.
+ */
+export function primeContactPickerCapabilities(
+  env?: ContactPickerEnvironment
+): Promise<string[] | null> {
+  const nav = env?.navigatorObj ?? (typeof navigator !== 'undefined' ? (navigator as any) : undefined);
+  if (!nav || !('contacts' in nav) || !nav.contacts || typeof nav.contacts.getProperties !== 'function') {
+    return Promise.resolve(null);
+  }
+  if (!env && cachedWebContactProperties !== null) {
+    return Promise.resolve(cachedWebContactProperties);
+  }
+  if (!env && cachedPropertiesPromise) {
+    return cachedPropertiesPromise;
+  }
+
+  const lookupPromise = Promise.resolve()
+    .then(() => nav.contacts.getProperties())
+    .then((props: any) => {
+      const normalized = Array.isArray(props)
+        ? props.map((p) => String(p || '').toLowerCase().trim()).filter(Boolean)
+        : null;
+      if (normalized) {
+        cachedWebContactProperties = normalized;
+      }
+      return normalized;
+    })
+    .catch(() => null);
+
+  if (!env) {
+    cachedPropertiesPromise = lookupPromise;
+  }
+  return lookupPromise;
+}
+
 /**
  * Executes the cross-device contact picker priority chain:
  * 1. Native Android / Hybrid WebView bridge (Capacitor, Cordova, Android @JavascriptInterface, RN, Flutter)
- * 2. Browser Contact Picker API (`navigator.contacts.select`) with capability negotiation
- * 3. Returns typed `'unavailable'` reason so UI opens `.vcf` / Paste / Member Directory fallback cleanly
+ * 2. Browser Contact Picker API (`navigator.contacts.select`) with synchronous activation & capability negotiation
+ * 3. Returns typed `'unavailable'` reason so UI guides manual number entry without cloud/external redirects
  */
 export async function resolveContactSelection(options?: {
   env?: ContactPickerEnvironment;
@@ -649,7 +697,7 @@ export async function resolveContactSelection(options?: {
     }
   }
 
-  // Priority 2: Browser Contact Picker API (Android Chrome/Edge/Samsung Internet on top-level HTTPS)
+  // Priority 2: Browser Contact Picker API (Android Chrome/Edge/Samsung Internet/iOS Safari flag on top-level HTTPS)
   if (!runtime.hasWebContactPicker) {
     return {
       status: 'unavailable',
@@ -658,25 +706,53 @@ export async function resolveContactSelection(options?: {
     };
   }
 
+  // Explicit HTTPS secure-context check before invoking Contact Picker API
+  if (!runtime.isSecureContext) {
+    return {
+      status: 'unavailable',
+      reason: 'blocked',
+      errorName: 'SecurityError',
+      runtime
+    };
+  }
+
+  // Read cached properties synchronously (never await before select() to preserve user activation)
+  const knownProps = cachedWebContactProperties;
+  if (knownProps && !knownProps.includes('tel')) {
+    return {
+      status: 'unavailable',
+      reason: 'unsupported',
+      runtime
+    };
+  }
+  const initialProps: string[] =
+    knownProps && !knownProps.includes('name') ? ['tel'] : ['name', 'tel'];
+
   try {
     // Call select() immediately with zero prior awaits to preserve transient user activation
     let contacts: any[] | null = null;
     try {
-      contacts = await nav.contacts.select(['name', 'tel'], { multiple: false });
+      contacts = await nav.contacts.select(initialProps, { multiple: false });
     } catch (propErr: any) {
       const errName = String(propErr?.name || '');
       const canRetryTelOnly =
         errName === 'TypeError' || errName === 'NotSupportedError' || errName === 'InvalidAccessError';
 
       if (canRetryTelOnly) {
-        try {
-          contacts = await nav.contacts.select(['tel'], { multiple: false });
-        } catch (telErr: any) {
-          if (String(telErr?.name || '') === 'TypeError') {
-            contacts = await nav.contacts.select(['tel']);
-          } else {
-            throw telErr;
+        if (initialProps.includes('name')) {
+          try {
+            contacts = await nav.contacts.select(['tel'], { multiple: false });
+          } catch (telErr: any) {
+            if (String(telErr?.name || '') === 'TypeError') {
+              contacts = await nav.contacts.select(['tel']);
+            } else {
+              throw telErr;
+            }
           }
+        } else if (errName === 'TypeError') {
+          contacts = await nav.contacts.select(['tel']);
+        } else {
+          throw propErr;
         }
       } else {
         throw propErr;

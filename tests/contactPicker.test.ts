@@ -8,9 +8,11 @@ import {
   normalizePhoneDigits
 } from '../src/utils/phoneUtils.js';
 import {
+  clearContactPickerPropertiesCache,
   detectContactPickerRuntime,
   normalizeNativeContactPayload,
   parseVCardContacts,
+  primeContactPickerCapabilities,
   resolveContactSelection
 } from '../src/services/contactPickerService.js';
 
@@ -514,3 +516,92 @@ test('11. Single-object Web Contact Picker response handled and PhoneInputWithPi
   assert.equal(/Import Contact \(\.vcf\)/i.test(pickerSource), false, 'PhoneInputWithPicker must not render VCF import screen');
   assert.equal(/Paste Copied Phone Number/i.test(pickerSource), false, 'PhoneInputWithPicker must not render manual paste interface');
 });
+
+// 12. HTTPS check, getProperties() caching, phone extensions, +910 trunk zero, and zero cloud redirects
+test('12. Enforces HTTPS, caches getProperties() without breaking sync activation, cleans extensions & +910, avoids double callbacks and cloud redirects', async () => {
+  // 12a. Non-HTTPS secure context check blocks select() and returns SecurityError with isSecureContext=false
+  const httpWin = createTopWindow({ isSecureContext: false });
+  let httpSelectCalled = false;
+  const httpNav = {
+    userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/126.0 Mobile Safari/537.36',
+    contacts: {
+      select: async () => {
+        httpSelectCalled = true;
+        return [];
+      }
+    }
+  };
+  const httpRes = await resolveContactSelection({ env: { windowObj: httpWin, navigatorObj: httpNav } });
+  assert.equal(httpSelectCalled, false);
+  assert.equal(httpRes.status, 'unavailable');
+  if (httpRes.status === 'unavailable') {
+    assert.equal(httpRes.reason, 'blocked');
+    assert.equal(httpRes.errorName, 'SecurityError');
+    assert.equal(httpRes.runtime.isSecureContext, false);
+  }
+
+  // 12b. primeContactPickerCapabilities() caches ['tel'] so select() requests ['tel'] directly on first call
+  clearContactPickerPropertiesCache();
+  try {
+    const telOnlyNav = {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/126.0 Mobile Safari/537.36',
+      contacts: {
+        getProperties: async () => ['tel'],
+        select: async (props: string[]) => {
+          assert.deepEqual(props, ['tel']);
+          return [{ tel: ['+91 098765 43210 ext 104'] }];
+        }
+      }
+    };
+    const primed = await primeContactPickerCapabilities({ windowObj: createTopWindow(), navigatorObj: telOnlyNav });
+    assert.deepEqual(primed, ['tel']);
+
+    const cachedRes = await resolveContactSelection({ env: { windowObj: createTopWindow(), navigatorObj: telOnlyNav } });
+    assert.equal(cachedRes.status, 'selected');
+    if (cachedRes.status === 'selected') {
+      assert.equal(cachedRes.contact.phone, '+919876543210');
+    }
+
+    // 12c. Cached properties without 'tel' cleanly returns unsupported without invoking select()
+    const emailOnlyNav = {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/126.0 Mobile Safari/537.36',
+      contacts: {
+        getProperties: async () => ['name', 'email'],
+        select: async () => {
+          throw new Error('select() must not be invoked when tel is unsupported');
+        }
+      }
+    };
+    await primeContactPickerCapabilities({ windowObj: createTopWindow(), navigatorObj: emailOnlyNav });
+    const unsupportedRes = await resolveContactSelection({
+      env: { windowObj: createTopWindow(), navigatorObj: emailOnlyNav }
+    });
+    assert.equal(unsupportedRes.status, 'unavailable');
+    if (unsupportedRes.status === 'unavailable') {
+      assert.equal(unsupportedRes.reason, 'unsupported');
+    }
+  } finally {
+    clearContactPickerPropertiesCache();
+  }
+
+  // 12d. Business extensions & Indian +910 trunk-zero normalization
+  assert.equal(normalizePickedPhoneNumber('+91 98765 43210 ext. 205'), '+919876543210');
+  assert.equal(normalizePickedPhoneNumber('+91 098765 43210'), '+919876543210');
+  assert.equal(normalizePickedPhoneNumber('0091 098765 43210'), '+919876543210');
+  assert.equal(normalizePickedPhoneNumber('+1 (415) 555-0199 x42'), '+14155550199');
+  assert.equal(normalizePickedPhoneNumber('call 9876543210'), '');
+
+  // 12e. No Google Contacts / cloud phonebook references in service or UI component
+  const serviceSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/contactPickerService.ts'),
+    'utf8'
+  );
+  const pickerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PhoneInputWithPicker.tsx'),
+    'utf8'
+  );
+  assert.equal(/contacts\.google\.com|people\.googleapis\.com/i.test(serviceSource), false);
+  assert.equal(/contacts\.google\.com|people\.googleapis\.com/i.test(pickerSource), false);
+  assert.equal(/Member Directory/i.test(serviceSource), false);
+});
+

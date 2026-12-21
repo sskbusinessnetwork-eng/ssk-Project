@@ -153,7 +153,14 @@ export function RegistrationModal({ isOpen, onClose }: RegistrationModalProps) {
                     <PhoneInputWithPicker
                       required
                       value={formData.mobile}
-                      onChange={(val) => setFormData({ ...formData, mobile: val })}
+                      onChange={(val) => setFormData(prev => ({ ...prev, mobile: val }))}
+                      onContactSelect={({ phone, name }) =>
+                        setFormData(prev => ({
+                          ...prev,
+                          mobile: phone,
+                          fullName: !prev.fullName.trim() && name ? name : prev.fullName
+                        }))
+                      }
                       placeholder="Enter mobile number"
                       className="w-full px-4 py-3 rounded-[12px] border border-[#E5E7EB] focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
                     />

@@ -11,6 +11,7 @@ import { cn } from '../lib/utils';
 import { showInfo } from '../services/toastService';
 import {
   parseVCardContacts,
+  primeContactPickerCapabilities,
   resolveContactSelection,
   type PickedContact,
   type ParsedVCardContact,
@@ -34,9 +35,10 @@ export async function pickPhoneFromContacts(
   const result = await resolveContactSelection();
 
   if (result.status === 'selected') {
-    onSelect(result.contact.phone);
     if (onContactSelect) {
       onContactSelect(result.contact);
+    } else {
+      onSelect(result.contact.phone);
     }
     return true;
   }
@@ -46,9 +48,10 @@ export async function pickPhoneFromContacts(
       onMultipleNumbers({ name: result.name, phones: result.phones });
     } else {
       const firstPhone = result.phones[0];
-      onSelect(firstPhone);
       if (onContactSelect) {
         onContactSelect({ phone: firstPhone, name: result.name });
+      } else {
+        onSelect(firstPhone);
       }
     }
     return true;
@@ -96,14 +99,14 @@ function getNoticeMessage(reason: ModalNoticeReason, runtime?: ContactPickerRunt
   if (reason === 'iframe_blocked') {
     return 'Direct access to device contacts is blocked inside an embedded view. Open this website directly in your mobile browser (such as Chrome, Edge, or Samsung Internet on Android) to select a contact, or enter the phone number directly in the field.';
   }
+  if (runtime && !runtime.isSecureContext) {
+    return 'Direct device contact access requires a secure HTTPS connection. Open this site over HTTPS on a supported mobile browser, or enter the phone number directly in the field.';
+  }
   if (reason === 'permission_denied') {
     return 'Contacts permission was denied or restricted on this device. Allow contacts access in your browser or app settings and tap Try Again, or enter the phone number directly in the field.';
   }
   if (reason === 'blocked') {
     return 'Your browser blocked opening the device contacts picker. Allow access and tap Try Again, or enter the phone number directly in the field.';
-  }
-  if (runtime && !runtime.isSecureContext) {
-    return 'Direct device contact access requires a secure HTTPS connection. Open this site over HTTPS on a supported mobile browser, or enter the phone number directly in the field.';
   }
   if (runtime?.isIOS) {
     return 'This iOS browser does not allow direct access to device contacts by default. In Safari on iOS, you can enable "Contact Picker API" under Settings → Safari → Advanced → Feature Flags (or Experimental Features). Otherwise, please enter the phone number directly in the field.';
@@ -157,6 +160,7 @@ function ContactPickerFallbackModal({
   const canRetryNativePicker =
     Boolean(onRetryNative) &&
     (reason === 'permission_denied' || reason === 'blocked') &&
+    Boolean(runtime?.isSecureContext !== false) &&
     Boolean(runtime?.hasNativeBridge || runtime?.hasWebContactPicker);
 
   return createPortal(
@@ -285,6 +289,7 @@ function ContactPickerFallbackModal({
 interface ContactPickerButtonProps {
   onSelect: (phone: string) => void;
   onContactSelect?: (contact: PickedContact) => void;
+  onFallbackClose?: () => void;
   disabled?: boolean;
   className?: string;
 }
@@ -292,6 +297,7 @@ interface ContactPickerButtonProps {
 export function ContactPickerButton({
   onSelect,
   onContactSelect,
+  onFallbackClose,
   disabled = false,
   className
 }: ContactPickerButtonProps) {
@@ -309,6 +315,7 @@ export function ContactPickerButton({
   const isPickingRef = useRef(false);
 
   useEffect(() => {
+    void primeContactPickerCapabilities();
     return () => {
       isPickingRef.current = false;
     };
@@ -369,18 +376,23 @@ export function ContactPickerButton({
         reason={fallbackState.reason}
         runtime={fallbackState.runtime}
         initialMultipleContact={fallbackState.initialMultipleContact}
-        onClose={() =>
+        onClose={() => {
+          const wasUnavailableNotice = fallbackState.reason !== 'multiple_numbers';
           setFallbackState((prev) => ({
             ...prev,
             open: false,
             initialMultipleContact: null
-          }))
-        }
+          }));
+          if (wasUnavailableNotice && onFallbackClose) {
+            onFallbackClose();
+          }
+        }}
         onRetryNative={startContactSelection}
         onPick={(contact) => {
-          onSelect(contact.phone);
           if (onContactSelect) {
             onContactSelect(contact);
+          } else {
+            onSelect(contact.phone);
           }
         }}
       />
@@ -417,16 +429,20 @@ export function PhoneInputWithPicker({
   name,
   id
 }: PhoneInputWithPickerProps) {
+  const inputRef = useRef<HTMLInputElement>(null);
+
   return (
     <div className="relative w-full">
       {icon && <div className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none">{icon}</div>}
       <input
+        ref={inputRef}
         id={id}
         name={name}
         required={required}
         disabled={disabled}
         readOnly={readOnly}
         type="tel"
+        inputMode="tel"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onBlur={onBlur}
@@ -437,6 +453,9 @@ export function PhoneInputWithPicker({
         disabled={disabled || readOnly}
         onSelect={(phone) => onChange(phone)}
         onContactSelect={onContactSelect}
+        onFallbackClose={() => {
+          inputRef.current?.focus();
+        }}
       />
     </div>
   );

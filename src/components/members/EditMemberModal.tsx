@@ -77,7 +77,16 @@ export function EditMemberModal({
                 onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
                 className="w-full h-11 pl-10 pr-11 rounded-[12px] bg-[#151C2E] border border-white/5 focus:border-primary focus:ring-4 focus:ring-primary/15 outline-none transition-all text-sm font-semibold text-white placeholder:text-[#8A93A7]"
               />
-              <ContactPickerButton onSelect={(phone) => setFormData({ ...formData, phone })} />
+              <ContactPickerButton
+                onSelect={(phone) => setFormData(prev => ({ ...prev, phone }))}
+                onContactSelect={({ phone, name }) =>
+                  setFormData(prev => ({
+                    ...prev,
+                    phone,
+                    name: !prev.name.trim() && name ? name : prev.name
+                  }))
+                }
+              />
             </div>
           </div>
           <div className="space-y-2">

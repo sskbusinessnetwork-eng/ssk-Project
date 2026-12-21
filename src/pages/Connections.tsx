@@ -989,7 +989,16 @@ export function Connections() {
                 placeholder="Enter mobile number"
                 className="w-full px-6 pr-12 py-4 bg-[#0F172A] border border-white/10 rounded-xl focus:border-primary outline-none transition-all text-white placeholder-neutral-500 text-sm"
               />
-              <ContactPickerButton onSelect={(phone) => setReferralForm(prev => ({ ...prev, mobileNumber: phone }))} />
+              <ContactPickerButton
+                onSelect={(phone) => setReferralForm(prev => ({ ...prev, mobileNumber: phone }))}
+                onContactSelect={({ phone, name }) =>
+                  setReferralForm(prev => ({
+                    ...prev,
+                    mobileNumber: phone,
+                    customerName: !prev.customerName.trim() && name ? name : prev.customerName
+                  }))
+                }
+              />
             </div>
           </div>
 

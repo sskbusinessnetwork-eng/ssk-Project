@@ -516,7 +516,16 @@ export function OnboardMember() {
                         onChange={e => setFormData({...formData, phone: e.target.value})}
                         className="w-full h-12 px-4 pr-11 bg-neutral-50 border border-neutral-200 rounded-xl focus:bg-white focus:border-primary outline-none transition-all text-sm"
                       />
-                      <ContactPickerButton onSelect={(phone) => setFormData(prev => ({ ...prev, phone }))} />
+                      <ContactPickerButton
+                        onSelect={(phone) => setFormData(prev => ({ ...prev, phone }))}
+                        onContactSelect={({ phone, name }) =>
+                          setFormData(prev => ({
+                            ...prev,
+                            phone,
+                            fullName: !prev.fullName.trim() && name ? name : prev.fullName
+                          }))
+                        }
+                      />
                     </div>
                   </div>
 
