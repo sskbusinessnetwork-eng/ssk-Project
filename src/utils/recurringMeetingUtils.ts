@@ -428,3 +428,13 @@ export function formatMeetingDateDisplay(
       return parts.displayFull;
   }
 }
+
+export function getMeetingExactDateTime(meeting: { date?: any; time?: string } | null | undefined): Date {
+  if (!meeting || !meeting.date) return new Date();
+  const parts = parseMeetingDateParts(meeting.date, meeting.time || '07:30');
+  if (parts) {
+    return new Date(parts.timestampMs);
+  }
+  return new Date();
+}
+

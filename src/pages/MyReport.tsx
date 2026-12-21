@@ -10,9 +10,20 @@ import { cn } from '../lib/utils';
 import { isMemberActive } from '../utils/memberStatus';
 import { Modal } from '../components/Modal';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
+import {
+  deduplicateReferrals,
+  resolveSlipAmount,
+  buildBusinessTransactions,
+} from '../utils/referralAnalytics';
+import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { isNormalReferral } from '../types';
 import { getDirectorySnapshot, withTimeout } from '../utils/directoryCache';
+import { parseSafeDate } from '../utils/dateUtils';
+import { getMeetingTimestampInIST, isMeetingCancelled, isMeetingDone } from '../utils/recurringMeetingUtils';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { exportReportToCSV, normalizeTextForPDF, ReportExportPayload } from '../utils/reportExport';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 declare var jsPDF: any;
 declare var autoTable: any;
 declare var XLSX: any;
@@ -51,6 +62,8 @@ export function MyReport() {
   const [reportEndDate, setReportEndDate] = useState<string>('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [reportData, setReportData] = useState<any>(null);
+  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
+  const [businessDetailsDirection, setBusinessDetailsDirection] = useState<'all' | 'given' | 'received'>('all');
 
 
 
@@ -74,7 +87,7 @@ export function MyReport() {
 
         if (isMounted) {
           setAllUsersList(snapshot.users || []);
-          setAllReferrals(refsRes.data || []);
+          setAllReferrals(deduplicateReferrals(refsRes.data || []));
           const mappedSlips = (slipsRes.data || []).map((s: any) => {
             const from = String(s.from_user_id || s.fromUserId || s.submitted_by || '');
             const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : (s.sender_id && String(s.sender_id) !== from ? s.sender_id : '')) || '');
@@ -148,8 +161,7 @@ export function MyReport() {
 
   const chapterUsers = useMemo(() => {
     return allUsersList.filter(u => {
-      const isMaster = u.role === 'MASTER_ADMIN' || u.position === 'master_admin';
-      if (isMaster) return false;
+      if (isExcludedAdminMember(u)) return false;
       return String(u.chapter_id || u.chapterId || u.adminId) === String(userChapterId);
     });
   }, [allUsersList, userChapterId]);
@@ -169,9 +181,9 @@ export function MyReport() {
     });
   }, [chapterUsers, allReferrals, oneToOnes, meetings, guestInvitations, allSlips, testimonials, profile, activeDateRange]);
 
-  const totalMembersCount = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN').length;
-  const activePartnersCount = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN' && isMemberActive(u)).length;
-  const inactiveMembersCount = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN' && !isMemberActive(u)).length;
+  const totalMembersCount = chapterUsers.filter(u => !isExcludedAdminMember(u)).length;
+  const activePartnersCount = chapterUsers.filter(u => !isExcludedAdminMember(u) && isMemberActive(u)).length;
+  const inactiveMembersCount = chapterUsers.filter(u => !isExcludedAdminMember(u) && !isMemberActive(u)).length;
 
   // Filter lists by date
   const effectiveReferrals = useMemo(() => {
@@ -216,11 +228,11 @@ export function MyReport() {
 
   const chapterReferralById = useMemo(() => {
     const map = new Map<string, any>();
-    effectiveReferrals.forEach((r) => {
+    allReferrals.forEach((r) => {
       if (r.id) map.set(String(r.id), r);
     });
     return map;
-  }, [effectiveReferrals]);
+  }, [allReferrals]);
 
   const chapterReferrals = useMemo(() => effectiveReferrals.filter(r => {
     if (!isNormalReferral(r)) return false;
@@ -247,8 +259,7 @@ export function MyReport() {
     const ref = chapterReferralById.get(String(s.referralId || s.referral_id || ''));
     const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id);
     if (chapterUserIdSet.has(senderId)) {
-      const val = ref && ref.business_amount ? Number(ref.business_amount) : Number(s.businessValue || s.business_value || s.amount || 0);
-      return acc + val;
+      return acc + resolveSlipAmount(s, ref);
     }
     return acc;
   }, 0), [chapterSlips, chapterReferralById, chapterUserIdSet]);
@@ -257,8 +268,7 @@ export function MyReport() {
     const ref = chapterReferralById.get(String(s.referralId || s.referral_id || ''));
     const receiverId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id) : String(s.fromUserId || s.from_user_id || s.submitted_by);
     if (chapterUserIdSet.has(receiverId)) {
-      const val = ref && ref.business_amount ? Number(ref.business_amount) : Number(s.businessValue || s.business_value || s.amount || 0);
-      return acc + val;
+      return acc + resolveSlipAmount(s, ref);
     }
     return acc;
   }, 0), [chapterSlips, chapterReferralById, chapterUserIdSet]);
@@ -275,22 +285,26 @@ export function MyReport() {
     return chapterUserIdSet.has(receiverId);
   }).length, [chapterSlips, chapterReferralById, chapterUserIdSet]);
 
-  const chapterO2O = useMemo(() => effectiveOneToOnes.filter(m =>
-    chapterUserIdSet.has(String(m.organizer_id || m.creatorId || '')) ||
-    chapterUserIdSet.has(String(m.member_id || ''))
-  ), [effectiveOneToOnes, chapterUserIdSet]);
+  const chapterO2O = useMemo(() => effectiveOneToOnes.filter(m => {
+    const st = String(m.status || '').toUpperCase();
+    if (st === 'CANCELLED' || st === 'CANCELED') return false;
+    return [m.organizer_id, m.creatorId, m.creator_id, m.sender_id, m.member_id, m.receiver_id]
+      .some(id => id && chapterUserIdSet.has(String(id))) ||
+      (Array.isArray(m.participantIds) && m.participantIds.some((pid: any) => chapterUserIdSet.has(String(pid))));
+  }), [effectiveOneToOnes, chapterUserIdSet]);
   
   const oneToOneScheduledCount = chapterO2O.length;
-  const oneToOneMeetingsCount = useMemo(() => chapterO2O.filter(m => m.status === 'COMPLETED').length, [chapterO2O]);
+  const oneToOneMeetingsCount = useMemo(() => chapterO2O.filter(m => String(m.status || '').toUpperCase() === 'COMPLETED').length, [chapterO2O]);
 
-  const chapterMeetings = useMemo(() => effectiveMeetings.filter(m => String(m.chapter_id || m.chapterId) === String(userChapterId)), [effectiveMeetings, userChapterId]);
+  const chapterMeetings = useMemo(() => effectiveMeetings.filter(m => String(m.chapter_id || m.chapterId) === String(userChapterId) && !isMeetingCancelled(m)), [effectiveMeetings, userChapterId]);
   const meetingsCount = chapterMeetings.length;
   const meetingsAttendedCount = useMemo(() => chapterMeetings.filter(m => m.status === 'COMPLETED' || m.isCompleted === true || (m.isCompleted as any) === 'true').length, [chapterMeetings]);
   const upcomingSyncsCount = useMemo(() => {
-    const now = new Date();
+    const nowMs = Date.now();
     return chapterMeetings.filter(m => {
-      const mDate = new Date(m.date || m.meeting_date || m.createdAt);
-      return mDate >= now && m.status !== 'COMPLETED';
+      if (isMeetingDone(m)) return false;
+      const mTs = getMeetingTimestampInIST(m.date || m.meeting_date || m.createdAt, m.time);
+      return mTs !== null && mTs >= nowMs;
     }).length;
   }, [chapterMeetings]);
 
@@ -308,8 +322,8 @@ export function MyReport() {
     if (st !== 'present' && st !== 'attended') return false;
     
     if (activeDateRange) {
-      const d = new Date(g.attendance_updated_at || g.updated_at || g.createdAt || g.created_at || g.date);
-      if (!isDateInRange(d, activeDateRange.start, activeDateRange.end)) return false;
+      const d = parseSafeDate(g.attendance_updated_at || g.updated_at || g.meeting_date || g.createdAt || g.created_at || g.date);
+      if (!d || !isDateInRange(d, activeDateRange.start, activeDateRange.end)) return false;
     }
     
     const gChap = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || (g as any).chapterId || '').trim();
@@ -340,14 +354,12 @@ export function MyReport() {
     
     setIsGenerating(true);
     setTimeout(() => {
-      const start = new Date(reportStartDate);
-      const end = new Date(reportEndDate);
-      end.setHours(23, 59, 59, 999);
-      start.setHours(0, 0, 0, 0);
+      const { start } = getISTDayBounds(reportStartDate);
+      const { end } = getISTDayBounds(reportEndDate);
 
       const isInChapter = (id: any) => {
-        const u = chapterUsers.find(user => String(user.id || user.uid) === String(id));
-        return u && String(u.chapter_id || u.chapterId) === String(userChapterId);
+        if (!id) return false;
+        return chapterUserIdSet.has(String(id));
       };
 
       const isGuestInChapter = (g: any) => {
@@ -360,16 +372,23 @@ export function MyReport() {
       const calcSlipsValue = (slips: any[], refs: any[]) => {
         return slips.reduce((sum, s) => {
           const ref = refs.find(r => String(r.id) === String(s.referralId || s.referral_id));
-          const val = ref && ref.business_amount ? Number(ref.business_amount) : Number(s.businessValue || s.business_value || s.amount || 0);
-          return sum + val;
+          return sum + resolveSlipAmount(s, ref);
         }, 0);
       };
 
+      const isO2OInChapter = (m: any) => {
+        const st = String(m.status || '').toUpperCase();
+        if (st === 'CANCELLED' || st === 'CANCELED') return false;
+        return [m.organizer_id, m.creatorId, m.creator_id, m.sender_id, m.member_id, m.receiver_id]
+          .some(id => isInChapter(id)) ||
+          (Array.isArray(m.participantIds) && m.participantIds.some((pid: any) => isInChapter(pid)));
+      };
+
       // Period Data
-      const pReferrals = allReferrals.filter(r => isDateInRange(r.created_at || r.createdAt, start, end) && isInChapter(r.fromUserId || r.sender_id));
+      const pReferrals = allReferrals.filter(r => isNormalReferral(r) && isDateInRange(r.created_at || r.createdAt, start, end) && isInChapter(r.fromUserId || r.sender_id));
       const pTestimonials = testimonials.filter(t => isDateInRange(t.created_at || t.createdAt, start, end) && isInChapter(t.authorMemberId || t.author_id));
-      const pOneToOnes = oneToOnes.filter(m => isDateInRange(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt, start, end) && (isInChapter(m.organizer_id || m.creatorId) || isInChapter(m.member_id)));
-      const pMeetings = meetings.filter(m => isDateInRange(m.date || m.meeting_date || m.createdAt, start, end) && String(m.chapter_id || m.chapterId) === String(userChapterId));
+      const pOneToOnes = oneToOnes.filter(m => isDateInRange(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt, start, end) && isO2OInChapter(m));
+      const pMeetings = meetings.filter(m => !isMeetingCancelled(m) && isDateInRange(m.date || m.meeting_date || m.createdAt, start, end) && String(m.chapter_id || m.chapterId) === String(userChapterId));
       
       let pMembersAttended = 0;
       pMeetings.forEach(m => {
@@ -379,8 +398,8 @@ export function MyReport() {
       });
 
       const pGuestInvitations = guestInvitations.filter(g => {
-        const d = new Date(g.created_at || g.createdAt);
-        return isDateInRange(d, start, end) && isGuestInChapter(g) && (String(g.status || g.attendance_status || '').toLowerCase() === 'present' || String(g.status || g.attendance_status || '').toLowerCase() === 'attended');
+        const d = parseSafeDate(g.meeting_date || g.attendance_updated_at || g.created_at || g.createdAt);
+        return d && isDateInRange(d, start, end) && isGuestInChapter(g) && (String(g.status || g.attendance_status || '').toLowerCase() === 'present' || String(g.status || g.attendance_status || '').toLowerCase() === 'attended');
       });
 
       const pSlips = allSlips.filter(s => isDateInRange(s.created_at || s.createdAt, start, end) && (isInChapter(s.fromUserId || s.from_user_id || s.submitted_by) || isInChapter(s.toUserId || s.to_user_id)));
@@ -404,16 +423,30 @@ export function MyReport() {
       const pScoreVal = Math.min(100, Math.max(0, Math.round(pGrowthScoreData.score)));
 
       // Cumulative Data
-      const cReferrals = allReferrals.filter(r => new Date(r.created_at || r.createdAt) <= end && isInChapter(r.fromUserId || r.sender_id));
-      const cTestimonials = testimonials.filter(t => new Date(t.created_at || t.createdAt) <= end && isInChapter(t.authorMemberId || t.author_id));
-      const cOneToOnes = oneToOnes.filter(m => new Date(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt) <= end && (isInChapter(m.organizer_id || m.creatorId) || isInChapter(m.member_id)));
+      const endMs = end.getTime();
+      const cReferrals = allReferrals.filter(r => {
+        if (!isNormalReferral(r)) return false;
+        const d = parseSafeDate(r.created_at || r.createdAt);
+        return d && d.getTime() <= endMs && isInChapter(r.fromUserId || r.sender_id);
+      });
+      const cTestimonials = testimonials.filter(t => {
+        const d = parseSafeDate(t.created_at || t.createdAt);
+        return d && d.getTime() <= endMs && isInChapter(t.authorMemberId || t.author_id);
+      });
+      const cOneToOnes = oneToOnes.filter(m => {
+        const d = parseSafeDate(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt);
+        return d && d.getTime() <= endMs && isO2OInChapter(m);
+      });
       
       const cGuestInvitations = guestInvitations.filter(g => {
-        const d = new Date(g.created_at || g.createdAt);
-        return d <= end && isGuestInChapter(g) && (String(g.status || g.attendance_status || '').toLowerCase() === 'present' || String(g.status || g.attendance_status || '').toLowerCase() === 'attended');
+        const d = parseSafeDate(g.meeting_date || g.attendance_updated_at || g.created_at || g.createdAt);
+        return d && d.getTime() <= endMs && isGuestInChapter(g) && (String(g.status || g.attendance_status || '').toLowerCase() === 'present' || String(g.status || g.attendance_status || '').toLowerCase() === 'attended');
       });
 
-      const cSlips = allSlips.filter(s => new Date(s.created_at || s.createdAt) <= end && (isInChapter(s.fromUserId || s.from_user_id || s.submitted_by) || isInChapter(s.toUserId || s.to_user_id)));
+      const cSlips = allSlips.filter(s => {
+        const d = parseSafeDate(s.created_at || s.createdAt);
+        return d && d.getTime() <= endMs && (isInChapter(s.fromUserId || s.from_user_id || s.submitted_by) || isInChapter(s.toUserId || s.to_user_id));
+      });
       const cBusinessSlips = cSlips.filter(s => {
         const ref = allReferrals.find(r => String(r.id) === String(s.referralId || s.referral_id));
         const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id);
@@ -463,9 +496,9 @@ export function MyReport() {
     doc.text("CHAPTER IMPACT REPORT", 105, 28, { align: "center" });
     
     doc.setFontSize(11);
-    doc.text(`Chapter: ${reportData.chapterName}`, 20, 40);
-    doc.text(`Report Period: ${reportData.startDate} - ${reportData.endDate}`, 20, 47);
-    doc.text(`Generated On: ${reportData.generatedDate}`, 20, 54);
+    doc.text(normalizeTextForPDF(`Chapter: ${reportData.chapterName}`), 20, 40);
+    doc.text(normalizeTextForPDF(`Report Period: ${reportData.startDate} - ${reportData.endDate}`), 20, 47);
+    doc.text(normalizeTextForPDF(`Generated On: ${reportData.generatedDate}`), 20, 54);
     
     doc.setFontSize(14);
     doc.setTextColor(229, 57, 53);
@@ -483,7 +516,7 @@ export function MyReport() {
         ['Members Attended', reportData.pMembersAttended],
         ['Visitors Hosted (Attended)', reportData.pVisitorsInvited],
         ['Referrals Shared', reportData.pReferralsShared],
-        ['Business Generated', reportData.pBusinessGenerated],
+        ['Business Generated', normalizeTextForPDF(reportData.pBusinessGenerated)],
         ['One-to-One Meetings', reportData.pOneToOnes],
         ['Testimonials Passed', reportData.pTestimonialsPassed],
         ['Thank You Slips', reportData.pThankYouSlips]
@@ -504,7 +537,7 @@ export function MyReport() {
       startY: finalY + 20,
       head: [['Metric', 'Value']],
       body: [
-        ['Total Business Generated', reportData.cBusinessGenerated],
+        ['Total Business Generated', normalizeTextForPDF(reportData.cBusinessGenerated)],
         ['Total Referrals Shared', reportData.cReferralsShared],
         ['Total Visitors Hosted', reportData.cVisitorsHosted],
         ['Total One-to-One Meetings', reportData.cOneToOnes],
@@ -615,6 +648,51 @@ export function MyReport() {
     });
   };
 
+  const handleDownloadCSV = async () => {
+    if (!reportData) return;
+    await exportReportToCSV({
+      title: `${reportData.chapterName} - Impact Report`,
+      subtitle: `Report Period: ${reportData.startDate} to ${reportData.endDate}`,
+      fileName: `SSK_${reportData.chapterName.replace(/\s+/g, '_')}_Impact_Report_${reportData.startDate}_${reportData.endDate}`,
+      generatedBy: profile?.name || 'Chapter Admin',
+      summary: [{ label: 'Chapter Growth Score', value: `${reportData.pGrowthScore}%` }],
+      sections: [
+        {
+          title: 'Meeting / Period Highlights',
+          columns: [
+            { key: 'metric', header: 'Metric' },
+            { key: 'value', header: 'Value', align: 'right' },
+          ],
+          rows: [
+            { metric: 'Members Attended', value: reportData.pMembersAttended },
+            { metric: 'Visitors Hosted (Attended)', value: reportData.pVisitorsInvited },
+            { metric: 'Referrals Shared', value: reportData.pReferralsShared },
+            { metric: 'Business Generated', value: reportData.pBusinessGenerated },
+            { metric: 'One-to-One Meetings', value: reportData.pOneToOnes },
+            { metric: 'Testimonials Passed', value: reportData.pTestimonialsPassed },
+            { metric: 'Thank You Slips', value: reportData.pThankYouSlips },
+          ],
+        },
+        {
+          title: 'Cumulative Achievements',
+          columns: [
+            { key: 'metric', header: 'Metric' },
+            { key: 'value', header: 'Value', align: 'right' },
+          ],
+          rows: [
+            { metric: 'Total Business Generated', value: reportData.cBusinessGenerated },
+            { metric: 'Total Referrals Shared', value: reportData.cReferralsShared },
+            { metric: 'Total Visitors Hosted', value: reportData.cVisitorsHosted },
+            { metric: 'Total One-to-One Meetings', value: reportData.cOneToOnes },
+            { metric: 'Total Testimonials Passed', value: reportData.cTestimonialsPassed },
+            { metric: 'Total Thank You Slips', value: reportData.cThankYouSlips },
+          ],
+        },
+      ],
+    });
+    triggerSuccessToast('Impact Report CSV downloaded.');
+  };
+
   const handleShareWhatsApp = () => {
     if (!reportData) return;
     const text = `*𝐒𝐒𝐊 𝐁𝐔𝐒𝐈𝐍𝐄𝐒𝐒 𝐍𝐄𝐓𝐖𝐎𝐑𝐊 | 𝐂𝐇𝐀𝐏𝐓𝐄𝐑 𝐈𝐌𝐏𝐀𝐂𝐓 𝐑𝐄𝐏𝐎𝐑𝐓* 🌟\n\n📅 Report Period:\n${reportData.startDate} – ${reportData.endDate}\n\n*𝐌𝐄𝐄𝐓𝐈𝐍𝐆 / 𝐏𝐄𝐑𝐈𝐎𝐃 𝐇𝐈𝐆𝐇𝐋𝐈𝐆𝐇𝐓𝐒*\n\n👥 Members Attended: *${reportData.pMembersAttended}*\n🙋 Visitors Hosted: *${reportData.pVisitorsInvited}*\n🤝 Referrals Shared: *${reportData.pReferralsShared}*\n💰 Business Generated: *${reportData.pBusinessGenerated}*\n☕ One-to-One Meetings: *${reportData.pOneToOnes}*\n🌟 Testimonials Passed: *${reportData.pTestimonialsPassed}*\n📄 Thank You Slips: *${reportData.pThankYouSlips}*\n\n*𝐂𝐔𝐌𝐔𝐋𝐀𝐓𝐈𝐕𝐄 𝐀𝐂𝐇𝐈𝐄𝐕𝐄𝐌𝐄𝐍𝐓𝐒*\n\n💼 Total Business Generated: *${reportData.cBusinessGenerated}*\n🤝 Total Referrals Shared: *${reportData.cReferralsShared}*\n👥 Total Visitors Hosted: *${reportData.cVisitorsHosted}*\n☕ Total One-to-One Meetings: *${reportData.cOneToOnes}*\n🌟 Total Testimonials Passed: *${reportData.cTestimonialsPassed}*\n📄 Total Thank You Slips: *${reportData.cThankYouSlips}*\n\n📊 *Chapter Growth Score: ${reportData.pGrowthScore}%*\n\n📎 Detailed report attached/shared separately.`;
@@ -624,6 +702,92 @@ export function MyReport() {
     waLink.target = '_blank';
     waLink.rel = 'noopener noreferrer';
     waLink.click();
+  };
+
+  const buildChapterOverviewExportPayload = (): ReportExportPayload => {
+    const periodText = activeDateRange
+      ? `${filterStartDate} to ${filterEndDate}`
+      : 'All Time';
+    const scorePercent = Math.min(100, Math.max(0, Math.round(chapterGrowthScoreData.score)));
+    const businessTxRows = buildBusinessTransactions({
+      slips: chapterSlips,
+      referrals: allReferrals,
+      users: allUsersList,
+      viewerProfile: profile,
+      scopedChapterId: userChapterId ? String(userChapterId) : undefined,
+    });
+
+    return {
+      title: formattedChapterTitle,
+      subtitle: `${formattedChapterCardName} - Chapter Analytics & Performance Summary`,
+      fileName: `${formattedChapterCardName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_report`,
+      generatedBy: profile?.name || 'Member',
+      filters: [{ label: 'Date Range', value: periodText }],
+      summary: [
+        { label: 'Chapter Growth Score', value: `${scorePercent}% (${chapterGrowthScoreData.status})` },
+        { label: 'Active Members', value: `${activePartnersCount} / ${totalMembersCount}` },
+        { label: 'Total Business Given', value: `₹${Math.round(businessSentTotal).toLocaleString('en-IN')}` },
+        { label: 'Total Business Received', value: `₹${Math.round(businessReceivedTotal).toLocaleString('en-IN')}` },
+      ],
+      sections: [
+        {
+          title: 'Chapter Overview & Analytics Metrics',
+          columns: [
+            { key: 'metric', header: 'Performance Metric' },
+            { key: 'value', header: 'Value', align: 'right' },
+          ],
+          rows: [
+            { metric: 'Chapter Growth Score', value: `${scorePercent}% (${chapterGrowthScoreData.status})` },
+            { metric: 'Members Analysed', value: chapterGrowthScoreData.membersAnalysed },
+            { metric: 'Completed Workspace Tasks', value: `${chapterGrowthScoreData.completed_tasks} / ${chapterGrowthScoreData.total_tasks}` },
+            { metric: 'Active Members', value: activePartnersCount },
+            { metric: 'Inactive Members', value: inactiveMembersCount },
+            { metric: 'Total Members', value: totalMembersCount },
+            { metric: 'Referrals Sent', value: referralsSentCount },
+            { metric: 'Referrals Received', value: referralsReceivedCount },
+            { metric: 'Business Given (Total)', value: `₹${Math.round(businessSentTotal).toLocaleString('en-IN')}` },
+            { metric: 'Business Given (Slips)', value: businessSentCount },
+            { metric: 'Business Received (Total)', value: `₹${Math.round(businessReceivedTotal).toLocaleString('en-IN')}` },
+            { metric: 'Business Received (Slips)', value: businessReceivedCount },
+            { metric: '1-to-1 Meetings Scheduled', value: oneToOneScheduledCount },
+            { metric: '1-to-1 Meetings Completed', value: oneToOneMeetingsCount },
+            { metric: 'Chapter Meetings Held', value: meetingsCount },
+            { metric: 'Chapter Meetings Completed', value: meetingsAttendedCount },
+            { metric: 'Upcoming Meetings', value: upcomingSyncsCount },
+            { metric: 'Guests Invited', value: guestsInvitedCount },
+            { metric: 'Visitors Attended', value: visitorsAttendedCount },
+            { metric: 'Thank You Slips Sent', value: thankYouSlipsSentCount },
+            { metric: 'Thank You Slips Received', value: thankYouSlipsReceivedCount },
+            { metric: 'Testimonials Given', value: testimonialsGivenCount },
+            { metric: 'Testimonials Received', value: testimonialsReceivedCount },
+          ],
+        },
+        {
+          title: 'Business Value Transactions',
+          columns: [
+            { key: 'date', header: 'Date' },
+            { key: 'referralId', header: 'Referral ID' },
+            { key: 'givenBy', header: 'Given By' },
+            { key: 'receivedBy', header: 'Received By' },
+            { key: 'customerName', header: 'Customer / Business' },
+            { key: 'businessValue', header: 'Business Value (INR)', align: 'right' },
+            { key: 'slipAmount', header: 'Thank You Slip Amount (INR)', align: 'right' },
+            { key: 'status', header: 'Status', align: 'center' },
+          ],
+          rows: businessTxRows.map((row) => ({
+            date: row.date || 'N/A',
+            referralId: row.displayReferralId || row.referralId || 'N/A',
+            givenBy: row.givenByName || '',
+            receivedBy: row.receivedByName || '',
+            customerName: row.customerName || '',
+            businessValue: `₹${Math.round(row.businessValue || 0).toLocaleString('en-IN')}`,
+            slipAmount: `₹${Math.round(row.thankYouSlipAmount || 0).toLocaleString('en-IN')}`,
+            status: row.status || '',
+          })),
+          emptyMessage: 'No business transactions recorded for this chapter/period.',
+        },
+      ],
+    };
   };
 
   if (loading) {
@@ -641,24 +805,31 @@ export function MyReport() {
     <div className="w-full max-w-[1400px] mx-auto space-y-8 pb-20 relative px-4 sm:px-6">
       {/* Top Header Section */}
       <div className="flex flex-col items-center text-center space-y-2 border-b border-white/5 pb-6">
-        <div className="w-full flex justify-between items-center mb-2">
+        <div className="w-full flex flex-wrap justify-between items-center gap-2 mb-2">
           <Link to="/" className="inline-flex items-center gap-1.5 text-xs font-bold text-neutral-400 hover:text-white uppercase tracking-widest transition-colors">
             <ChevronLeft size={14} /> Back To Dashboard
           </Link>
-          {profile?.role === 'CHAPTER_ADMIN' && (
-            <button
-              onClick={() => {
-                setReportData(null);
-                setReportStartDate('');
-                setReportEndDate('');
-                setIsReportModalOpen(true);
-              }}
-              className="bg-[#1F2937]/80 hover:bg-[#1F2937] text-white px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-2 border border-white/10 transition-colors"
-            >
-              <FileText size={14} />
-              REPORT
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            <ReportExportMenu
+              getPayload={buildChapterOverviewExportPayload}
+              label="Export Report"
+              size="sm"
+            />
+            {profile?.role === 'CHAPTER_ADMIN' && (
+              <button
+                onClick={() => {
+                  setReportData(null);
+                  setReportStartDate('');
+                  setReportEndDate('');
+                  setIsReportModalOpen(true);
+                }}
+                className="bg-[#1F2937]/80 hover:bg-[#1F2937] text-white px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-2 border border-white/10 transition-colors"
+              >
+                <FileText size={14} />
+                REPORT
+              </button>
+            )}
+          </div>
         </div>
 
         <h1 className="text-lg sm:text-2xl md:text-3xl font-black text-white tracking-tight uppercase flex items-center justify-center gap-2 sm:gap-3 flex-wrap text-center leading-tight">
@@ -818,6 +989,13 @@ export function MyReport() {
           thankYouSlipsReceivedCount={thankYouSlipsReceivedCount}
           testimonialsGivenCount={testimonialsGivenCount}
           testimonialsReceivedCount={testimonialsReceivedCount}
+          onCardClick={(label) => {
+            const norm = label.toLowerCase();
+            if (norm.includes('business') && !norm.includes('thank')) {
+              setBusinessDetailsDirection('all');
+              setIsBusinessDetailsOpen(true);
+            }
+          }}
         />
       </div>
 
@@ -885,16 +1063,20 @@ export function MyReport() {
                 </p>
               </div>
               
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <button onClick={handleDownloadPDF} className="flex flex-col items-center justify-center gap-2 bg-[#1F2937]/80 hover:bg-[#1F2937] text-white p-4 rounded-xl border border-white/10 transition-all group">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <button onClick={handleDownloadCSV} className="flex flex-col items-center justify-center gap-2 bg-[#1F2937]/80 hover:bg-[#1F2937] text-white p-4 rounded-xl border border-white/10 transition-all group cursor-pointer">
+                  <FileText className="h-6 w-6 text-sky-400 group-hover:scale-110 transition-transform" />
+                  <span className="text-xs font-bold">CSV</span>
+                </button>
+                <button onClick={handleDownloadPDF} className="flex flex-col items-center justify-center gap-2 bg-[#1F2937]/80 hover:bg-[#1F2937] text-white p-4 rounded-xl border border-white/10 transition-all group cursor-pointer">
                   <FileIcon className="h-6 w-6 text-red-400 group-hover:scale-110 transition-transform" />
                   <span className="text-xs font-bold">PDF</span>
                 </button>
-                <button onClick={handleDownloadExcel} className="flex flex-col items-center justify-center gap-2 bg-[#1F2937]/80 hover:bg-[#1F2937] text-white p-4 rounded-xl border border-white/10 transition-all group">
+                <button onClick={handleDownloadExcel} className="flex flex-col items-center justify-center gap-2 bg-[#1F2937]/80 hover:bg-[#1F2937] text-white p-4 rounded-xl border border-white/10 transition-all group cursor-pointer">
                   <FileSpreadsheet className="h-6 w-6 text-emerald-400 group-hover:scale-110 transition-transform" />
                   <span className="text-xs font-bold">Excel</span>
                 </button>
-                <button onClick={handleDownloadWord} className="flex flex-col items-center justify-center gap-2 bg-[#1F2937]/80 hover:bg-[#1F2937] text-white p-4 rounded-xl border border-white/10 transition-all group">
+                <button onClick={handleDownloadWord} className="flex flex-col items-center justify-center gap-2 bg-[#1F2937]/80 hover:bg-[#1F2937] text-white p-4 rounded-xl border border-white/10 transition-all group cursor-pointer">
                   <FileText className="h-6 w-6 text-blue-400 group-hover:scale-110 transition-transform" />
                   <span className="text-xs font-bold">Word</span>
                 </button>
@@ -972,6 +1154,21 @@ export function MyReport() {
           </div>
         </div>
       </Modal>
+
+      <BusinessValueDetailsModal
+        isOpen={isBusinessDetailsOpen}
+        onClose={() => setIsBusinessDetailsOpen(false)}
+        title={`${formattedChapterCardName} — Business Value Details`}
+        transactions={buildBusinessTransactions({
+          slips: chapterSlips,
+          referrals: allReferrals,
+          users: allUsersList,
+          viewerProfile: profile,
+          scopedChapterId: userChapterId ? String(userChapterId) : undefined,
+        })}
+        initialDirection={businessDetailsDirection}
+        showDirectionFilter={false}
+      />
 
     </div>
   );

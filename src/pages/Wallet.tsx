@@ -33,8 +33,12 @@ import {
 import { showError, showSuccess } from '../services/toastService';
 import { cn } from '../lib/utils';
 import { Avatar } from '../components/Avatar';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 import { Modal } from '../components/Modal';
-import { safeFormat as format } from '../utils/dateUtils';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
+import { getTodayISTYMD } from '../utils/memberStatus';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
 
 export function Wallet() {
   const { profile } = useAuth();
@@ -62,7 +66,7 @@ export function Wallet() {
   const [txType, setTxType] = useState<WalletTransactionType>('CREDIT');
   const [amountInput, setAmountInput] = useState<string>('');
   const [paymentType, setPaymentType] = useState<'UPI' | 'CASH'>('UPI');
-  const [txDate, setTxDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [txDate, setTxDate] = useState<string>(() => getTodayISTYMD());
   const [description, setDescription] = useState<string>('');
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -75,8 +79,8 @@ export function Wallet() {
   const formatTxDate = (dateStr?: string) => {
     if (!dateStr) return '-';
     try {
-      const d = new Date(dateStr);
-      if (isNaN(d.getTime())) return dateStr;
+      const d = parseSafeDate(dateStr);
+      if (!d) return dateStr;
       return format(d, 'dd MMM yyyy');
     } catch {
       return dateStr;
@@ -112,7 +116,7 @@ export function Wallet() {
         const rawUsers = await databaseService.list<UserProfile>('users', constraints);
         const validMembers = (rawUsers || [])
           .filter((u: any) => {
-            if (u.role === 'MASTER_ADMIN') return false;
+            if (isExcludedAdminMember(u)) return false;
             if (u.deleted === true || u.deleted === 'true' || u.status === 'DELETED') return false;
             if (profile?.role !== 'MASTER_ADMIN' && userChapId) {
               const uChap = String(u.chapter_id || u.chapterId || '').trim();
@@ -669,7 +673,7 @@ export function Wallet() {
 
             {/* Right: Selected Member's Wallet Transaction History */}
             <div className="lg:col-span-7 bg-[#111827] border border-white/5 rounded-[20px] p-5 sm:p-6 shadow-lg space-y-4">
-              <div className="flex items-center justify-between border-b border-white/5 pb-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-3.5">
                 <div>
                   <h2 className="text-base sm:text-lg font-bold text-white">
                     Wallet Transaction History
@@ -678,9 +682,52 @@ export function Wallet() {
                     {getCleanFullName(selectedMemberProfile?.name)} · Click any transaction for full details
                   </p>
                 </div>
-                <span className="text-xs font-bold text-neutral-400">
-                  {unifiedTransactions.length} {unifiedTransactions.length === 1 ? 'Transaction' : 'Transactions'}
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs font-bold text-neutral-400">
+                    {unifiedTransactions.length} {unifiedTransactions.length === 1 ? 'Transaction' : 'Transactions'}
+                  </span>
+                  <ReportExportMenu
+                    label="Export"
+                    variant="dark"
+                    size="sm"
+                    getPayload={(): ReportExportPayload => {
+                      const memberName = getCleanFullName(selectedMemberProfile?.name) || 'Member';
+                      return {
+                        fileName: `wallet_statement_${memberName}`,
+                        title: `Wallet Transaction Report — ${memberName}`,
+                        subtitle: 'Member Wallet Credits, Debits & Meeting Fee Deductions',
+                        generatedBy: profile?.name || 'Member',
+                        summary: [
+                          { label: 'Available Balance', value: `₹${activeWalletSummary.availableBalance.toLocaleString('en-IN')}` },
+                          { label: 'Total Transactions', value: unifiedTransactions.length },
+                        ],
+                        sections: [
+                          {
+                            title: 'Transactions',
+                            columns: [
+                              { header: 'Date', key: 'date' },
+                              { header: 'Member', key: 'member' },
+                              { header: 'Type', key: 'type' },
+                              { header: 'Amount (INR)', key: 'amount', align: 'right' },
+                              { header: 'Payment Method', key: 'paymentMethod' },
+                              { header: 'For / Reason', key: 'reason' },
+                              { header: 'Description', key: 'description' },
+                            ],
+                            rows: unifiedTransactions.map((tx) => ({
+                              date: formatTxDate(tx.date),
+                              member: memberName,
+                              type: tx.type === 'CREDIT' ? 'Credit' : 'Debit',
+                              amount: `${tx.type === 'CREDIT' ? '+' : '-'}₹${Number(tx.amount || 0).toLocaleString('en-IN')}`,
+                              paymentMethod: formatPaymentMethodLabel(tx.paymentType),
+                              reason: getTransactionReason(tx),
+                              description: tx.description || '-',
+                            })),
+                          },
+                        ],
+                      };
+                    }}
+                  />
+                </div>
               </div>
 
               {unifiedTransactions.length > 0 ? (
@@ -768,7 +815,7 @@ export function Wallet() {
 
           {/* Own Wallet Transaction History */}
           <div className="bg-[#111827] border border-white/5 rounded-[20px] p-5 sm:p-6 shadow-lg space-y-4">
-            <div className="flex items-center justify-between border-b border-white/5 pb-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-3.5">
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-white">
                   Wallet Transaction History
@@ -777,9 +824,50 @@ export function Wallet() {
                   Click any transaction to view full details
                 </p>
               </div>
-              <span className="text-xs font-bold text-neutral-400">
-                {myWallet.transactions.length} {myWallet.transactions.length === 1 ? 'Transaction' : 'Transactions'}
-              </span>
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs font-bold text-neutral-400">
+                  {myWallet.transactions.length} {myWallet.transactions.length === 1 ? 'Transaction' : 'Transactions'}
+                </span>
+                <ReportExportMenu
+                  label="Export"
+                  variant="dark"
+                  size="sm"
+                  getPayload={(): ReportExportPayload => {
+                    const memberName = getCleanFullName(profile?.name) || 'My Wallet';
+                    return {
+                      fileName: `my_wallet_statement_${memberName}`,
+                      title: `My Wallet Statement — ${memberName}`,
+                      subtitle: 'Personal Wallet Credits, Debits & Meeting Contributions',
+                      generatedBy: memberName,
+                      summary: [
+                        { label: 'Available Balance', value: `₹${myWallet.availableBalance.toLocaleString('en-IN')}` },
+                        { label: 'Total Transactions', value: myWallet.transactions.length },
+                      ],
+                      sections: [
+                        {
+                          title: 'Transactions',
+                          columns: [
+                            { header: 'Date', key: 'date' },
+                            { header: 'Type', key: 'type' },
+                            { header: 'Amount (INR)', key: 'amount', align: 'right' },
+                            { header: 'Payment Method', key: 'paymentMethod' },
+                            { header: 'For / Reason', key: 'reason' },
+                            { header: 'Description', key: 'description' },
+                          ],
+                          rows: myWallet.transactions.map((tx) => ({
+                            date: formatTxDate(tx.date),
+                            type: tx.type === 'CREDIT' ? 'Credit' : 'Debit',
+                            amount: `${tx.type === 'CREDIT' ? '+' : '-'}₹${Number(tx.amount || 0).toLocaleString('en-IN')}`,
+                            paymentMethod: formatPaymentMethodLabel(tx.paymentType),
+                            reason: getTransactionReason(tx),
+                            description: tx.description || '-',
+                          })),
+                        },
+                      ],
+                    };
+                  }}
+                />
+              </div>
             </div>
 
             {myWallet.transactions.length > 0 ? (

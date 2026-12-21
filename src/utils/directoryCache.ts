@@ -145,8 +145,16 @@ export async function getDirectorySnapshot(options?: {
       'Loading member directory'
     );
 
+    const activeUsers = (usersRes?.data || []).filter((u: any) => {
+      if (!u) return false;
+      const isDeletedFlag = u.deleted === true || u.deleted === 'true';
+      const st = String(u.status || '').trim().toUpperCase();
+      const ms = String(u.membershipStatus || u.membership_status || '').trim().toUpperCase();
+      return !isDeletedFlag && st !== 'DELETED' && ms !== 'DELETED';
+    });
+
     const snapshot: DirectorySnapshot = {
-      users: usersRes?.data || [],
+      users: activeUsers,
       chapters: chaptersRes?.data || [],
       categories: categoriesRes?.data || [],
       fetchedAt: Date.now()

@@ -60,6 +60,24 @@ export function getSubscriptionDates(u: any): { startDate: Date | null; endDate:
 
 export type SubscriptionStatusType = 'Active' | 'Inactive / Expired' | 'Pending';
 
+export function getTodayISTYMD(now: Date = new Date()): string {
+  const istNow = new Date(now.getTime() + 19_800_000);
+  const y = istNow.getUTCFullYear();
+  const m = String(istNow.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(istNow.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function diffDaysBetweenYMD(fromYmd: string, toYmd: string): number | null {
+  if (!fromYmd || !toYmd) return null;
+  const f = fromYmd.split('-').map(Number);
+  const t = toYmd.split('-').map(Number);
+  if (f.length !== 3 || t.length !== 3 || f.some(isNaN) || t.some(isNaN)) return null;
+  const fromMs = Date.UTC(f[0], f[1] - 1, f[2]);
+  const toMs = Date.UTC(t[0], t[1] - 1, t[2]);
+  return Math.round((toMs - fromMs) / 86_400_000);
+}
+
 export function getSubscriptionStatus(u: any): SubscriptionStatusType {
   if (!u) return 'Inactive / Expired';
   if (u.role === 'MASTER_ADMIN') return 'Active';
@@ -73,12 +91,9 @@ export function getSubscriptionStatus(u: any): SubscriptionStatusType {
     return 'Inactive / Expired';
   }
 
-  const now = new Date();
-  const todayYMD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const todayYMD = getTodayISTYMD();
 
-  // If today's date is strictly AFTER Subscription End Date -> Expired
-  // e.g. today "2027-07-25" > endDateStr "2027-07-24" -> Inactive / Expired
-  // e.g. today "2027-07-24" > endDateStr "2027-07-24" -> false -> Active
+  // If today's date in IST is strictly AFTER Subscription End Date -> Expired
   if (endDateStr && todayYMD > endDateStr) {
     return 'Inactive / Expired';
   }

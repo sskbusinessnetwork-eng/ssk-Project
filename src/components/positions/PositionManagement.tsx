@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { db, updateMemberPositionDirectly } from '../../lib/database';
+import { db, updateMemberPositionDirectly, invalidateDocsCache } from '../../lib/database';
 import { collection, query, where, getDocs, doc, onSnapshot } from '../../lib/database';
 import { UserProfile, ChapterPosition } from '../../types';
 import { useAuth } from '../../hooks/useAuth';
@@ -7,7 +7,7 @@ import { cn, getMemberPositionKey } from '../../lib/utils';
 import { Search, X, User } from 'lucide-react';
 import { supabase } from '../../lib/supabaseClient';
 import { showError, showSuccess, scrollToError } from '../../services/toastService';
-import { fetchWithTimeout } from '../../utils/directoryCache';
+import { fetchWithTimeout, invalidateDirectoryCache } from '../../utils/directoryCache';
 
 interface PositionManagementProps {
   chapterAdminId?: string;
@@ -37,7 +37,7 @@ export function PositionManagement({ chapterAdminId: propChapterAdminId, isMaste
   const [modalPosition, setModalPosition] = useState<ChapterPosition | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
 
-  const effectiveAdminId = isMasterAdmin ? selectedAdminId : profile?.chapter_id || profile?.uid;
+  const effectiveAdminId = isMasterAdmin ? selectedAdminId : (profile?.chapter_id || (profile as any)?.chapterId || profile?.uid || profile?.id);
 
   useEffect(() => {
     if (isMasterAdmin) {
@@ -68,18 +68,25 @@ export function PositionManagement({ chapterAdminId: propChapterAdminId, isMaste
     const q1 = query(collection(db, 'users'), where('chapter_id', '==', effectiveAdminId));
     const q2 = query(collection(db, 'users'), where('uid', '==', effectiveAdminId));
 
+    const isNotDeleted = (u: any) =>
+      !(u?.deleted === true || u?.deleted === 'true' || u?.status === 'DELETED' || u?.membershipStatus === 'DELETED');
+
     const unsub1 = onSnapshot(q1, (snap1) => {
       getDocs(q2).then((snap2: any) => {
-        const adminData = (snap2?.docs || []).map((d: any) => {
-          const data = d.data();
-          const uId = d.id || data.id || data.uid;
-          return { ...data, id: uId, uid: uId } as UserProfile;
-        });
-        const membersData = (snap1?.docs || []).map((d: any) => {
-          const data = d.data();
-          const uId = d.id || data.id || data.uid;
-          return { ...data, id: uId, uid: uId } as UserProfile;
-        });
+        const adminData = (snap2?.docs || [])
+          .map((d: any) => {
+            const data = d.data();
+            const uId = d.id || data.id || data.uid;
+            return { ...data, id: uId, uid: uId } as UserProfile;
+          })
+          .filter(isNotDeleted);
+        const membersData = (snap1?.docs || [])
+          .map((d: any) => {
+            const data = d.data();
+            const uId = d.id || data.id || data.uid;
+            return { ...data, id: uId, uid: uId } as UserProfile;
+          })
+          .filter(isNotDeleted);
         
         const combined = [...adminData, ...membersData];
         const unique = Array.from(new Map(combined.map(item => [item.uid || item.id, item])).values());
@@ -88,11 +95,13 @@ export function PositionManagement({ chapterAdminId: propChapterAdminId, isMaste
         setLoading(false);
       }).catch(err => {
         console.warn("PositionManagement load admin notice:", err);
-        const membersData = (snap1?.docs || []).map((d: any) => {
-          const data = d.data();
-          const uId = d.id || data.id || data.uid;
-          return { ...data, id: uId, uid: uId } as UserProfile;
-        });
+        const membersData = (snap1?.docs || [])
+          .map((d: any) => {
+            const data = d.data();
+            const uId = d.id || data.id || data.uid;
+            return { ...data, id: uId, uid: uId } as UserProfile;
+          })
+          .filter(isNotDeleted);
         setMembers(membersData);
         setLoading(false);
       });
@@ -166,6 +175,9 @@ export function PositionManagement({ chapterAdminId: propChapterAdminId, isMaste
         );
       }
 
+      invalidateDocsCache('users');
+      invalidateDocsCache('chapters');
+      invalidateDirectoryCache();
       showSuccess('Position updated successfully.');
       setIsModalOpen(false);
       setModalPosition(null);

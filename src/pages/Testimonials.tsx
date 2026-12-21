@@ -6,7 +6,9 @@ import { supabase } from '../lib/supabaseClient';
 import { UserProfile, Testimonial, Chapter } from '../types';
 import { MessageSquare, Star, Search, Plus, Trash2, Send, Inbox, Sparkles, Building2, User, ChevronRight } from 'lucide-react';
 import { isValid } from 'date-fns';
-import { safeFormat as format } from '../utils/dateUtils';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
+import { getTodayISTYMD } from '../utils/memberStatus';
+import { invalidateDocsCache } from '../lib/database';
 import { cn } from '../lib/utils';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Avatar } from '../components/Avatar';
@@ -21,6 +23,7 @@ import {
 } from '../components/OfflineReferralMemberSelect';
 import { getCleanFullName, getDisplayPosition as formatPosition, isChapterLeaderRole } from "../utils/authUtils";
 import { getDirectorySnapshot, withTimeout } from '../utils/directoryCache';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 export function Testimonials() {
   const { profile } = useAuth();
@@ -49,8 +52,12 @@ export function Testimonials() {
   const [showDetailModal, setShowDetailModal] = useState(false);
 
   const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
-  const isChapterAdmin = profile?.role === 'CHAPTER_ADMIN' || (profile?.role === 'MEMBER' && profile?.position === 'chapter_admin');
+  const isChapterAdmin = isChapterLeaderRole(profile);
   const userChapterId = profile?.chapter_id || (profile as any)?.chapterId || profile?.adminId;
+  const userCandidateIds = useMemo(
+    () => Array.from(new Set([profile?.uid, (profile as any)?.id].filter(Boolean).map(String))),
+    [profile?.uid, (profile as any)?.id]
+  );
 
   // Auto-open modal if referralId or recipientId is provided in URL params
   useEffect(() => {
@@ -128,6 +135,9 @@ export function Testimonials() {
         String(a.name || '').localeCompare(String(b.name || ''))
       );
       sortedUsers.forEach((u: any) => {
+        if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED' || String(u.membership_status || u.membershipStatus || '').toUpperCase() === 'DELETED') {
+          return;
+        }
         const uId = u.id || u.uid;
         if (!uId) return;
 
@@ -147,10 +157,10 @@ export function Testimonials() {
           u.business_name || u.businessName || extraData.business_name || extraData.businessName || ''
         ).trim();
 
-        userMap[uId] = {
+        const normalizedUser = {
           ...u,
-          uid: uId,
-          id: uId,
+          uid: u.uid || uId,
+          id: u.id || uId,
           name: cleanName,
           photoURL: cleanPhoto,
           chapter_id: chapId || u.chapter_id,
@@ -158,6 +168,10 @@ export function Testimonials() {
           category: resolvedCat,
           businessName: resolvedBusiness
         } as UserProfile;
+
+        userMap[String(uId)] = normalizedUser;
+        if (u.uid) userMap[String(u.uid)] = normalizedUser;
+        if (u.id) userMap[String(u.id)] = normalizedUser;
       });
       setUsers(userMap);
     } catch (e) {
@@ -226,6 +240,7 @@ export function Testimonials() {
     if (window.confirm('Are you sure you want to delete this testimonial?')) {
       try {
         await databaseService.delete('testimonials', id);
+        invalidateDocsCache('testimonials');
         triggerSuccessToast('Testimonial deleted successfully.');
         window.dispatchEvent(new CustomEvent('testimonials-updated'));
       } catch (error: any) {
@@ -249,18 +264,18 @@ export function Testimonials() {
   }, [users, loadUsersAndChapters]);
 
   const receivedTestimonials = useMemo(() => {
-    return testimonials.filter(t => {
-      const recId = t.receiverMemberId || t.receiver_id || (t as any).receiverId;
-      return String(recId || '') === String(currentUserId || '');
+    return testimonials.filter((t: any) => {
+      const recId = String(t.receiverMemberId || t.receiver_id || t.recipientMemberId || t.recipient_id || t.receiverId || '');
+      return userCandidateIds.includes(recId);
     });
-  }, [testimonials, currentUserId]);
+  }, [testimonials, userCandidateIds]);
 
   const sentTestimonials = useMemo(() => {
-    return testimonials.filter(t => {
-      const authId = t.authorMemberId || t.author_id || (t as any).authorId;
-      return String(authId || '') === String(currentUserId || '');
+    return testimonials.filter((t: any) => {
+      const authId = String(t.authorMemberId || t.author_id || t.sender_id || t.fromUserId || t.authorId || '');
+      return userCandidateIds.includes(authId);
     });
-  }, [testimonials, currentUserId]);
+  }, [testimonials, userCandidateIds]);
 
   const filteredTestimonials = useMemo(() => {
     let filtered = testimonials;
@@ -278,43 +293,65 @@ export function Testimonials() {
     // Search filter
     if (deferredSearchQuery.trim()) {
       const q = deferredSearchQuery.toLowerCase().trim();
-      filtered = filtered.filter(t => {
-        const receiver = users[t.receiverMemberId]?.name?.toLowerCase() || '';
-        const author = users[t.authorMemberId]?.name?.toLowerCase() || '';
+      filtered = filtered.filter((t: any) => {
+        const authId = String(t.authorMemberId || t.author_id || t.sender_id || '');
+        const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || '');
+        const receiver = users[recId]?.name?.toLowerCase() || '';
+        const author = users[authId]?.name?.toLowerCase() || '';
         const text = t.testimonial?.toLowerCase() || '';
         const title = t.title?.toLowerCase() || '';
-        const chapter = (users[t.authorMemberId]?.chapterName || chaptersMap[users[t.authorMemberId]?.chapter_id || '']?.chapter_name || '').toLowerCase();
+        const chapter = (users[authId]?.chapterName || chaptersMap[users[authId]?.chapter_id || '']?.chapter_name || '').toLowerCase();
         return receiver.includes(q) || author.includes(q) || text.includes(q) || title.includes(q) || chapter.includes(q);
       });
     }
 
-    return [...filtered].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return [...filtered].sort((a, b) => (parseSafeDate(b.createdAt || (b as any).created_at)?.getTime() || 0) - (parseSafeDate(a.createdAt || (a as any).created_at)?.getTime() || 0));
   }, [testimonials, receivedTestimonials, sentTestimonials, activeTab, deferredSearchQuery, isMasterAdmin, users, chaptersMap]);
 
   const { thisMonthCount, avgRating } = useMemo(() => {
-    const currentMonth = new Date().getMonth();
-    const currentYear = new Date().getFullYear();
+    const todayYmd = getTodayISTYMD();
+    const currentYearMonth = todayYmd.slice(0, 7);
+    const scopedTestimonials = isMasterAdmin
+      ? testimonials
+      : testimonials.filter((t: any) => {
+          const authId = String(t.authorMemberId || t.author_id || '');
+          const recId = String(t.receiverMemberId || t.receiver_id || '');
+          if (userCandidateIds.includes(authId) || userCandidateIds.includes(recId)) return true;
+          if (isChapterAdmin && userChapterId) {
+            const tChap = String(t.chapter_id || t.chapterId || '');
+            if (tChap && tChap === String(userChapterId)) return true;
+            return String(users[authId]?.chapter_id || '') === String(userChapterId) || String(users[recId]?.chapter_id || '') === String(userChapterId);
+          }
+          return false;
+        });
+
     let monthCount = 0;
     let ratingSum = 0;
-    for (const t of testimonials) {
-      const d = new Date(t.createdAt);
-      if (d.getMonth() === currentMonth && d.getFullYear() === currentYear) {
-        monthCount++;
+    for (const t of scopedTestimonials) {
+      const d = parseSafeDate(t.createdAt || (t as any).created_at);
+      if (d) {
+        const ymd = getTodayISTYMD(d);
+        if (ymd.startsWith(currentYearMonth)) {
+          monthCount++;
+        }
       }
       ratingSum += Number(t.rating) || 5;
     }
     return {
       thisMonthCount: monthCount,
-      avgRating: testimonials.length > 0 ? (ratingSum / testimonials.length).toFixed(1) : '0.0'
+      avgRating: scopedTestimonials.length > 0 ? (ratingSum / scopedTestimonials.length).toFixed(1) : '0.0'
     };
-  }, [testimonials]);
+  }, [testimonials, isMasterAdmin, isChapterAdmin, userChapterId, userCandidateIds, users]);
 
   // Active members list for selection
   const selectableMembers = useMemo(() => {
+    const seenIds = new Set<string>();
     const list: UserProfile[] = (Object.values(users) as UserProfile[])
       .filter((u: UserProfile) => {
-        const uId = u.uid || (u as any).id;
-        return uId && uId !== currentUserId && u.role !== 'MASTER_ADMIN';
+        const uId = String(u.uid || (u as any).id || '');
+        if (!uId || seenIds.has(uId)) return false;
+        seenIds.add(uId);
+        return !userCandidateIds.includes(uId) && !isExcludedAdminMember(u);
       })
       .sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' }));
 
@@ -491,7 +528,9 @@ export function Testimonials() {
               const isSentTab = activeTab === 'sent';
 
               // Person being displayed as primary avatar/info
-              const targetUserId = isReceivedTab ? t.authorMemberId : t.receiverMemberId;
+              const authId = String(t.authorMemberId || (t as any).author_id || '');
+              const recId = String(t.receiverMemberId || (t as any).receiver_id || '');
+              const targetUserId = isReceivedTab ? authId : recId;
               const personUser = users[targetUserId];
               const personName = personUser?.name || (isReceivedTab ? 'Sender' : 'Receiver');
               const personPhoto = personUser?.photoURL || (personUser as any)?.avatar_url;
@@ -500,7 +539,7 @@ export function Testimonials() {
               const personSpecificRole = ['President', 'Vice President', 'Treasurer', 'Chapter Admin'].includes(rawPos) ? rawPos : '';
               const personChapter = personUser?.chapterName || chaptersMap[personUser?.chapter_id || '']?.chapter_name || 'Chapter';
 
-              const canDelete = isMasterAdmin || isChapterAdmin || t.authorMemberId === currentUserId;
+              const canDelete = isMasterAdmin || isChapterAdmin || userCandidateIds.includes(authId);
 
               return (
                 <div
@@ -629,21 +668,25 @@ export function Testimonials() {
         }}
         title="Testimonial Details"
       >
-        {selectedTestimonial && (
+        {selectedTestimonial && (() => {
+          const authId = String(selectedTestimonial.authorMemberId || (selectedTestimonial as any).author_id || '');
+          const recId = String(selectedTestimonial.receiverMemberId || (selectedTestimonial as any).receiver_id || '');
+          const detailUser = users[activeTab === 'received' ? authId : recId];
+          return (
           <div className="space-y-4">
             <div className="flex items-center gap-3">
               <Avatar
-                src={users[activeTab === 'received' ? selectedTestimonial.authorMemberId : selectedTestimonial.receiverMemberId]?.photoURL}
-                name={users[activeTab === 'received' ? selectedTestimonial.authorMemberId : selectedTestimonial.receiverMemberId]?.name}
+                src={detailUser?.photoURL}
+                name={detailUser?.name}
                 size="w-12 h-12"
                 className="border border-white/10 rounded-full"
               />
               <div>
                 <p className="font-bold text-white text-lg">
-                  {users[activeTab === 'received' ? selectedTestimonial.authorMemberId : selectedTestimonial.receiverMemberId]?.name || 'Member'}
+                  {detailUser?.name || 'Member'}
                 </p>
                 <p className="text-primary text-sm font-semibold">
-                  {users[activeTab === 'received' ? selectedTestimonial.authorMemberId : selectedTestimonial.receiverMemberId]?.category || users[activeTab === 'received' ? selectedTestimonial.authorMemberId : selectedTestimonial.receiverMemberId]?.businessName || 'Business Owner'}
+                  {detailUser?.category || detailUser?.businessName || 'Business Owner'}
                 </p>
               </div>
             </div>
@@ -669,7 +712,7 @@ export function Testimonials() {
             </p>
 
             <div className="flex justify-between items-center text-xs text-[#9CA3AF] pt-2 border-t border-white/5">
-              <span>{format(new Date(selectedTestimonial.createdAt), 'dd MMM yyyy')}</span>
+              <span>{format(selectedTestimonial.createdAt || (selectedTestimonial as any).created_at, 'dd MMM yyyy')}</span>
               <span className={cn(
                 "px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase tracking-wider border",
                 selectedTestimonial.status === 'APPROVED' ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20" :
@@ -680,7 +723,7 @@ export function Testimonials() {
               </span>
             </div>
             
-            {(isMasterAdmin || isChapterAdmin || selectedTestimonial.authorMemberId === currentUserId) && (
+            {(isMasterAdmin || isChapterAdmin || userCandidateIds.includes(authId)) && (
               <div className="flex justify-end pt-2">
                 <button
                   type="button"
@@ -696,7 +739,8 @@ export function Testimonials() {
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
       </Modal>
 
       {/* Existing Testimonial Submission Modal */}

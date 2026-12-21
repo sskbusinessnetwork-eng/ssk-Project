@@ -13,6 +13,10 @@ import { PositionManagement } from '../components/positions/PositionManagement';
 import { safeFetch } from '../utils/apiUtils';
 import { supabase } from '../lib/supabaseClient';
 import { ContactPickerButton } from '../components/PhoneInputWithPicker';
+import bcrypt from 'bcryptjs';
+import { invalidateDocsCache } from '../lib/database';
+import { invalidateDirectoryCache } from '../utils/directoryCache';
+import { getTodayISTYMD } from '../utils/memberStatus';
 
 export function Admins() {
   const { profile } = useAuth();
@@ -51,15 +55,27 @@ export function Admins() {
     };
   }, []);
 
-  const admins = users.filter(u => u.role === 'CHAPTER_ADMIN');
-  const memberCounts = users.reduce((acc, user) => {
-    if (user.role === 'MEMBER' && user.adminId) {
-      acc[user.adminId] = (acc[user.adminId] || 0) + 1;
-    }
+  const isDeletedUser = (u: any) =>
+    u?.deleted === true || u?.deleted === 'true' || u?.status === 'DELETED' || u?.membershipStatus === 'DELETED';
+
+  const admins = users.filter(u => !isDeletedUser(u) && u.role === 'CHAPTER_ADMIN');
+  const memberCounts = admins.reduce((acc, admin) => {
+    const adminKey = admin.uid || admin.id;
+    const adminChapId = admin.chapter_id || (admin as any).chapterId;
+    const count = users.filter(user => {
+      if (isDeletedUser(user) || user.role !== 'MEMBER') return false;
+      if (adminChapId && user.chapter_id) {
+        return String(user.chapter_id) === String(adminChapId);
+      }
+      return String(user.adminId || (user as any).admin_id || '') === String(adminKey);
+    }).length;
+    if (adminKey) acc[adminKey] = count;
     return acc;
   }, {} as Record<string, number>);
 
   const handleOpenModal = (admin?: UserProfile) => {
+    setError(null);
+    setSuccess(null);
     if (admin) {
       setEditingAdmin(admin);
       setFormData({
@@ -94,57 +110,72 @@ export function Admins() {
 
     try {
       const normalizedPhone = normalizePhoneNumber(formData.phone);
+      const editingId = editingAdmin?.uid || editingAdmin?.id;
       
-      // Check if phone number already exists in Supabase (excluding current admin if editing)
+      // Check if phone number already exists in Supabase (excluding current admin if editing and deleted users)
       const { data: dbExisting, error: dbErr } = await supabase
         .from('users')
-        .select('id')
-        .eq('phone', normalizedPhone)
-        .limit(1);
+        .select('id, deleted, status')
+        .eq('phone', normalizedPhone);
 
       if (dbErr) throw dbErr;
-      const isDuplicate = dbExisting && dbExisting.length > 0 && dbExisting[0].id !== editingAdmin?.uid;
+      const isDuplicate = (dbExisting || []).some((row: any) => {
+        if (row.deleted === true || row.deleted === 'true' || row.status === 'DELETED') return false;
+        return String(row.id) !== String(editingId || '');
+      });
       if (isDuplicate) {
         throw new Error('This phone number is already registered. Please use a different phone number.');
       }
 
-      if (editingAdmin) {
-        // 1. Update Auth via API
-        const updatePayload: any = {
-          uid: editingAdmin.uid,
-          displayName: formData.name,
-          adminUid: profile?.uid
+      if (editingAdmin && editingId) {
+        const updateData: Record<string, any> = {
+          name: formData.name.trim(),
+          phone: normalizedPhone,
+          email: formData.email.trim(),
+          chapterName: formData.chapterName.trim(),
+          businessName: formData.businessName.trim(),
+          membershipStatus: formData.membershipStatus
         };
-        
-        if (formData.password) {
-          updatePayload.password = formData.password;
+
+        if (formData.password && formData.password.trim()) {
+          if (formData.password.trim().length < 6) {
+            throw new Error('Password must be at least 6 characters long.');
+          }
+          updateData.password = bcrypt.hashSync(formData.password.trim(), 10);
+          updateData.password_changed = false;
+          updateData.passwordChanged = false;
+          updateData.must_change_password = true;
+          updateData.mustChangePassword = true;
         }
 
-        /* No need to call update-user API, we update DB directly */
-
-        // 2. Update Firestore Profile
-        await databaseService.update('users', editingAdmin.uid, {
-          name: formData.name,
-          phone: normalizedPhone,
-          email: formData.email,
-          chapterName: formData.chapterName,
-          businessName: formData.businessName,
-          membershipStatus: formData.membershipStatus
-        });
+        await databaseService.update('users', editingId, updateData);
+        invalidateDocsCache('users');
+        invalidateDirectoryCache();
+        window.dispatchEvent(new Event('dashboard-refresh'));
+        window.dispatchEvent(new Event('members-refresh'));
         setSuccess('Admin updated successfully!');
       } else {
-        // 2. Create Firestore Profile
+        if (!formData.password || formData.password.trim().length < 6) {
+          throw new Error('Password must be at least 6 characters long.');
+        }
+
+        const startYMD = getTodayISTYMD();
+        const [sy, sm, sd] = startYMD.split('-').map(Number);
+        const endYMD = new Date(Date.UTC(sy + 1, sm - 1, sd)).toISOString().split('T')[0];
+
         const newAdmin: any = {
-          name: formData.name,
+          name: formData.name.trim(),
           phone: normalizedPhone,
-          email: formData.email,
-          chapterName: formData.chapterName,
-          businessName: formData.businessName,
+          email: formData.email.trim(),
+          chapterName: formData.chapterName.trim(),
+          businessName: formData.businessName.trim(),
+          password: bcrypt.hashSync(formData.password.trim(), 10),
           role: 'CHAPTER_ADMIN',
-          status: 'ACTIVE',
-          membershipStatus: 'ACTIVE',
-          account_status: 'ACTIVE',
-          accountStatus: 'ACTIVE',
+          position: 'chapter_admin',
+          status: formData.membershipStatus || 'ACTIVE',
+          membershipStatus: formData.membershipStatus || 'ACTIVE',
+          account_status: formData.membershipStatus || 'ACTIVE',
+          accountStatus: formData.membershipStatus || 'ACTIVE',
           disabled: false,
           deleted: false,
           blocked: false,
@@ -152,14 +183,20 @@ export function Admins() {
           passwordChanged: false,
           must_change_password: true,
           mustChangePassword: true,
-          subscriptionStart: new Date().toISOString(),
-          subscriptionEnd: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString(),
+          subscriptionStart: startYMD,
+          subscriptionStartDate: startYMD,
+          subscriptionEnd: endYMD,
+          subscriptionEndDate: endYMD,
           subscriptionStatus: 'Active',
           subscriptionType: 'Annual',
           renewalRequested: false,
           createdAt: new Date().toISOString()
         };
         await databaseService.create('users', newAdmin);
+        invalidateDocsCache('users');
+        invalidateDirectoryCache();
+        window.dispatchEvent(new Event('dashboard-refresh'));
+        window.dispatchEvent(new Event('members-refresh'));
         setSuccess('Admin created successfully!');
       }
 
@@ -177,12 +214,11 @@ export function Admins() {
 
   const handleDelete = async (uid: string) => {
     try {
-      // 1. Delete from Auth via API
-      /* Deleted via DB directly below */
-
-      // 2. Delete from Firestore
       await databaseService.delete('users', uid);
-
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
+      window.dispatchEvent(new Event('dashboard-refresh'));
+      window.dispatchEvent(new Event('members-refresh'));
       setDeleteConfirmId(null);
     } catch (error: any) {
       console.error("Error deleting admin: ", error.message);

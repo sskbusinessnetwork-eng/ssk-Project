@@ -2,6 +2,7 @@ import { supabase } from '../lib/supabaseClient';
 import { calculateProfileCompletion } from './profileUtils';
 import { parseSafeDate } from './dateUtils';
 import { isNormalReferral } from '../types';
+import { isExcludedAdminMember } from './adminExclusion';
 
 const IST_OFFSET_MS = 19_800_000; // Asia/Kolkata is fixed UTC+05:30 (no DST)
 
@@ -893,7 +894,7 @@ export function calculateMemberGrowthScoreData(input: {
     try {
       const d = parseSafeDate(dateInput);
       if (d && d.getTime() >= thirtyDaysAgoTime) {
-        const key = formatDateKey(d);
+        const key = getISTDateString(d);
         if (key) activeDates.add(key);
       }
     } catch {
@@ -1020,7 +1021,7 @@ export function calculateChapterGrowthScoreData(input: {
     testimonials = []
   } = input;
 
-  const applicableMembersRaw = chapterMembers.filter(u => (u.role || '').toUpperCase() !== 'MASTER_ADMIN');
+  const applicableMembersRaw = chapterMembers.filter(u => !isExcludedAdminMember(u));
   const applicableMembersMap = new Map();
   for (const m of applicableMembersRaw) {
     const id = m.id || m.uid;

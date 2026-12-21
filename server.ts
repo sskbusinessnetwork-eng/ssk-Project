@@ -564,20 +564,50 @@ async function startServer() {
         }
       }
 
-      // 3. Prepare sanitized invitation payload
+      // 3. Resolve target inviting member (supports Chapter Admin adding on behalf of a chapter member)
+      let inviterRecord: any = caller;
+      const requestedInviterId = String(newInvitation.invited_by || newInvitation.invited_by_user_id || '').trim();
+      if (requestedInviterId && requestedInviterId !== String(caller.id || callerId)) {
+        try {
+          const { data: invUser } = await adminSupabase
+            .from('users')
+            .select('*')
+            .or(`id.eq.${requestedInviterId},uid.eq.${requestedInviterId}`)
+            .maybeSingle();
+          if (invUser) {
+            inviterRecord = invUser;
+          }
+        } catch (invErr) {
+          console.warn("Inviter lookup notice:", invErr);
+        }
+      }
+
+      const resolvedInviterId = inviterRecord?.id || inviterRecord?.uid || requestedInviterId || caller.id || callerId;
+      const resolvedInviterName =
+        inviterRecord?.name ||
+        inviterRecord?.full_name ||
+        inviterRecord?.displayName ||
+        newInvitation.invited_by_name ||
+        caller.name ||
+        'Member';
+      const resolvedInviterRole = inviterRecord
+        ? formatRole(inviterRecord.position || inviterRecord.chapter_position, inviterRecord.role)
+        : (newInvitation.invited_by_role || callerRole);
+
+      // Prepare sanitized invitation payload
       const invitePayload = {
-        invited_by: caller.id || callerId,
-        invited_by_user_id: caller.id || callerId,
+        invited_by: resolvedInviterId,
+        invited_by_user_id: resolvedInviterId,
         created_by: caller.id || callerId,
-        invited_by_name: caller.name || newInvitation.invited_by_name || 'Member',
-        invited_by_role: newInvitation.invited_by_role || callerRole,
+        invited_by_name: resolvedInviterName,
+        invited_by_role: newInvitation.invited_by_role || resolvedInviterRole,
         chapter_id: caller.chapter_id || (meeting ? meeting.chapter_id : newInvitation.chapter_id),
         invited_by_chapter: caller.chapter_id || (meeting ? meeting.chapter_id : newInvitation.chapter_id),
         chapter_name: newInvitation.chapter_name || '',
         guest_name: newInvitation.guest_name,
         guest_phone: newInvitation.guest_phone,
-        guest_whatsapp: newInvitation.guest_whatsapp,
-        business_category: newInvitation.business_category,
+        guest_whatsapp: newInvitation.guest_whatsapp || newInvitation.guest_phone,
+        business_category: newInvitation.business_category || 'General',
         meeting_id: meeting ? meeting.id : newInvitation.meeting_id,
         meeting_title: newInvitation.meeting_title || 'Weekly Chapter Meeting',
         meeting_date: (meeting && meeting.date) || newInvitation.meeting_date,
@@ -603,18 +633,35 @@ async function startServer() {
             .eq('id', caller.id || callerId)
             .maybeSingle();
 
-          let photoStr = userRec?.profile_photo || '';
-          let parts = photoStr.split('|||');
+          let photoUrlPart = '';
           let currentExtra: any = {};
-          if (parts.length > 1) {
-            try { currentExtra = JSON.parse(parts[1]); } catch(e) {}
+          const trimmedPhoto = String(userRec?.profile_photo || '').trim();
+          const hadJsonFormat = trimmedPhoto.startsWith('{');
+          if (hadJsonFormat) {
+            try {
+              const parsed = JSON.parse(trimmedPhoto);
+              if (parsed && typeof parsed === 'object') {
+                photoUrlPart = parsed.url || '';
+                if (parsed.extra && typeof parsed.extra === 'object') {
+                  currentExtra = { ...parsed.extra };
+                }
+              }
+            } catch (e) {}
+          } else if (trimmedPhoto.includes('|||')) {
+            const parts = trimmedPhoto.split('|||');
+            photoUrlPart = parts[0] || '';
+            try { currentExtra = JSON.parse(parts[1] || '{}'); } catch (e) {}
+          } else {
+            photoUrlPart = trimmedPhoto;
           }
           let currentInvs = currentExtra.guest_invitations || [];
           const newInvItem = { ...invitePayload, id: 'inv-' + Date.now() };
           currentInvs.unshift(newInvItem);
           currentExtra.guest_invitations = currentInvs;
-          
-          const newPhotoStr = (parts[0] || '') + '|||' + JSON.stringify(currentExtra);
+
+          const newPhotoStr = hadJsonFormat
+            ? JSON.stringify({ url: photoUrlPart, extra: currentExtra })
+            : `${photoUrlPart}|||${JSON.stringify(currentExtra)}`;
           await adminSupabase.from('users').update({ profile_photo: newPhotoStr }).eq('id', caller.id || callerId);
 
           return res.json({
@@ -970,20 +1017,30 @@ async function startServer() {
       // 3. Update user profile in Supabase database
       const { data: existingUser } = await adminSupabase.from('users').select('profile_photo').eq('id', userId).maybeSingle();
       let extraData: any = {};
-      if (existingUser?.profile_photo?.includes('|||')) {
+      const existingPhotoRaw = String(existingUser?.profile_photo || '').trim();
+      const usesJsonWrapper = existingPhotoRaw.startsWith('{');
+      if (usesJsonWrapper) {
         try {
-          extraData = JSON.parse(existingUser.profile_photo.split('|||')[1] || '{}');
+          const parsed = JSON.parse(existingPhotoRaw);
+          if (parsed?.extra && typeof parsed.extra === 'object') {
+            extraData = { ...parsed.extra };
+          }
+        } catch (e) {}
+      } else if (existingPhotoRaw.includes('|||')) {
+        try {
+          extraData = JSON.parse(existingPhotoRaw.split('|||')[1] || '{}');
         } catch(e) {}
       }
 
-      const newPhotoDbStr = Object.keys(extraData).length > 0 ? `${photoUrl}|||${JSON.stringify(extraData)}` : photoUrl;
+      const newPhotoDbStr = Object.keys(extraData).length > 0
+        ? (usesJsonWrapper ? JSON.stringify({ url: photoUrl, extra: extraData }) : `${photoUrl}|||${JSON.stringify(extraData)}`)
+        : photoUrl;
 
       const { error: dbErr } = await adminSupabase
         .from('users')
         .update({
           profile_photo: newPhotoDbStr,
-          photo_url: photoUrl,
-          photoURL: photoUrl
+          updated_at: new Date().toISOString()
         })
         .eq('id', userId);
 
@@ -993,8 +1050,7 @@ async function startServer() {
           .from('users')
           .update({
             profile_photo: newPhotoDbStr,
-            photo_url: photoUrl,
-            photoURL: photoUrl
+            updated_at: new Date().toISOString()
           })
           .eq('uid', userId);
       }
@@ -1279,8 +1335,11 @@ async function startServer() {
       const hashedPassword = bcrypt.hashSync(rawPassword, 10);
       const finalChapterId = chapter_id || null;
       const finalChapterName = chapter_name || chapterName || null;
-      const finalSubStart = subscriptionStart || subscriptionStartDate || new Date().toISOString().split('T')[0];
-      const finalSubEnd = subscriptionEnd || subscriptionEndDate || new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0];
+      const istNow = new Date(Date.now() + 19_800_000);
+      const istTodayStr = istNow.toISOString().split('T')[0];
+      const istNextYearStr = new Date(Date.UTC(istNow.getUTCFullYear() + 1, istNow.getUTCMonth(), istNow.getUTCDate())).toISOString().split('T')[0];
+      const finalSubStart = subscriptionStart || subscriptionStartDate || istTodayStr;
+      const finalSubEnd = subscriptionEnd || subscriptionEndDate || istNextYearStr;
 
       const userPayload: Record<string, any> = {
         id: newUserId,
@@ -1439,8 +1498,8 @@ async function startServer() {
           .single();
 
         if (error2) {
-          console.warn("Backend insert to thank_you_slips warning:", error2);
-          return res.status(200).json({ success: true, warning: error2.message, data: cleanDbPayload });
+          console.error("Backend insert to thank_you_slips failed:", error2);
+          return res.status(500).json({ success: false, error: error2.message || "Failed to create thank you slip." });
         }
         return res.json({ success: true, data: result2 });
       }
@@ -1592,7 +1651,7 @@ async function startServer() {
   // Meeting Attendance & Collection Update Endpoint
   app.post("/api/meetings/update", async (req, res) => {
     try {
-      const { meetingId, callerId, attendance, amountCollected, paymentStatus, paymentMethods, meetingAmount, memberNotes, isCompleted, guestUpdates, date, time, location, memberCount, guestCount } = req.body || {};
+      const { meetingId, callerId, attendance, amountCollected, paymentStatus, paymentMethods, meetingAmount, memberNotes, isCompleted, guestUpdates, newGuests, date, time, location, memberCount, guestCount } = req.body || {};
       if (!meetingId || !callerId) {
         return res.status(400).json({
           success: false,
@@ -1665,9 +1724,141 @@ async function startServer() {
         }
       }
 
+      const existingMeetingNotes: any = meeting.member_notes || {};
+      const incomingNotes: any = memberNotes || {};
+      const baseUpiRecords: Record<string, any> =
+        existingMeetingNotes.__upiPaymentRecords && typeof existingMeetingNotes.__upiPaymentRecords === 'object'
+          ? { ...existingMeetingNotes.__upiPaymentRecords }
+          : {};
+      const incomingUpiRecords: Record<string, any> =
+        incomingNotes.__upiPaymentRecords && typeof incomingNotes.__upiPaymentRecords === 'object'
+          ? incomingNotes.__upiPaymentRecords
+          : {};
+
+      const mergedUpiRecords: Record<string, any> = { ...baseUpiRecords };
+      const seenTxnRefs = new Map<string, string>();
+      Object.entries(mergedUpiRecords).forEach(([mIdKey, rec]: [string, any]) => {
+        const ref = String(rec?.transactionReference || '').trim().toUpperCase();
+        if (ref) seenTxnRefs.set(ref, mIdKey);
+      });
+
+      for (const [mIdKey, rec] of Object.entries(incomingUpiRecords)) {
+        if (!rec || typeof rec !== 'object') continue;
+        const incomingRef = String((rec as any).transactionReference || '').trim().toUpperCase();
+        if (incomingRef) {
+          const existingOwner = seenTxnRefs.get(incomingRef);
+          if (existingOwner && String(existingOwner) !== String(mIdKey)) {
+            return res.status(409).json({
+              success: false,
+              message: `Duplicate transaction reference "${(rec as any).transactionReference}" is already recorded for another member in this meeting.`,
+              error: "Duplicate UPI transaction reference."
+            });
+          }
+          seenTxnRefs.set(incomingRef, mIdKey);
+        }
+        mergedUpiRecords[mIdKey] = {
+          ...(rec as any),
+          paymentKey: `${meetingId}:${mIdKey}`,
+          meetingId: String(meetingId),
+          memberId: String(mIdKey),
+          paymentMethod: 'UPI',
+          paymentStatus: 'PAID'
+        };
+      }
+
+      const validateIndianPhoneServer = (rawPhone?: string | null) => {
+        const raw = String(rawPhone ?? '').trim();
+        if (!raw) return { valid: false, digits10: '', error: 'Guest phone number is required.' };
+        if (/[a-zA-Z]/.test(raw.replace(/^tel:/i, '').trim())) {
+          return { valid: false, digits10: '', error: 'Please enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).' };
+        }
+        let d = raw.replace(/\D+/g, '');
+        if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
+        else if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+        if (!/^[6-9]\d{9}$/.test(d)) {
+          return { valid: false, digits10: d, error: 'Please enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).' };
+        }
+        return { valid: true, digits10: d };
+      };
+
+      const hasGuestEdits = Array.isArray(guestUpdates) && guestUpdates.some((g: any) =>
+        g && (g.guest_name !== undefined || g.guest_phone !== undefined || g.invited_by !== undefined)
+      );
+      const hasNewGuests = Array.isArray(newGuests) && newGuests.length > 0;
+
+      if (hasGuestEdits || hasNewGuests) {
+        const { data: currentMeetingGuests } = await adminSupabase
+          .from('guest_invitations')
+          .select('id, guest_phone, guest_whatsapp')
+          .eq('meeting_id', meetingId);
+
+        const phoneOwnerMap = new Map<string, string>();
+        const updatedGuestIdSet = new Set(
+          (Array.isArray(guestUpdates) ? guestUpdates : []).map((g: any) => String(g?.id || '')).filter(Boolean)
+        );
+        for (const existingG of currentMeetingGuests || []) {
+          const gId = String(existingG.id || '');
+          if (gId && updatedGuestIdSet.has(gId)) continue;
+          const v = validateIndianPhoneServer(existingG.guest_phone || existingG.guest_whatsapp);
+          if (v.digits10.length === 10) phoneOwnerMap.set(v.digits10, gId);
+        }
+
+        if (Array.isArray(guestUpdates)) {
+          for (const g of guestUpdates) {
+            if (!g || !g.id) continue;
+            if (g.guest_name !== undefined && !String(g.guest_name).trim()) {
+              return res.status(400).json({ success: false, message: 'Guest Name is required.', error: 'Guest Name is required.' });
+            }
+            if (g.guest_phone !== undefined) {
+              const pv = validateIndianPhoneServer(g.guest_phone);
+              if (!pv.valid) {
+                return res.status(400).json({ success: false, message: pv.error, error: pv.error });
+              }
+              const owner = phoneOwnerMap.get(pv.digits10);
+              if (owner && owner !== String(g.id)) {
+                return res.status(409).json({
+                  success: false,
+                  message: `Duplicate guest phone number (${pv.digits10}) is already added to this meeting.`,
+                  error: 'DUPLICATE_MEETING_GUEST'
+                });
+              }
+              phoneOwnerMap.set(pv.digits10, String(g.id));
+            }
+            if (g.invited_by !== undefined && !String(g.invited_by).trim() && !String(g.invited_by_name || '').trim()) {
+              return res.status(400).json({ success: false, message: 'Inviter Name (Invited By) is required.', error: 'Inviter Name is required.' });
+            }
+          }
+        }
+
+        if (Array.isArray(newGuests)) {
+          for (let idx = 0; idx < newGuests.length; idx++) {
+            const ng = newGuests[idx];
+            if (!String(ng?.guest_name || '').trim()) {
+              return res.status(400).json({ success: false, message: 'Guest Name is required.', error: 'Guest Name is required.' });
+            }
+            const pv = validateIndianPhoneServer(ng?.guest_phone);
+            if (!pv.valid) {
+              return res.status(400).json({ success: false, message: pv.error, error: pv.error });
+            }
+            if (!String(ng?.invited_by || '').trim() && !String(ng?.invited_by_name || '').trim()) {
+              return res.status(400).json({ success: false, message: 'Inviter Name (Invited By) is required.', error: 'Inviter Name is required.' });
+            }
+            if (phoneOwnerMap.has(pv.digits10)) {
+              return res.status(409).json({
+                success: false,
+                message: `Duplicate guest phone number (${pv.digits10}) is already added to this meeting.`,
+                error: 'DUPLICATE_MEETING_GUEST'
+              });
+            }
+            phoneOwnerMap.set(pv.digits10, `new_${idx}`);
+          }
+        }
+      }
+
       const existingNotes = {
-        ...(meeting.member_notes || {}),
-        ...(memberNotes || {})
+        ...existingMeetingNotes,
+        ...incomingNotes,
+        ...(Object.keys(mergedUpiRecords).length > 0 ? { __upiPaymentRecords: mergedUpiRecords } : {})
       };
 
       const updatePayload: any = {
@@ -1771,22 +1962,56 @@ async function startServer() {
 
       if (guestUpdates && Array.isArray(guestUpdates)) {
         for (const guest of guestUpdates) {
-          const payload = {
-            status: guest.status,
-            attendance_status: guest.status,
-            attendance_updated_by: caller.uid || caller.id,
-            attendance_updated_by_name: caller.name || caller.full_name,
-            attendance_updated_at: new Date().toISOString(),
+          if (!guest || !guest.id) continue;
+          const payload: Record<string, any> = {
             updated_at: new Date().toISOString()
           };
-          
+          if (guest.status !== undefined) {
+            payload.status = guest.status;
+            payload.attendance_status = guest.status;
+            payload.attendance_updated_by = caller.uid || caller.id;
+            payload.attendance_updated_by_name = caller.name || caller.full_name;
+            payload.attendance_updated_at = new Date().toISOString();
+          }
+          if (guest.guest_name !== undefined) {
+            payload.guest_name = String(guest.guest_name).trim();
+          }
+          if (guest.guest_phone !== undefined) {
+            const pv = validateIndianPhoneServer(guest.guest_phone);
+            const cleanDigits = pv.digits10 || String(guest.guest_phone).trim();
+            payload.guest_phone = cleanDigits;
+            payload.guest_whatsapp = cleanDigits;
+          }
+          if (guest.invited_by !== undefined || guest.invited_by_name !== undefined) {
+            let nextInviterId = String(guest.invited_by || '').trim();
+            let nextInviterName = String(guest.invited_by_name || '').trim();
+            if (nextInviterId) {
+              try {
+                const { data: invRow } = await adminSupabase
+                  .from('users')
+                  .select('id, uid, name, full_name, displayName')
+                  .or(`id.eq.${nextInviterId},uid.eq.${nextInviterId}`)
+                  .maybeSingle();
+                if (invRow) {
+                  nextInviterId = invRow.id || invRow.uid || nextInviterId;
+                  nextInviterName = invRow.name || invRow.full_name || invRow.displayName || nextInviterName;
+                }
+              } catch {}
+              payload.invited_by = nextInviterId;
+              payload.invited_by_user_id = nextInviterId;
+            }
+            if (nextInviterName) {
+              payload.invited_by_name = nextInviterName;
+            }
+          }
+
           await adminSupabase
             .from('guest_invitations')
             .update(payload)
             .eq('id', guest.id);
-            
+
           if (guest.status === 'Present' && guest.wasNotPresent) {
-            const inviterId = guest.inviterId;
+            const inviterId = guest.invited_by || guest.inviterId;
             if (inviterId) {
                const { data: inviterData } = await adminSupabase
                  .from('users')
@@ -1806,10 +2031,65 @@ async function startServer() {
         }
       }
 
+      const createdGuests: any[] = [];
+      if (newGuests && Array.isArray(newGuests) && newGuests.length > 0) {
+        const meetingChapId = meeting.chapter_id || meeting.chapterId || caller.chapter_id || caller.chapterId || '';
+        for (const ng of newGuests) {
+          const pv = validateIndianPhoneServer(ng.guest_phone);
+          let invId = String(ng.invited_by || '').trim();
+          let invName = String(ng.invited_by_name || '').trim();
+          if (invId) {
+            try {
+              const { data: invRow } = await adminSupabase
+                .from('users')
+                .select('id, uid, name, full_name, displayName')
+                .or(`id.eq.${invId},uid.eq.${invId}`)
+                .maybeSingle();
+              if (invRow) {
+                invId = invRow.id || invRow.uid || invId;
+                invName = invRow.name || invRow.full_name || invRow.displayName || invName;
+              }
+            } catch {}
+          }
+          const gStatus = String(ng.status || 'Pending').trim() || 'Pending';
+          const insertRow = {
+            meeting_id: meetingId,
+            chapter_id: meetingChapId,
+            invited_by_chapter: meetingChapId,
+            invited_by: invId || caller.id || callerId,
+            invited_by_user_id: invId || caller.id || callerId,
+            created_by: caller.id || callerId,
+            invited_by_name: invName || caller.name || 'Member',
+            invited_by_role: 'Member',
+            guest_name: String(ng.guest_name).trim(),
+            guest_phone: pv.digits10,
+            guest_whatsapp: pv.digits10,
+            business_category: 'General',
+            meeting_title: meeting.title || 'Weekly Chapter Meeting',
+            meeting_date: date || meeting.date,
+            meeting_time: time || meeting.time || '10:00 AM',
+            venue: location !== undefined ? location : (meeting.venue || meeting.location || 'SSK Business Hall'),
+            status: gStatus,
+            attendance_status: gStatus,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          };
+          const { data: insertedGuest } = await adminSupabase
+            .from('guest_invitations')
+            .insert([insertRow])
+            .select()
+            .maybeSingle();
+          if (insertedGuest) {
+            createdGuests.push(insertedGuest);
+          }
+        }
+      }
+
       return res.json({
         success: true,
         message: "Meeting attendance & collection updated successfully.",
-        data: updatedMeetingRow
+        data: updatedMeetingRow,
+        createdGuests
       });
     } catch (err: any) {
       console.error("Error in /api/meetings/update:", err);

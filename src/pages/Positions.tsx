@@ -1,6 +1,6 @@
 import { Avatar } from '../components/Avatar';
 import React, { useState, useEffect } from 'react';
-import { db, updateMemberPositionDirectly } from '../lib/database';
+import { db, updateMemberPositionDirectly, invalidateDocsCache } from '../lib/database';
 import { collection, query, where, getDocs, doc, addDoc, onSnapshot } from '../lib/database';
 import { UserProfile, ChapterPosition, Chapter } from '../types';
 import { useAuth } from '../hooks/useAuth';
@@ -10,7 +10,7 @@ import { isValid } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
 import { supabase } from '../lib/supabaseClient';
 import { showError, showSuccess, scrollToError } from '../services/toastService';
-import { fetchWithTimeout } from '../utils/directoryCache';
+import { fetchWithTimeout, invalidateDirectoryCache } from '../utils/directoryCache';
 
 const POSITIONS: { key: ChapterPosition; label: string }[] = [
   { key: 'member', label: 'Member' },
@@ -44,11 +44,19 @@ export function Positions() {
         }).catch(err => {
           console.warn("Positions load all chapters notice:", err);
         });
-      } else if (profile?.uid) {
-        // For Chapter Admin
-        const myChapterQuery = query(collection(db, 'chapters'), where('chapter_admin_id', '==', profile.uid));
-        getDocs(myChapterQuery).then((snap: any) => {
-          const found = (snap?.docs || []).map((d: any) => ({ id: d.id, ...d.data() } as Chapter));
+      } else if (profile?.uid || profile?.id) {
+        const myChapId = profile?.chapter_id || (profile as any)?.chapterId;
+        const myCandidateIds = new Set([profile.uid, profile.id].filter(Boolean).map(String));
+        const allChaptersQuery = query(collection(db, 'chapters'));
+        getDocs(allChaptersQuery).then((snap: any) => {
+          const allChaps = (snap?.docs || []).map((d: any) => ({ id: d.id, ...d.data() } as any));
+          const found = allChaps.filter((c: any) =>
+            (myChapId && String(c.id) === String(myChapId)) ||
+            myCandidateIds.has(String(c.chapter_admin_id || '')) ||
+            myCandidateIds.has(String(c.president_id || '')) ||
+            myCandidateIds.has(String(c.vice_president_id || '')) ||
+            myCandidateIds.has(String(c.treasurer_id || ''))
+          ) as Chapter[];
           setChapters(found);
           if (found.length > 0 && !selectedChapterId) {
             setSelectedChapterId(found[0].id);
@@ -63,7 +71,7 @@ export function Positions() {
     const handleRefresh = () => fetchChapters();
     window.addEventListener('dashboard-refresh', handleRefresh);
     return () => window.removeEventListener('dashboard-refresh', handleRefresh);
-  }, [isMasterAdmin, profile?.uid]);
+  }, [isMasterAdmin, profile?.uid, profile?.id, profile?.chapter_id]);
 
   // Load members of selected chapter
   useEffect(() => {
@@ -78,7 +86,11 @@ export function Positions() {
     // Subscribe to members
     const qMembers = query(collection(db, 'users'), where('chapter_id', '==', selectedChapterId));
     const unsub1 = onSnapshot(qMembers, (snap) => {
-      setMembers((snap?.docs || []).map(d => ({ uid: d.id, ...d.data() } as UserProfile)));
+      setMembers((snap?.docs || []).map(d => {
+        const data = d.data();
+        const uId = d.id || data.id || data.uid;
+        return { ...data, id: uId, uid: uId } as UserProfile;
+      }));
       setLoading(false);
     });
 
@@ -168,6 +180,9 @@ export function Positions() {
         new Promise((_, reject) => setTimeout(() => reject(new Error('Update request timed out after 10 seconds')), 10000))
       ]);
 
+      invalidateDocsCache('users');
+      invalidateDocsCache('chapters');
+      invalidateDirectoryCache();
       showSuccess('Position updated successfully.');
       // Trigger realtime updates across all pages
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
@@ -357,7 +372,7 @@ export function Positions() {
                 {history.map(item => (
                   <tr key={item.id} className="hover:bg-white/5 even:bg-white/[0.02] border-b border-white/[0.06] transition-colors">
                     <td className="p-4 text-sm text-neutral-400 whitespace-nowrap">
-                      {format(new Date(item.date), 'dd MMM yyyy, h:mm a')}
+                      {format(item.date, 'dd MMM yyyy, h:mm a')}
                     </td>
                     <td className="p-4 text-sm font-medium text-white">
                       {item.changedByName}

@@ -7,38 +7,41 @@ import { AuthProvider } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
+import { LandingPage } from './pages/LandingPage';
+import { useAuth } from './hooks/useAuth';
+import { getDashboardPath } from './utils/authUtils';
+import { attemptChunkRecoveryReload, isDynamicImportError } from './utils/chunkRecovery';
 
-import { routeLoaders } from './routes/routeLoaders';
+import { lazyRouteLoaders } from './routes/routeLoaders';
 
-// Route-based code splitting for optimal bundle size and Lighthouse performance
-const LandingPage = lazy(routeLoaders.landing);
-const Register = lazy(routeLoaders.register);
-const Login = lazy(routeLoaders.login);
-const Analytics = lazy(routeLoaders.analytics);
-const MyReport = lazy(routeLoaders.myReport);
-const Activity = lazy(routeLoaders.activity);
-const Testimonials = lazy(routeLoaders.testimonials);
-const TestimonialReports = lazy(routeLoaders.testimonialReports);
-const Positions = lazy(routeLoaders.positions);
-const ManageChapter = lazy(routeLoaders.manageChapter);
-const OnboardMember = lazy(routeLoaders.onboardMember);
-const SetPassword = lazy(routeLoaders.setPassword);
-const Profile = lazy(routeLoaders.profile);
-const Categories = lazy(routeLoaders.categories);
-const Admins = lazy(routeLoaders.admins);
-const Members = lazy(routeLoaders.members);
-const Meetings = lazy(routeLoaders.meetings);
-const Guests = lazy(routeLoaders.guests);
-const OneToOneMeetings = lazy(routeLoaders.oneToOneMeetings);
-const Connections = lazy(routeLoaders.connections);
-const Notifications = lazy(routeLoaders.notifications);
-const SubscriptionExpired = lazy(routeLoaders.subscriptionExpired);
-const Reports = lazy(routeLoaders.reports);
-const ManageSubscriptions = lazy(routeLoaders.manageSubscriptions);
-const Settings = lazy(routeLoaders.settings);
-const MemberTYS = lazy(routeLoaders.memberTYS);
-const FuturePresentations = lazy(routeLoaders.futurePresentations);
-const Wallet = lazy(routeLoaders.wallet);
+// Route-based code splitting with automatic retry & stale-chunk recovery
+const Register = lazy(lazyRouteLoaders.register);
+const Login = lazy(lazyRouteLoaders.login);
+const Analytics = lazy(lazyRouteLoaders.analytics);
+const MyReport = lazy(lazyRouteLoaders.myReport);
+const Activity = lazy(lazyRouteLoaders.activity);
+const Testimonials = lazy(lazyRouteLoaders.testimonials);
+const TestimonialReports = lazy(lazyRouteLoaders.testimonialReports);
+const Positions = lazy(lazyRouteLoaders.positions);
+const ManageChapter = lazy(lazyRouteLoaders.manageChapter);
+const OnboardMember = lazy(lazyRouteLoaders.onboardMember);
+const SetPassword = lazy(lazyRouteLoaders.setPassword);
+const Profile = lazy(lazyRouteLoaders.profile);
+const Categories = lazy(lazyRouteLoaders.categories);
+const Admins = lazy(lazyRouteLoaders.admins);
+const Members = lazy(lazyRouteLoaders.members);
+const Meetings = lazy(lazyRouteLoaders.meetings);
+const Guests = lazy(lazyRouteLoaders.guests);
+const OneToOneMeetings = lazy(lazyRouteLoaders.oneToOneMeetings);
+const Connections = lazy(lazyRouteLoaders.connections);
+const Notifications = lazy(lazyRouteLoaders.notifications);
+const SubscriptionExpired = lazy(lazyRouteLoaders.subscriptionExpired);
+const Reports = lazy(lazyRouteLoaders.reports);
+const ManageSubscriptions = lazy(lazyRouteLoaders.manageSubscriptions);
+const Settings = lazy(lazyRouteLoaders.settings);
+const MemberTYS = lazy(lazyRouteLoaders.memberTYS);
+const FuturePresentations = lazy(lazyRouteLoaders.futurePresentations);
+const Wallet = lazy(lazyRouteLoaders.wallet);
 
 function RouteFallback() {
   return (
@@ -48,12 +51,40 @@ function RouteFallback() {
   );
 }
 
+function RootRoute() {
+  const { user, profile, loading } = useAuth();
+
+  if (loading || (user && !profile)) {
+    return (
+      <div className="min-h-screen bg-[#0F2040] flex items-center justify-center">
+        <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-[#F97316]"></div>
+      </div>
+    );
+  }
+
+  if (user && profile) {
+    return <Navigate to={getDashboardPath(profile.role, profile.position)} replace />;
+  }
+
+  return <LandingPage />;
+}
+
 export default function App() {
   useEffect(() => {
+    const handleVitePreloadError = (event: Event) => {
+      event.preventDefault();
+      attemptChunkRecoveryReload();
+    };
+
     // Global uncaught error and rejection listeners
     const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
       // Prevent browser default logging if already handled or empty
       if (!event.reason) {
+        event.preventDefault?.();
+        return;
+      }
+
+      if (isDynamicImportError(event.reason) && attemptChunkRecoveryReload()) {
         event.preventDefault?.();
         return;
       }
@@ -78,6 +109,10 @@ export default function App() {
         return;
       }
       const msg = event.message || event.error?.message || '';
+      if (isDynamicImportError(event.error || msg) && attemptChunkRecoveryReload()) {
+        event.preventDefault?.();
+        return;
+      }
       const isIgnorable = !msg || 
         msg.includes('ResizeObserver') || 
         msg.includes('Script error') || 
@@ -90,10 +125,12 @@ export default function App() {
       event.preventDefault?.();
     };
 
+    window.addEventListener('vite:preloadError', handleVitePreloadError);
     window.addEventListener('unhandledrejection', handleUnhandledRejection);
     window.addEventListener('error', handleGlobalError);
 
     return () => {
+      window.removeEventListener('vite:preloadError', handleVitePreloadError);
       window.removeEventListener('unhandledrejection', handleUnhandledRejection);
       window.removeEventListener('error', handleGlobalError);
     };
@@ -107,7 +144,7 @@ export default function App() {
           <Router>
             <Suspense fallback={<RouteFallback />}>
               <Routes>
-                <Route path="/" element={<LandingPage />} />
+                <Route path="/" element={<RootRoute />} />
                 <Route path="/register" element={<Register />} />
                 <Route path="/login" element={<Login />} />
                 <Route path="/subscription-expired" element={<SubscriptionExpired />} />

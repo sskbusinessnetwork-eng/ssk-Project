@@ -17,6 +17,8 @@ import { PhoneInputWithPicker } from '../components/PhoneInputWithPicker';
 import { TopPerformingMembersSection } from '../components/TopPerformingMembersSection';
 import { safeFormat as format } from '../utils/dateUtils';
 import { normalizePhoneDigits, isSamePhoneNumber } from '../utils/phoneUtils';
+import { getTodayISTYMD } from '../utils/memberStatus';
+import { extractMemberExtraData } from '../components/OfflineReferralMemberSelect';
 
 // Reusable animation variants
 const fadeUp = {
@@ -814,7 +816,7 @@ const GuestRegistrationSection = React.memo(function GuestRegistrationSection({
     const fetchMeeting = async () => {
       setIsFetchingMeeting(true);
       try {
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = getTodayISTYMD();
         const { data: meetingsData } = await supabase
           .from('meetings')
           .select('*')
@@ -886,6 +888,10 @@ const GuestRegistrationSection = React.memo(function GuestRegistrationSection({
       const { data: existingUsers } = await supabase.from('users').select('*');
       if (existingUsers && existingUsers.length > 0) {
         for (const u of existingUsers) {
+          if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED' || String(u.membership_status || '').toUpperCase() === 'DELETED') {
+            continue;
+          }
+          const extra = extractMemberExtraData(u.profile_photo);
           const userPhones = [
             u.phone,
             u.mobile,
@@ -893,16 +899,11 @@ const GuestRegistrationSection = React.memo(function GuestRegistrationSection({
             u.phone_number,
             u.whatsapp,
             u.whatsapp_number,
-            u.contactPhone
+            u.contactPhone,
+            extra.phone,
+            extra.mobile,
+            extra.whatsapp
           ];
-          if (u.profile_photo && typeof u.profile_photo === 'string' && u.profile_photo.includes('|||')) {
-            try {
-              const extra = JSON.parse(u.profile_photo.split('|||')[1] || '{}');
-              if (extra.phone) userPhones.push(extra.phone);
-              if (extra.mobile) userPhones.push(extra.mobile);
-              if (extra.whatsapp) userPhones.push(extra.whatsapp);
-            } catch (err) {}
-          }
           if (userPhones.some(p => isSamePhoneNumber(p, rawPhone))) {
             const memberName = u.name || u.full_name || 'Member';
             const memberPos = u.position || u.chapter_position || u.role || 'Member';
@@ -1135,7 +1136,7 @@ const GuestRegistrationSection = React.memo(function GuestRegistrationSection({
                       <div className="space-y-2 md:space-y-3">
                         <label className="block text-[10px] md:text-[12px] font-extrabold text-[#6B7280] uppercase tracking-[3px] ml-2">Meeting Date</label>
                         <div className="w-full h-12 md:h-14 px-5 md:px-6 bg-[#F9FAFB] border border-[#E5E7EB] rounded-[12px] md:rounded-[16px] flex items-center font-medium text-[14px] text-[#0F2040]">
-                          {formData.meetingDate ? format(new Date(formData.meetingDate), 'dd MMM yyyy') : 'Nil'}
+                          {formData.meetingDate ? format(formData.meetingDate, 'dd MMM yyyy') : 'Nil'}
                         </div>
                       </div>
                       <div className="space-y-2 md:space-y-3">

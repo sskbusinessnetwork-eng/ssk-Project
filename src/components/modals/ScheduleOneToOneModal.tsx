@@ -16,6 +16,9 @@ import {
 } from '../OfflineReferralMemberSelect';
 import { getCleanFullName, getDisplayPosition } from '../../utils/authUtils';
 import { getDirectorySnapshot, fetchWithTimeout, withTimeout } from '../../utils/directoryCache';
+import { getTodayISTYMD } from '../../utils/memberStatus';
+import { invalidateDocsCache } from '../../lib/database';
+import { isExcludedAdminMember } from '../../utils/adminExclusion';
 
 interface ScheduleOneToOneModalProps {
   isOpen: boolean;
@@ -79,10 +82,12 @@ export function ScheduleOneToOneModal({
       if (isMountedRef.current && usersData) {
         const mapped = usersData
           .filter((u: any) => {
+            if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED' || String(u.membership_status || u.membershipStatus || '').toUpperCase() === 'DELETED') {
+              return false;
+            }
             const uId = u.id || u.uid;
             const isCurrentUser = String(uId).trim().toLowerCase() === String(currentUserId).trim().toLowerCase();
-            const isMaster = u.role === 'MASTER_ADMIN';
-            return !isCurrentUser && !isMaster;
+            return !isCurrentUser && !isExcludedAdminMember(u, snapshot.chapters);
           })
           .map((u: any) => {
             const rawPhoto = u.profile_photo || u.photo_url || u.photoURL || '';
@@ -313,6 +318,7 @@ export function ScheduleOneToOneModal({
         console.warn('1-to-1 notification notice:', notifErr);
       }
 
+      invalidateDocsCache('one_to_one_meetings');
       showSuccess('One-to-One Meeting scheduled successfully.');
       window.dispatchEvent(new CustomEvent('onetoone-updated'));
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
@@ -488,7 +494,7 @@ export function ScheduleOneToOneModal({
               required
               type="date"
               value={formData.date}
-              min={new Date().toISOString().split('T')[0]}
+              min={getTodayISTYMD()}
               onChange={(e) => setFormData({ ...formData, date: e.target.value })}
               className="w-full px-3.5 py-3 bg-[#151C2E] border border-white/10 text-white rounded-xl focus:ring-2 focus:ring-primary outline-none text-sm"
             />

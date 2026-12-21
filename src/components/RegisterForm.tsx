@@ -8,7 +8,7 @@ import {  doc, setDoc, collection, getDocs, query, where, limit  } from '../lib/
 import { UserRole } from '../types';
 import { Link } from 'react-router-dom';
 import { supabase } from '../lib/supabaseClient';
-
+import { useAuth } from '../hooks/useAuth';
 import { normalizePhoneNumber } from '../utils/phoneUtils';
 
 interface RegisterFormProps {
@@ -16,6 +16,7 @@ interface RegisterFormProps {
 }
 
 export function RegisterForm({ onSuccess }: RegisterFormProps) {
+  const { login } = useAuth();
   const [formData, setFormData] = React.useState({
     phone: '',
     password: '',
@@ -93,6 +94,7 @@ export function RegisterForm({ onSuccess }: RegisterFormProps) {
 
       // Create user profile in Firestore with password
       const userProfile = {
+        id: uid,
         uid,
         name: displayName,
         phone: normalizedPhone,
@@ -110,14 +112,8 @@ export function RegisterForm({ onSuccess }: RegisterFormProps) {
 
       await setDoc(newUserRef, userProfile);
 
-      
-
-      // Save user session in localStorage
-      localStorage.setItem('user', JSON.stringify({ 
-        uid, 
-        phone: normalizedPhone,
-        profile: userProfile
-      }));
+      // Sync AuthContext + localStorage session
+      await login(userProfile as any);
 
       setIsSuccess(true);
       if (onSuccess) onSuccess(formData.role);

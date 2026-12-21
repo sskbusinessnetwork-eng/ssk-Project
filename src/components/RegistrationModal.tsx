@@ -2,6 +2,8 @@ import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, CheckCircle2, Phone, User, Briefcase, Calendar, Building2, MapPin } from 'lucide-react';
 import { databaseService } from '../services/databaseService';
+import { notificationService } from '../services/notificationService';
+import { normalizePhoneNumber } from '../utils/phoneUtils';
 import { supabase } from '../lib/supabaseClient';
 import { UserProfile } from '../types';
 import { CategorySelect } from './CategorySelect';
@@ -15,6 +17,7 @@ interface RegistrationModalProps {
 export function RegistrationModal({ isOpen, onClose }: RegistrationModalProps) {
   const [step, setStep] = React.useState<'form' | 'success'>('form');
   const [loading, setLoading] = React.useState(false);
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const [categories, setCategories] = React.useState<any[]>([]);
   const [formData, setFormData] = React.useState({
     fullName: '',
@@ -27,26 +30,54 @@ export function RegistrationModal({ isOpen, onClose }: RegistrationModalProps) {
 
   React.useEffect(() => {
     if (isOpen) {
+      setErrorMsg(null);
       supabase.from('categories').select('id, name').order('name').then(({ data, error }) => {
         if (data && !error) {
           setCategories(data);
         }
       });
+    } else {
+      setStep('form');
     }
   }, [isOpen]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
+    setErrorMsg(null);
     try {
-      await databaseService.create('applications', {
-        ...formData,
-        status: 'pending',
-        createdAt: new Date().toISOString()
-      });
+      const normalizedPhone = normalizePhoneNumber(formData.mobile);
+      const guestPayload = {
+        guest_name: formData.fullName.trim(),
+        guest_phone: normalizedPhone || formData.mobile.trim(),
+        guest_whatsapp: normalizedPhone || formData.mobile.trim(),
+        business_category: formData.businessCategory.trim() || 'General',
+        invited_by_name: formData.companyName.trim() || 'Public Application',
+        invited_by_role: 'APPLICANT',
+        venue: formData.address.trim(),
+        meeting_time: formData.meetingSlot || '8:00 AM',
+        status: 'Pending',
+        created_at: new Date().toISOString()
+      };
+      await databaseService.create('guest_invitations', guestPayload);
+      try {
+        await notificationService.notifyMasterAdmins(
+          'GUEST_REGISTRATION',
+          `New membership application from ${guestPayload.guest_name} (${guestPayload.business_category}) — Preferred Slot: ${guestPayload.meeting_time}`
+        );
+      } catch {}
       setStep('success');
-    } catch (error) {
+      setFormData({
+        fullName: '',
+        mobile: '',
+        companyName: '',
+        businessCategory: '',
+        address: '',
+        meetingSlot: ''
+      });
+    } catch (error: any) {
       console.error('Registration error:', error);
+      setErrorMsg(error?.message || 'Failed to submit application. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -90,6 +121,12 @@ export function RegistrationModal({ isOpen, onClose }: RegistrationModalProps) {
                 <h2 className="text-3xl font-bold text-[#111827]">Join the Network</h2>
                 <p className="text-[#6B7280] mt-2">Fill out the form below to start your membership journey.</p>
               </div>
+
+              {errorMsg && (
+                <div className="mb-4 p-3 rounded-[12px] bg-red-50 border border-red-200 text-red-700 text-sm font-medium">
+                  {errorMsg}
+                </div>
+              )}
 
               <form onSubmit={handleSubmit} className="space-y-6">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

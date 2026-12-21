@@ -985,6 +985,7 @@ export async function addDoc(collectionRef: any, data: any) {
       }
       throw new Error(userError.message || 'Database insert failed');
     }
+    invalidateDocsCache(collectionPath);
     return { id: userResult?.id || Math.random().toString(36).substring(2, 15) };
   }
   
@@ -1032,6 +1033,7 @@ export async function addDoc(collectionRef: any, data: any) {
       console.error("addDoc testimonials error:", testError);
       throw new Error(testError.message || 'Failed to submit testimonial.');
     }
+    invalidateDocsCache(collectionPath);
     return { id: testResult?.id || Math.random().toString(36).substring(2, 15) };
   }
 
@@ -1063,6 +1065,7 @@ export async function addDoc(collectionRef: any, data: any) {
 
     const { data: slipResult, error: slipError } = await supabase.from('thank_you_slips').insert([cleanSlipPayload]).select().single();
     if (!slipError && slipResult) {
+      invalidateDocsCache(collectionPath);
       return { id: slipResult.id };
     }
 
@@ -1073,22 +1076,17 @@ export async function addDoc(collectionRef: any, data: any) {
     }
 
     console.warn("addDoc direct Supabase thank_you_slips insert warning, trying /api/thank-you-slips/create fallback:", slipError);
-    try {
-      const resp = await fetchWithTimeout('/api/thank-you-slips/create', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cleanSlipPayload)
-      }, 10_000);
-      const json = await resp.json();
-      if (json && json.data && json.data.id) {
-        invalidateDocsCache(collectionPath);
-        return { id: json.data.id };
-      }
-    } catch (apiErr) {
-      console.warn("API fallback error for thank_you_slips:", apiErr);
+    const resp = await fetchWithTimeout('/api/thank-you-slips/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cleanSlipPayload)
+    }, 10_000);
+    const json = await resp.json();
+    if (!resp.ok || !json?.success || !json?.data?.id) {
+      throw new Error(json?.error || slipError?.message || 'Failed to save thank you slip.');
     }
     invalidateDocsCache(collectionPath);
-    return { id: Math.random().toString(36).substring(2, 15) };
+    return { id: json.data.id };
   }
 
   if (collectionPath === 'meetings') {
@@ -1258,6 +1256,7 @@ export async function updateDoc(docRef: any, partialData: any) {
         await supabase.from('meeting_participants').insert(inserts);
       }
     }
+    invalidateDocsCache(path);
     return;
   }
 
@@ -1439,6 +1438,7 @@ export async function updateDoc(docRef: any, partialData: any) {
           const updated = localItems.map(item => String(item.id) === String(id) ? { ...item, ...snakeData, ...cleanData } : item);
           localStorage.setItem('ssk_future_presentations_fallback', JSON.stringify(updated));
         }
+        invalidateDocsCache(path);
         return;
       } catch (e) {}
     }
@@ -1448,6 +1448,7 @@ export async function updateDoc(docRef: any, partialData: any) {
         const localMap: Record<string, any> = localMeetingsRaw ? JSON.parse(localMeetingsRaw) : {};
         localMap[String(id)] = { ...(localMap[String(id)] || {}), id, ...snakeData, ...cleanData };
         localStorage.setItem('ssk_meetings_fallback', JSON.stringify(localMap));
+        invalidateDocsCache(path);
         return;
       } catch (e) {}
     }

@@ -22,7 +22,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
-import {  collection, query, where, getDocs  } from '../lib/database';
+import {  collection, query, where, getDocs, invalidateDocsCache  } from '../lib/database';
 import { db } from '../lib/database';
 import { supabase } from '../lib/supabaseClient';
 import { getCleanFullName, getDisplayPosition } from '../utils/authUtils';
@@ -30,10 +30,14 @@ import { UserProfile, Category, Referral } from '../types';
 import { Link, useNavigate } from 'react-router-dom';
 import { cn } from '../lib/utils';
 import { databaseService } from '../services/databaseService';
+import { notificationService } from '../services/notificationService';
+import { normalizePhoneNumber } from '../utils/phoneUtils';
 import { Modal } from '../components/Modal';
 import { Avatar } from '../components/Avatar';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { getDirectorySnapshot, invalidateDirectoryCache, withTimeout } from '../utils/directoryCache';
+import { extractCleanPhotoUrl, extractMemberExtraData } from '../components/OfflineReferralMemberSelect';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 const ConnectionMemberRow = memo(function ConnectionMemberRow({
   member,
@@ -233,28 +237,24 @@ export function Connections() {
       setReferringId(selectedMember.uid);
       setErrorMessage(null);
       
-      const sender_id = profile.uid;
-      const receiver_id = selectedMember.uid;
-      const chapter_id = profile.chapter_id;
+      const sender_id = profile.uid || profile.id;
+      const receiver_id = selectedMember.uid || selectedMember.id;
+      const chapter_id =
+        currentUserChapterId ||
+        profile.chapter_id ||
+        (profile as any).chapterId ||
+        selectedMember.chapter_id ||
+        (selectedMember as any).chapterId;
 
       if (!sender_id) throw new Error("Missing sender_id");
       if (!receiver_id) throw new Error("Missing receiver_id");
       if (!chapter_id) throw new Error("Missing chapter_id: Your account is not assigned to any chapter.");
       const contact_name = referralForm.customerName ? referralForm.customerName.trim() : null;
-      const contact_phone = referralForm.mobileNumber ? referralForm.mobileNumber.trim() : null;
+      const contact_phone = referralForm.mobileNumber ? normalizePhoneNumber(referralForm.mobileNumber.trim()) : null;
       const business_requirement = (referralForm.requirement || 'General Referral').trim();
 
       if (!contact_name) throw new Error("Missing contact_name (Customer Name)");
       if (!contact_phone) throw new Error("Missing contact_phone (Mobile Number)");
-
-      console.log({
-        sender_id,
-        receiver_id,
-        chapter_id,
-        contact_name,
-        contact_phone,
-        business_requirement
-      });
 
       const newReferral = {
         sender_id,
@@ -277,6 +277,22 @@ export function Connections() {
         .insert([newReferral]);
 
       if (error) throw error;
+
+      invalidateDocsCache('referrals');
+
+      try {
+        await notificationService.sendNotification({
+          userId: receiver_id,
+          role: 'MEMBER',
+          type: 'REFERRAL',
+          title: 'New Referral Received',
+          message: `${getCleanFullName(profile.name) || 'A member'} sent you a referral for ${contact_name}.`,
+          relatedUserId: sender_id,
+          link: '/referrals'
+        });
+      } catch (notifyErr) {
+        console.warn("Connection referral notification notice:", notifyErr);
+      }
       
       triggerSuccessToast(`Referral sent to ${selectedMember.name} successfully!`);
       setSuccessMessage(`Referral sent to ${selectedMember.name} successfully!`);
@@ -289,6 +305,7 @@ export function Connections() {
       });
       setTimeout(() => setSuccessMessage(null), 3000);
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+      window.dispatchEvent(new CustomEvent('referrals-refresh'));
     } catch (error: any) {
       console.error("Referral Insert Error:", error);
       console.error(error?.message, error?.details, error?.hint, error?.code);
@@ -356,10 +373,10 @@ export function Connections() {
         const usersData = snapshot.users || [];
 
         // 3. Resolve logged-in user's chapter info from already-loaded users snapshot
-        const loggedInUserId = profile?.uid || profile?.id;
-        if (loggedInUserId) {
+        const loggedInCandidateIds = new Set([profile?.uid, profile?.id].filter(Boolean).map(String));
+        if (loggedInCandidateIds.size > 0) {
           const dbUser = usersData.find(
-            (u: any) => String(u.id || u.uid) === String(loggedInUserId)
+            (u: any) => loggedInCandidateIds.has(String(u.id || '')) || loggedInCandidateIds.has(String(u.uid || ''))
           );
           if (dbUser) {
             setCurrentUserChapterId(dbUser.chapter_id || null);
@@ -374,20 +391,17 @@ export function Connections() {
 
         const allActiveUsers: UserProfile[] = usersData
           .filter((row: any) => {
+            if (row.deleted === true || row.deleted === 'true' || row.status === 'DELETED' || row.membership_status === 'DELETED') {
+              return false;
+            }
             const status = String(row.status || '').toUpperCase();
             if (status === 'INACTIVE') return false;
             return true;
           })
           .map((row: any) => {
-            let photo = row.profile_photo || row.photo_url || row.photoURL || '';
-            let extraData: any = {};
-            if (typeof photo === 'string' && photo.includes('|||')) {
-              const parts = photo.split('|||');
-              photo = parts[0];
-              try {
-                extraData = JSON.parse(parts[1] || '{}');
-              } catch (e) {}
-            }
+            const rawPhoto = row.profile_photo || row.photo_url || row.photoURL || '';
+            const extraData = extractMemberExtraData(rawPhoto);
+            const photo = extractCleanPhotoUrl(rawPhoto);
             const rawCategory = row.category || extraData.category || row.business_category || extraData.business_category || row.category_name || extraData.category_name || '';
             const resolvedCategory = catMap[String(rawCategory).trim().toLowerCase()] || rawCategory || row.businessName || row.business_name || extraData.business_name || extraData.businessName || '';
             const resolvedBusinessName = row.businessName || row.business_name || extraData.business_name || extraData.businessName || '';
@@ -395,9 +409,9 @@ export function Connections() {
               uid: row.id,
               id: row.id,
               name: getCleanFullName(row.name),
-              phone: row.phone,
-              whatsappNumber: row.whatsapp_number,
-              whatsapp_number: row.whatsapp_number,
+              phone: row.phone || extraData.phone,
+              whatsappNumber: row.whatsapp_number || extraData.whatsapp,
+              whatsapp_number: row.whatsapp_number || extraData.whatsapp,
               email: row.email,
               category: resolvedCategory,
               role: row.role,
@@ -416,7 +430,7 @@ export function Connections() {
               chapterName: row.chapter_name || row.chapter || chapMap[row.chapter_id || ''] || 'SSK Chapter',
             };
           })
-          .filter(m => m.role !== 'MASTER_ADMIN');
+          .filter(m => !isExcludedAdminMember(m, effectiveChaps));
 
         // Resolve Admin Names in O(1) from already-fetched usersData
         const usersById = new Map<string, any>();

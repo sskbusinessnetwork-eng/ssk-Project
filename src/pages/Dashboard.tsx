@@ -1,5 +1,5 @@
 import { addYears, isValid } from 'date-fns';
-import { safeFormat as format } from '../utils/dateUtils';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { 
   Share2, Award, Calendar, UserPlus, ChevronRight, Users, Handshake, BookOpen, 
@@ -14,7 +14,7 @@ import { useAuth } from '../hooks/useAuth';
 import { useTheme } from '../contexts/ThemeContext';
 import { getCleanFullName, getDisplayPosition, isChapterLeaderRole } from '../utils/authUtils';
 import { cn } from '../lib/utils';
-import { where, normalizeMeetingRecord } from '../lib/database';
+import { where, normalizeMeetingRecord, invalidateDocsCache } from '../lib/database';
 import { databaseService } from '../services/databaseService';
 import { MemberCompanionView } from '../components/MemberCompanionView';
 import { MasterAdminCompanionView } from '../components/MasterAdminCompanionView';
@@ -24,11 +24,11 @@ import { supabase } from '../lib/supabaseClient';
 import { calculateSubscriptionDetails } from '../utils/timeUtils';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import { calculateProfileCompletion } from '../utils/profileUtils';
-import { calculateMemberGrowthScore, isDateInRange, calculateMemberGrowthScoreData, calculateChapterGrowthScoreData, getWorkspaceChecklistTasks, syncGrowthScoreToDatabase } from '../utils/growthScore';
-import { isMemberActive, getMemberInactiveReasons, getSubscriptionStatus } from '../utils/memberStatus';
-import { getMeetingExactDateTime } from './Meetings';
+import { calculateMemberGrowthScore, isDateInRange, calculateMemberGrowthScoreData, calculateChapterGrowthScoreData, getWorkspaceChecklistTasks, syncGrowthScoreToDatabase, getISTDayBounds, getISTDateString } from '../utils/growthScore';
+import { isMemberActive, getMemberInactiveReasons, getSubscriptionStatus, getTodayISTYMD } from '../utils/memberStatus';
 import { isOfflineReferral, isNormalReferral } from '../types';
-import { parseMeetingDateParts, isSameMeetingDate, isMeetingDone, isMeetingInPastInIST, isMeetingUpcomingInIST, getISTNow } from '../utils/recurringMeetingUtils';
+import { parseMeetingDateParts, isSameMeetingDate, isMeetingDone, isMeetingInPastInIST, isMeetingUpcomingInIST, getISTNow, getMeetingExactDateTime } from '../utils/recurringMeetingUtils';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 export function cleanHeroName(name: string): string {
   return getCleanFullName(name);
@@ -335,22 +335,28 @@ export function Analytics() {
     if (!requestId || processingRenewalIdsRef.current.has(requestId)) return;
     processingRenewalIdsRef.current.add(requestId);
     try {
-      const newStart = new Date().toISOString();
-      const newEnd = addYears(new Date(), 1).toISOString();
-      
-      await supabase.from('users').update({
-        subscription_start: newStart,
-        subscription_end: newEnd,
-        subscription_status: 'Active',
-        membership_status: 'ACTIVE',
-        renewal_requested: false
-      }).eq('id', memberId);
+      const todayYMD = getTodayISTYMD();
+      const [y, m, d] = todayYMD.split('-').map(Number);
+      const endYMD = new Date(Date.UTC(y + 1, m - 1, d)).toISOString().split('T')[0];
 
-      await supabase.from('subscription_requests').update({
-        status: 'APPROVED',
-        processed_date: new Date().toISOString(),
-        processed_by: profile?.uid
-      }).eq('id', requestId);
+      await databaseService.update('users', memberId, {
+        subscriptionStart: todayYMD,
+        subscriptionStartDate: todayYMD,
+        subscriptionEnd: endYMD,
+        subscriptionEndDate: endYMD,
+        subscriptionStatus: 'Active',
+        membershipStatus: 'ACTIVE',
+        renewalRequested: false
+      });
+
+      try {
+        await supabase.from('subscription_requests').update({
+          status: 'APPROVED',
+          processed_date: new Date().toISOString(),
+          processed_by: profile?.uid
+        }).eq('id', requestId);
+      } catch {}
+      invalidateDocsCache('users');
     } catch (e) {
       console.error('Error approving', e);
     } finally {
@@ -362,15 +368,17 @@ export function Analytics() {
     if (!requestId || processingRenewalIdsRef.current.has(requestId)) return;
     processingRenewalIdsRef.current.add(requestId);
     try {
-      await supabase.from('subscription_requests').update({
-        status: 'REJECTED',
-        processed_date: new Date().toISOString(),
-        processed_by: profile?.uid
-      }).eq('id', requestId);
-      
-      await supabase.from('users').update({
-        renewal_requested: false
-      }).eq('id', memberId);
+      await databaseService.update('users', memberId, {
+        renewalRequested: false
+      });
+      try {
+        await supabase.from('subscription_requests').update({
+          status: 'REJECTED',
+          processed_date: new Date().toISOString(),
+          processed_by: profile?.uid
+        }).eq('id', requestId);
+      } catch {}
+      invalidateDocsCache('users');
     } catch (e) {
       console.error('Error rejecting', e);
     } finally {
@@ -409,13 +417,11 @@ export function Analytics() {
   useEffect(() => {
     if (profile && !hasInitializedDate) {
       if (profile.role === 'MASTER_ADMIN') {
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        const end = new Date();
-        end.setHours(23, 59, 59, 999);
-        setActiveDateRange({ start: today, end: end });
-        setFilterStartDate(today.toISOString().split('T')[0]);
-        setFilterEndDate(today.toISOString().split('T')[0]);
+        const todayStr = getTodayISTYMD();
+        const { start, end } = getISTDayBounds(todayStr);
+        setActiveDateRange({ start, end });
+        setFilterStartDate(todayStr);
+        setFilterEndDate(todayStr);
       } else {
         setActiveDateRange(null);
         setFilterStartDate('');
@@ -434,12 +440,12 @@ export function Analytics() {
   const [analyticsModalRecords, setAnalyticsModalRecords] = useState<any[]>([]);
 
   const availableMembersForFilter = useMemo(() => {
-    let list = allUsersList.filter(u => u.role !== 'MASTER_ADMIN');
+    let list = allUsersList.filter(u => !isExcludedAdminMember(u, allChapters));
     if (selectedChapterFilter !== 'ALL') {
       list = list.filter(u => u.chapter_id === selectedChapterFilter || u.chapterId === selectedChapterFilter);
     }
     return list;
-  }, [allUsersList, selectedChapterFilter]);
+  }, [allUsersList, allChapters, selectedChapterFilter]);
 
   const handleApplyFilter = () => {
     let range: { start: Date; end: Date } | null = null;
@@ -448,8 +454,8 @@ export function Analytics() {
         setDateError('Please select both Start Date and End Date.');
         return;
       }
-      const start = new Date(filterStartDate + 'T00:00:00');
-      const end = new Date(filterEndDate + 'T23:59:59.999');
+      const { start } = getISTDayBounds(filterStartDate);
+      const { end } = getISTDayBounds(filterEndDate);
 
       if (isNaN(start.getTime()) || isNaN(end.getTime())) {
         setDateError('Please enter valid dates.');
@@ -482,9 +488,10 @@ export function Analytics() {
   };
 
   const handleClearFilter = () => {
+    const todayStr = getTodayISTYMD();
     if (profile?.role === 'MASTER_ADMIN') {
-      setFilterStartDate(new Date().toISOString().split('T')[0]);
-      setFilterEndDate(new Date().toISOString().split('T')[0]);
+      setFilterStartDate(todayStr);
+      setFilterEndDate(todayStr);
     } else {
       setFilterStartDate('');
       setFilterEndDate('');
@@ -495,11 +502,8 @@ export function Analytics() {
     setAppliedMemberFilter('ALL');
     setDateError(null);
     if (profile?.role === 'MASTER_ADMIN') {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const end = new Date();
-      end.setHours(23, 59, 59, 999);
-      setActiveDateRange({ start: today, end: end });
+      const { start, end } = getISTDayBounds(todayStr);
+      setActiveDateRange({ start, end });
     } else {
       setActiveDateRange(null);
     }
@@ -679,27 +683,32 @@ export function Analytics() {
 
   // Derive chapter-specific user IDs
   const chapterUserIds = useMemo(() => {
-    const ids = chapterUsers.map(u => u.uid);
+    const ids: string[] = [];
+    chapterUsers.forEach(u => {
+      if (u.uid) ids.push(String(u.uid));
+      if (u.id) ids.push(String(u.id));
+    });
     if (profile) {
-      ids.push(profile.uid);
+      if (profile.uid) ids.push(String(profile.uid));
+      if (profile.id) ids.push(String(profile.id));
       const adminId = profile.chapter_id || profile.adminId;
-      if (adminId) ids.push(adminId);
+      if (adminId) ids.push(String(adminId));
     }
-    return Array.from(new Set(ids));
+    return Array.from(new Set(ids.filter(Boolean)));
   }, [chapterUsers, profile]);
 
   const activePartnersCount = useMemo(() => {
-    const members = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN');
+    const members = chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters));
     return members.filter(isMemberActive).length;
-  }, [chapterUsers]);
+  }, [chapterUsers, allChapters]);
 
   const inactiveMembersCount = useMemo(() => {
-    const members = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN');
+    const members = chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters));
     return members.filter(u => !isMemberActive(u)).length;
-  }, [chapterUsers]);
+  }, [chapterUsers, allChapters]);
 
   const inactiveMembersList = useMemo(() => {
-    const members = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN');
+    const members = chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters));
     return members.filter(u => !isMemberActive(u)).map(u => {
       const reasons = getMemberInactiveReasons(u);
 
@@ -834,11 +843,19 @@ export function Analytics() {
     }
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        const chapterMemberUids = allUsersList.filter(u => u.chapter_id === appliedChapterFilter || u.chapterId === appliedChapterFilter).map(u => u.uid || u.id);
-        list = list.filter(t => t.chapter_id === appliedChapterFilter || t.chapterId === appliedChapterFilter || chapterMemberUids.includes(t.authorMemberId) || chapterMemberUids.includes(t.recipientMemberId));
+        const chapterMemberUids = allUsersList.filter(u => u.chapter_id === appliedChapterFilter || u.chapterId === appliedChapterFilter).flatMap(u => [u.uid, u.id].filter(Boolean).map(String));
+        list = list.filter(t => {
+          const authorId = String(t.authorMemberId || t.author_id || t.fromUserId || t.sender_id || '');
+          const recipientId = String(t.recipientMemberId || t.receiver_id || t.recipient_id || t.receiverMemberId || '');
+          return t.chapter_id === appliedChapterFilter || t.chapterId === appliedChapterFilter || chapterMemberUids.includes(authorId) || chapterMemberUids.includes(recipientId);
+        });
       }
       if (appliedMemberFilter !== 'ALL') {
-        list = list.filter(t => t.authorMemberId === appliedMemberFilter || t.recipientMemberId === appliedMemberFilter);
+        list = list.filter(t => {
+          const authorId = String(t.authorMemberId || t.author_id || t.fromUserId || t.sender_id || '');
+          const recipientId = String(t.recipientMemberId || t.receiver_id || t.recipient_id || t.receiverMemberId || '');
+          return authorId === String(appliedMemberFilter) || recipientId === String(appliedMemberFilter);
+        });
       }
     } else if (usePersonalStats) {
       list = list.filter(t => {
@@ -866,12 +883,12 @@ export function Analytics() {
   const chapterUserIdSet = useMemo(() => new Set(chapterUserIds), [chapterUserIds]);
   const referralByIdMap = useMemo(() => {
     const map = new Map<string, any>();
-    for (let i = 0; i < effectiveReferrals.length; i++) {
-      const r = effectiveReferrals[i];
+    for (let i = 0; i < allReferrals.length; i++) {
+      const r = allReferrals[i];
       if (r && r.id != null) map.set(String(r.id), r);
     }
     return map;
-  }, [effectiveReferrals]);
+  }, [allReferrals]);
 
   const businessSentSlips = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN' && appliedMemberFilter !== 'ALL') {
@@ -1175,14 +1192,18 @@ export function Analytics() {
 
     const chapterOneToOnes = profile?.role === 'MASTER_ADMIN'
       ? effectiveOneToOnes
-      : effectiveOneToOnes.filter(m => 
-          chapterUserIds.includes((m.organizer_id || m.creatorId)) || 
-          (m.participantIds && m.participantIds.some((pid: string) => chapterUserIds.includes(pid)))
+      : effectiveOneToOnes.filter(m =>
+          usePersonalStats
+            ? isUserOneToOneParticipant(m, userCandidateIds)
+            : isUserOneToOneParticipant(m, chapterUserIds)
         );
-    const upcomingOneToOnesCount = chapterOneToOnes.filter(m => m.status === 'UPCOMING' || m.status === 'SCHEDULED' || m.status === 'RESCHEDULED' || m.status === 'PENDING' || m.status === 'APPROVED').length;
+    const upcomingOneToOnesCount = chapterOneToOnes.filter(m => {
+      const st = String(m.status || '').toUpperCase();
+      return st === 'UPCOMING' || st === 'SCHEDULED' || st === 'RESCHEDULED' || st === 'PENDING' || st === 'APPROVED';
+    }).length;
 
     return (upcomingMeetingsCount + upcomingOneToOnesCount) || 0;
-  }, [effectiveMeetings, effectiveOneToOnes, chapterUserIds, profile]);
+  }, [effectiveMeetings, effectiveOneToOnes, chapterUserIds, userCandidateIds, profile, usePersonalStats]);
 
   const upcomingChapterMeeting = useMemo(() => {
     const chapterMeetings = profile?.role === 'MASTER_ADMIN'
@@ -1465,8 +1486,8 @@ export function Analytics() {
   }, [effectiveSlips, chapterUserIds, profile]);
 
   const totalMembersCount = useMemo(() => {
-    return chapterUsers.filter(u => u.role !== 'MASTER_ADMIN').length;
-  }, [chapterUsers]);
+    return chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters)).length;
+  }, [chapterUsers, allChapters]);
 
   const totalChaptersCount = useMemo(() => {
     return allChapters.filter(c => c.status === 'ACTIVE').length || 0;
@@ -1474,7 +1495,7 @@ export function Analytics() {
 
   const subscriptionStats = useMemo(() => {
     const now = new Date();
-    const members = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN');
+    const members = chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters));
     
     const active = members.filter(u => isMemberActive(u)).length;
 
@@ -1536,9 +1557,16 @@ export function Analytics() {
        return totalRecords === 0 ? 0 : Math.round((totalPresent / totalRecords) * 100);
     }
 
+    const excludedAdminIds = new Set<string>(
+      allUsersList
+        .filter(u => isExcludedAdminMember(u, allChapters))
+        .flatMap(u => [u.id, u.uid].filter(Boolean).map(id => String(id)))
+    );
+
     completedMeetings.forEach(m => {
       if (m.attendance) {
-        Object.values(m.attendance || {}).forEach(status => {
+        Object.entries(m.attendance || {}).forEach(([attendeeId, status]) => {
+          if (excludedAdminIds.has(String(attendeeId))) return;
           totalRecords++;
           if (['PRESENT', 'Yes', 'Substitute', 'Late', 'YES', 'SUBSTITUTE'].includes(String(status))) {
             totalPresent++;
@@ -1547,7 +1575,7 @@ export function Analytics() {
       }
     });
     return totalRecords === 0 ? 0 : Math.round((totalPresent / totalRecords) * 100);
-  }, [effectiveMeetings, profile, usePersonalStats]);
+  }, [effectiveMeetings, profile, usePersonalStats, allUsersList, allChapters]);
 
   const dynamicNetworkHealthScore = useMemo(() => {
     const total = totalMembersCount;
@@ -2428,8 +2456,8 @@ export function Analytics() {
   const formatDate = (dateString: string) => {
     if (!dateString) return null;
     try {
-      const d = new Date(dateString);
-      if (isNaN(d.getTime())) return null;
+      const d = parseSafeDate(dateString);
+      if (!d) return null;
       return format(d, 'dd MMM yyyy');
     } catch (e) {
       return null;
@@ -2680,7 +2708,7 @@ export function Analytics() {
         }
 
         if (effectiveDate) {
-          query = query.gte('date', effectiveDate.start.toISOString().split('T')[0]).lte('date', effectiveDate.end.toISOString().split('T')[0]);
+          query = query.gte('date', getISTDateString(effectiveDate.start)).lte('date', getISTDateString(effectiveDate.end));
         }
 
         const { data: sbOto, error } = await query;
@@ -2875,7 +2903,7 @@ export function Analytics() {
         }
 
         if (effectiveDate) {
-          query = query.gte('date', effectiveDate.start.toISOString().split('T')[0]).lte('date', effectiveDate.end.toISOString().split('T')[0]);
+          query = query.gte('date', getISTDateString(effectiveDate.start)).lte('date', getISTDateString(effectiveDate.end));
         }
 
         const { data: sbMeetings, error } = await query;
@@ -2897,12 +2925,12 @@ export function Analytics() {
             }
             if (isScheduledOnly) {
               const now = new Date();
-              const mDate = new Date(m.date || m.created_at || '');
+              const mDate = parseSafeDate(m.date || m.created_at || '');
               const normalized = normalizeMeetingRecord({ ...m });
               const notes = normalized.memberNotes || normalized.member_notes || {};
               const effectiveStatus = String(notes.__status || normalized.status || 'UPCOMING').trim().toUpperCase();
               const isDone = normalized.isCompleted === true || (normalized.isCompleted as any) === 'true' || effectiveStatus === 'COMPLETED' || normalized.isCancelled === true || (normalized.isCancelled as any) === 'true' || effectiveStatus === 'CANCELLED';
-              return !isDone && (effectiveStatus === 'UPCOMING' || effectiveStatus === 'SCHEDULED') && (getMeetingExactDateTime(normalized) > now || mDate >= now);
+              return !isDone && (effectiveStatus === 'UPCOMING' || effectiveStatus === 'SCHEDULED') && (getMeetingExactDateTime(normalized) > now || (mDate !== null && mDate >= now));
             }
             return true;
           });
@@ -3019,7 +3047,7 @@ export function Analytics() {
 
         commitRecords(mapped);
       } else if (norm.includes('member')) {
-        let list = chapterUsers.filter(u => u.role !== 'MASTER_ADMIN');
+        let list = chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters));
         if (usePersonalStats) {
           list = list.filter(u => candidateIds.includes(String(u.id || u.uid || '')));
         } else {

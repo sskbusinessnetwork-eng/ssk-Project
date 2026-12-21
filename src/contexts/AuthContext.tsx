@@ -1,9 +1,9 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import { doc, getDoc, onSnapshot, query, collection, where, limit, getDocs, setDoc } from '../lib/database';
+import { doc, getDoc, onSnapshot, query, collection, where, limit, getDocs, setDoc, invalidateDocsCache } from '../lib/database';
 import { UserProfile } from '../types';
 import { supabase } from '../lib/supabaseClient';
 import { ensureUserChapterId } from '../utils/authUtils';
-import { withTimeout } from '../utils/directoryCache';
+import { withTimeout, invalidateDirectoryCache } from '../utils/directoryCache';
 import { notificationService } from '../services/notificationService';
 
 export const auth = {}; // dummy
@@ -96,6 +96,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch {}
     }
     try { await supabase.auth.signOut(); } catch(e) {}
+    invalidateDocsCache();
+    invalidateDirectoryCache();
     setUser(null);
     setProfile(null);
     localStorage.removeItem('user');

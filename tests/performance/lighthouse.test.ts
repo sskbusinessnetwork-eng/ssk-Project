@@ -50,16 +50,19 @@ async function runLighthouseAudit() {
   const chrome = await chromeLauncher.launch({ port: 9222 });
   
   const options = {
-    logLevel: 'info',
-    output: 'html',
+    logLevel: 'info' as const,
+    output: 'html' as const,
     onlyCategories: ['performance', 'accessibility', 'best-practices', 'seo'],
     port: chrome.port,
   };
   
   const runnerResult = await lighthouse(targetUrl, options);
+  if (!runnerResult) {
+    throw new Error('Lighthouse audit did not return any result');
+  }
   
   // Generate reports
-  const htmlReport = runnerResult.report;
+  const htmlReport = Array.isArray(runnerResult.report) ? runnerResult.report[0] : runnerResult.report;
   const reportPath = path.join(process.cwd(), 'lighthouse-reports', 'chapter-admin-report.html');
   
   if (!fs.existsSync(path.join(process.cwd(), 'lighthouse-reports'))) {

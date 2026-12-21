@@ -20,7 +20,7 @@ import { Category } from '../types';
 import { Modal } from '../components/Modal';
 import { isValid } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
-import { db, normalizeMeetingRecord } from '../lib/database';
+import { db, normalizeMeetingRecord, invalidateDocsCache } from '../lib/database';
 import {
   getISTNow,
   parseMeetingDateParts,
@@ -32,6 +32,9 @@ import { cn } from '../lib/utils';
 import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { getDirectorySnapshot, withTimeout, fetchWithTimeout } from '../utils/directoryCache';
+import { extractMemberExtraData } from '../components/OfflineReferralMemberSelect';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
 
 export function Guests() {
   const { profile } = useAuth();
@@ -97,8 +100,11 @@ export function Guests() {
       return null;
     }
 
-    // 1. Check if phone matches any registered Member, Chapter Admin, President, VP, Treasurer, Secretary, Position Holder
+    // 1. Check if phone matches any active registered Member, Chapter Admin, President, VP, Treasurer, Secretary, Position Holder
     for (const u of users) {
+      if (u?.deleted === true || u?.deleted === 'true' || u?.status === 'DELETED' || u?.membershipStatus === 'DELETED') {
+        continue;
+      }
       const userPhones: any[] = [
         u.phone,
         u.mobile,
@@ -108,14 +114,10 @@ export function Guests() {
         u.whatsapp_number,
         u.contactPhone
       ];
-      if (u.profile_photo && typeof u.profile_photo === 'string' && u.profile_photo.includes('|||')) {
-        try {
-          const extra = JSON.parse(u.profile_photo.split('|||')[1] || '{}');
-          if (extra.phone) userPhones.push(extra.phone);
-          if (extra.mobile) userPhones.push(extra.mobile);
-          if (extra.whatsapp) userPhones.push(extra.whatsapp);
-        } catch (e) {}
-      }
+      const extra = extractMemberExtraData(u.profile_photo || u.photo_url || u.photoURL);
+      if (extra.phone) userPhones.push(extra.phone);
+      if (extra.mobile) userPhones.push(extra.mobile);
+      if (extra.whatsapp) userPhones.push(extra.whatsapp);
 
       const isMatch = userPhones.some(p => isSamePhoneNumber(p, phoneInput));
       if (isMatch) {
@@ -210,19 +212,14 @@ export function Guests() {
 
       // Check fallback invitations in user profile photo extra JSON
       if (profile) {
-        const photo = profile.profile_photo || '';
-        if (photo.includes('|||')) {
-          try {
-            const extra = JSON.parse(photo.split('|||')[1] || '{}');
-            if (extra.guest_invitations && Array.isArray(extra.guest_invitations)) {
-              const existingIds = new Set(combinedInvs.map((i: any) => i.id));
-              for (const extraInv of extra.guest_invitations) {
-                if (!existingIds.has(extraInv.id) && (profile.role === 'MASTER_ADMIN' || extraInv.invited_by === userId || extraInv.invited_by_user_id === userId || extraInv.created_by === userId)) {
-                  combinedInvs.push(extraInv);
-                }
-              }
+        const extra = extractMemberExtraData(profile.profile_photo || profile.photoURL);
+        if (extra.guest_invitations && Array.isArray(extra.guest_invitations)) {
+          const existingIds = new Set(combinedInvs.map((i: any) => i.id));
+          for (const extraInv of extra.guest_invitations) {
+            if (!existingIds.has(extraInv.id) && (profile.role === 'MASTER_ADMIN' || extraInv.invited_by === userId || extraInv.invited_by_user_id === userId || extraInv.created_by === userId)) {
+              combinedInvs.push(extraInv);
             }
-          } catch (e) {}
+          }
         }
       }
 
@@ -512,7 +509,9 @@ export function Guests() {
         }
       }
 
-      // Refresh list
+      // Refresh list and invalidate cached reads
+      invalidateDocsCache('guest_invitations');
+      invalidateDocsCache('users');
       fetchInitialData();
       triggerSuccessToast("Guest invited successfully!");
 
@@ -577,8 +576,60 @@ SSK Business Network`;
           <h1 className="text-2xl font-bold text-white tracking-tight">Guest Invitations</h1>
           <p className="text-sm text-neutral-400 mt-1">Invite and track your guests to upcoming chapter meetings.</p>
         </div>
-        {profile?.role !== 'MASTER_ADMIN' && (
-          <div className="flex flex-col sm:flex-row gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <ReportExportMenu
+            label="Export"
+            variant="dark"
+            size="sm"
+            getPayload={(): ReportExportPayload => ({
+              fileName: 'guest_invitations_report',
+              title: 'Guest Invitations Report',
+              subtitle: 'Invited Guests & Upcoming Chapter Meeting Schedule',
+              generatedBy: profile?.name || 'Member',
+              summary: [
+                { label: 'Upcoming Invitations', value: activeGuestInvitations.length },
+              ],
+              sections: [
+                {
+                  title: 'Guest Invitations',
+                  columns: [
+                    { header: 'Guest Name', key: 'guestName' },
+                    { header: 'Phone', key: 'phone' },
+                    { header: 'WhatsApp', key: 'whatsapp' },
+                    { header: 'Business Category', key: 'category' },
+                    { header: 'Meeting Title', key: 'meetingTitle' },
+                    { header: 'Meeting Date', key: 'meetingDate' },
+                    { header: 'Time', key: 'meetingTime' },
+                    { header: 'Venue', key: 'venue' },
+                    { header: 'Invited By', key: 'invitedBy' },
+                    { header: 'Status', key: 'status' },
+                  ],
+                  rows: activeGuestInvitations.map((inv) => {
+                    const invMeetingId = String(inv.meeting_id || inv.meetingId || '').trim();
+                    const linkedMeeting = invMeetingId
+                      ? allMeetings.find((m: any) => String(m.id).trim() === invMeetingId)
+                      : undefined;
+                    const effectiveMeetingDate =
+                      linkedMeeting?.date || linkedMeeting?.meeting_date || inv.meeting_date || inv.meetingDate;
+                    const parsedDate = parseMeetingDateParts(effectiveMeetingDate);
+                    return {
+                      guestName: inv.guest_name || inv.guestName || 'Guest',
+                      phone: inv.guest_phone || inv.phone || '-',
+                      whatsapp: inv.guest_whatsapp || '-',
+                      category: inv.business_category || inv.businessCategory || 'Guest Visitor',
+                      meetingTitle: linkedMeeting?.title || inv.meeting_title || 'Weekly Chapter Meeting',
+                      meetingDate: parsedDate ? parsedDate.displayDate : (effectiveMeetingDate || 'Upcoming'),
+                      meetingTime: linkedMeeting?.time || inv.meeting_time || '-',
+                      venue: linkedMeeting?.venue || linkedMeeting?.location || inv.venue || '-',
+                      invitedBy: inv.invited_by_name || profile?.name || 'Member',
+                      status: inv.status || 'Upcoming',
+                    };
+                  }),
+                },
+              ],
+            })}
+          />
+          {profile?.role !== 'MASTER_ADMIN' && (
             <button
               onClick={() => {
                 setIsModalOpen(true);
@@ -589,8 +640,8 @@ SSK Business Network`;
               <Plus size={16} />
               <span>Invite a New Guest</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       {/* Guest Invitations */}
@@ -856,7 +907,7 @@ SSK Business Network`;
                   return true;
                 }).map((m) => (
                   <option key={m.id} value={m.id} className="bg-[#111827] text-white">
-                    {m.title || 'Weekly Chapter Meeting'} - {format(new Date(m.date), 'dd MMM yyyy')} {m.time || '10:00 AM'} ({m.venue || m.location || 'SSK Business Hall'})
+                    {m.title || 'Weekly Chapter Meeting'} - {format(m.date, 'dd MMM yyyy')} {m.time || '10:00 AM'} ({m.venue || m.location || 'SSK Business Hall'})
                   </option>
                 ))}
               </select>
@@ -931,13 +982,13 @@ SSK Business Network`;
                   <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Meeting</p>
                   <p className="text-xs font-semibold text-white mt-0.5">{selectedGuest.meeting_title || 'Chapter Meeting'}</p>
                   {selectedGuest.meeting_date && (
-                    <p className="text-[10px] text-neutral-400 mt-0.5">{format(new Date(selectedGuest.meeting_date), 'dd MMM yyyy')} at {selectedGuest.meeting_time || '07:30 AM'}</p>
+                    <p className="text-[10px] text-neutral-400 mt-0.5">{format(selectedGuest.meeting_date, 'dd MMM yyyy')} at {selectedGuest.meeting_time || '07:30 AM'}</p>
                   )}
                 </div>
 
                 <div>
                   <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Invited Date</p>
-                  <p className="text-xs font-semibold text-white mt-0.5">{selectedGuest.created_at ? format(new Date(selectedGuest.created_at), 'dd MMM yyyy') : 'N/A'}</p>
+                  <p className="text-xs font-semibold text-white mt-0.5">{selectedGuest.created_at ? format(selectedGuest.created_at, 'dd MMM yyyy') : 'N/A'}</p>
                 </div>
               </div>
             </div>

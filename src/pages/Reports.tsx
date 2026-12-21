@@ -14,7 +14,18 @@ import { getISTDayBounds, calculateMemberGrowthScoreData } from '../utils/growth
 import { getISTNow, isSameMeetingDate, isMeetingCancelled } from '../utils/recurringMeetingUtils';
 import { isMemberActive } from '../utils/memberStatus';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
-import { getCleanFullName } from '../utils/authUtils';
+import {
+  deduplicateReferrals,
+  resolveSlipAmount,
+  buildBusinessTransactions,
+} from '../utils/referralAnalytics';
+import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
+import { getCleanFullName, getDisplayPosition } from '../utils/authUtils';
+import {
+  isExcludedAdminMember,
+  resolveMemberCompanyAndCategory,
+  assignCompetitionRanks,
+} from '../utils/adminExclusion';
 import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { startOfWeek, endOfWeek, startOfMonth, endOfMonth, subWeeks, subMonths } from 'date-fns';
 import {
@@ -37,6 +48,8 @@ import {
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { getDirectorySnapshot, invalidateDirectoryCache, withTimeout } from '../utils/directoryCache';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ExportSection, ReportExportPayload } from '../utils/reportExport';
 
 type MeetingDateFilterType = 'last_week' | 'this_month' | 'last_month' | 'custom';
 type PeriodDateFilterType = 'this_month' | 'last_month' | 'last_3_months' | 'custom';
@@ -261,6 +274,7 @@ export function Reports() {
   // 5. TOP PERFORMANCE OF THE WEEK SELECTED CARD STATE
   // ====================================================
   const [selectedTopPerformerId, setSelectedTopPerformerId] = useState<string | null>(null);
+  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
 
   useEffect(() => {
     if (!meetingFilterOpen && !contributorsFilterOpen && !entireBizDropdownOpen && !weeklyChapterFilterOpen) {
@@ -481,7 +495,7 @@ export function Reports() {
       } else {
         loadedReferrals = await databaseService.list<Referral>('referrals');
       }
-      setReferrals(loadedReferrals || []);
+      setReferrals(deduplicateReferrals(loadedReferrals || []));
 
       // 5. Thank You Slips (Business Given)
       let loadedSlips: any[] = [];
@@ -745,16 +759,16 @@ export function Reports() {
   const isMemberInLoggedInChapter = useCallback(
     (u: UserProfile): boolean => {
       if (!u || !loggedInChapterId) return false;
-      if (u.role === 'MASTER_ADMIN') return false;
+      if (isExcludedAdminMember(u, chapters)) return false;
       const rawStatus = String((u as any).status || u.membershipStatus || '')
         .trim()
         .toUpperCase();
-      if (rawStatus === 'DELETED' || (u as any).is_deleted === true) return false;
+      if (rawStatus === 'DELETED' || (u as any).is_deleted === true || (u as any).deleted === true || (u as any).deleted === 'true') return false;
 
       const memberChapterId = resolveUserChapterId(u);
       return memberChapterId !== '' && memberChapterId === loggedInChapterId;
     },
-    [loggedInChapterId, resolveUserChapterId]
+    [loggedInChapterId, resolveUserChapterId, chapters]
   );
 
   // Scoped members & active associates for LOGGED-IN CHAPTER ONLY (Sections 1 & 2)
@@ -948,8 +962,10 @@ export function Reports() {
       return dMs >= rangeStartMs && dMs <= rangeEndMs;
     });
 
-    let presentCount = 0;
-    let absentCount = 0;
+    const presentCount = 0;
+    let totalPresentCount = 0;
+    let totalAbsentCount = 0;
+    void presentCount;
 
     filteredMeetings.forEach(m => {
       if (m.attendance && typeof m.attendance === 'object') {
@@ -957,16 +973,16 @@ export function Reports() {
           if (!rawStatus) return;
           const cleanMemberId = String(memberId).trim();
 
-          // Ensure attendance belongs to a member of the logged-in user's chapter
+          // Ensure attendance belongs to an eligible member of the logged-in user's chapter (excluding Admin Member)
           const knownUser = usersByIdMap.get(cleanMemberId);
-          if (knownUser && knownUser.role === 'MASTER_ADMIN') return;
+          if (knownUser && isExcludedAdminMember(knownUser, chapters)) return;
           if (!scopedChapterMemberIdsSet.has(cleanMemberId)) return;
 
           const s = String(rawStatus).trim().toUpperCase();
           if (['PRESENT', 'YES', 'SUBSTITUTE', 'LATE'].includes(s)) {
-            presentCount++;
+            totalPresentCount++;
           } else if (['ABSENT', 'NO', 'MEDICAL'].includes(s)) {
-            absentCount++;
+            totalAbsentCount++;
           }
         });
       }
@@ -1103,8 +1119,8 @@ export function Reports() {
     });
 
     return {
-      presentCount,
-      absentCount,
+      presentCount: totalPresentCount,
+      absentCount: totalAbsentCount,
       totalMeetings: filteredMeetings.length,
       guestCount
     };
@@ -1118,7 +1134,286 @@ export function Reports() {
     resolveUserChapterId,
     isVisitorConfirmedPresent,
     usersByIdMap,
-    scopedChapterMemberIdsSet
+    scopedChapterMemberIdsSet,
+    chapters
+  ]);
+
+  // Detailed Attendance Report Dataset: Complete member x meeting records + per-member totals + Top 5 Members
+  const attendanceReportDetails = useMemo(() => {
+    const empty = {
+      attendanceRecords: [] as Array<{
+        recordKey: string;
+        memberId: string;
+        memberName: string;
+        companyName: string;
+        businessCategory: string;
+        chapterName: string;
+        role: string;
+        meetingId: string;
+        meetingTitle: string;
+        meetingDate: string;
+        attendanceStatus: string;
+        amountCollected: number;
+      }>,
+      memberSummaries: [] as Array<{
+        rank: number;
+        memberId: string;
+        memberName: string;
+        companyName: string;
+        businessCategory: string;
+        chapterName: string;
+        role: string;
+        presentCount: number;
+        absentCount: number;
+        substituteCount: number;
+        medicalCount: number;
+        lateCount: number;
+        pendingCount: number;
+        totalMeetings: number;
+        attendanceRate: number;
+        totalAmountCollected: number;
+      }>,
+      top5Attendance: [] as Array<{
+        rank: number;
+        memberId: string;
+        memberName: string;
+        companyName: string;
+        businessCategory: string;
+        chapterName: string;
+        role: string;
+        presentCount: number;
+        absentCount: number;
+        substituteCount: number;
+        medicalCount: number;
+        lateCount: number;
+        pendingCount: number;
+        totalMeetings: number;
+        attendanceRate: number;
+        totalAmountCollected: number;
+      }>,
+    };
+
+    if (
+      !loggedInChapterId ||
+      meetingDateRangeInfo.isInvalid ||
+      !meetingDateRangeInfo.start ||
+      !meetingDateRangeInfo.end
+    ) {
+      return empty;
+    }
+
+    const rangeStartMs = meetingDateRangeInfo.start.getTime();
+    const rangeEndMs = meetingDateRangeInfo.end.getTime();
+
+    const filteredMeetings = meetings
+      .filter(m => {
+        if (isMeetingCancelled(m)) return false;
+        const meetingChapId = resolveMeetingChapterId(m);
+        if (!meetingChapId || meetingChapId !== loggedInChapterId) return false;
+        const rawDateVal = m.date || (m as any).meeting_date || m.createdAt || (m as any).created_at;
+        const parsedDate = parseSafeDate(rawDateVal);
+        if (!parsedDate) return false;
+        const dMs = parsedDate.getTime();
+        return dMs >= rangeStartMs && dMs <= rangeEndMs;
+      })
+      .sort((a, b) => {
+        const da = parseSafeDate(a.date || (a as any).meeting_date || a.createdAt)?.getTime() || 0;
+        const db = parseSafeDate(b.date || (b as any).meeting_date || b.createdAt)?.getTime() || 0;
+        return db - da;
+      });
+
+    if (filteredMeetings.length === 0) {
+      return empty;
+    }
+
+    const chapterLabel =
+      loggedInChapterObj?.name ||
+      (loggedInChapterObj as any)?.chapter_name ||
+      'Chapter';
+
+    // Deduplicate eligible chapter members (excluding Admin Member)
+    const uniqueEligibleMembersMap = new Map<string, UserProfile>();
+    scopedChapterMembers.forEach(m => {
+      if (isExcludedAdminMember(m, chapters)) return;
+      const canonicalId = String(m.uid || m.id || '').trim();
+      if (canonicalId && !uniqueEligibleMembersMap.has(canonicalId)) {
+        uniqueEligibleMembersMap.set(canonicalId, m);
+      }
+    });
+
+    const eligibleMembers = Array.from(uniqueEligibleMembersMap.values()).sort((a, b) =>
+      getCleanFullName(a.name || (a as any).full_name || '').localeCompare(
+        getCleanFullName(b.name || (b as any).full_name || '')
+      )
+    );
+
+    const normalizeStatusLabel = (raw: unknown): {
+      label: string;
+      bucket: 'present' | 'absent' | 'substitute' | 'medical' | 'late' | 'pending';
+    } => {
+      const upper = String(raw || '').trim().toUpperCase();
+      if (!upper || upper === 'PENDING' || upper === 'NOT MARKED') {
+        return { label: 'Pending', bucket: 'pending' };
+      }
+      if (upper === 'PRESENT' || upper === 'YES') {
+        return { label: 'Present', bucket: 'present' };
+      }
+      if (upper === 'SUBSTITUTE') {
+        return { label: 'Substitute', bucket: 'substitute' };
+      }
+      if (upper === 'LATE') {
+        return { label: 'Late', bucket: 'late' };
+      }
+      if (upper === 'MEDICAL') {
+        return { label: 'Medical', bucket: 'medical' };
+      }
+      if (upper === 'ABSENT' || upper === 'NO') {
+        return { label: 'Absent', bucket: 'absent' };
+      }
+      return { label: String(raw), bucket: 'pending' };
+    };
+
+    const memberStatsMap = new Map<
+      string,
+      {
+        memberId: string;
+        memberName: string;
+        companyName: string;
+        businessCategory: string;
+        chapterName: string;
+        role: string;
+        presentCount: number;
+        absentCount: number;
+        substituteCount: number;
+        medicalCount: number;
+        lateCount: number;
+        pendingCount: number;
+        totalMeetings: number;
+        totalAmountCollected: number;
+      }
+    >();
+
+    eligibleMembers.forEach(m => {
+      const memberId = String(m.uid || m.id || '').trim();
+      const { companyName, businessCategory } = resolveMemberCompanyAndCategory(m);
+      const role = getDisplayPosition(m.position || (m as any).chapter_position, m.role);
+      memberStatsMap.set(memberId, {
+        memberId,
+        memberName: getCleanFullName(m.name || (m as any).full_name || (m as any).displayName || 'Member'),
+        companyName,
+        businessCategory,
+        chapterName: String((m as any).chapterName || (m as any).chapter_name || chapterLabel),
+        role,
+        presentCount: 0,
+        absentCount: 0,
+        substituteCount: 0,
+        medicalCount: 0,
+        lateCount: 0,
+        pendingCount: 0,
+        totalMeetings: filteredMeetings.length,
+        totalAmountCollected: 0,
+      });
+    });
+
+    const attendanceRecords: typeof empty.attendanceRecords = [];
+
+    filteredMeetings.forEach(meeting => {
+      const rawDateVal = meeting.date || (meeting as any).meeting_date || meeting.createdAt || (meeting as any).created_at;
+      const parsedDate = parseSafeDate(rawDateVal);
+      const meetingDateFormatted = parsedDate ? format(parsedDate, 'dd MMM yyyy') : String(rawDateVal || 'N/A');
+      const meetingTitle = meeting.title || meeting.topic || `${chapterLabel} Meeting`;
+
+      eligibleMembers.forEach(m => {
+        const canonicalId = String(m.uid || m.id || '').trim();
+        const altId = String(m.id || m.uid || '').trim();
+        const summaryItem = memberStatsMap.get(canonicalId)!;
+
+        const rawStatus =
+          meeting.attendance?.[canonicalId] ??
+          meeting.attendance?.[altId] ??
+          'Pending';
+        const { label, bucket } = normalizeStatusLabel(rawStatus);
+
+        const rawFee =
+          meeting.amountCollected?.[canonicalId] ??
+          meeting.amountCollected?.[altId] ??
+          (meeting as any).amount_collected?.[canonicalId] ??
+          (meeting as any).amount_collected?.[altId] ??
+          0;
+        const amountCollected = Number(rawFee) || 0;
+
+        if (bucket === 'present') {
+          summaryItem.presentCount += 1;
+        } else if (bucket === 'substitute') {
+          summaryItem.substituteCount += 1;
+          summaryItem.presentCount += 1;
+        } else if (bucket === 'late') {
+          summaryItem.lateCount += 1;
+          summaryItem.presentCount += 1;
+        } else if (bucket === 'medical') {
+          summaryItem.medicalCount += 1;
+          summaryItem.absentCount += 1;
+        } else if (bucket === 'absent') {
+          summaryItem.absentCount += 1;
+        } else {
+          summaryItem.pendingCount += 1;
+        }
+        summaryItem.totalAmountCollected += amountCollected;
+
+        attendanceRecords.push({
+          recordKey: `${meeting.id}_${canonicalId}`,
+          memberId: canonicalId,
+          memberName: summaryItem.memberName,
+          companyName: summaryItem.companyName,
+          businessCategory: summaryItem.businessCategory,
+          chapterName: summaryItem.chapterName,
+          role: summaryItem.role,
+          meetingId: String(meeting.id),
+          meetingTitle,
+          meetingDate: meetingDateFormatted,
+          attendanceStatus: label,
+          amountCollected,
+        });
+      });
+    });
+
+    const summariesUnsorted = Array.from(memberStatsMap.values()).map(item => ({
+      ...item,
+      attendanceRate:
+        item.totalMeetings > 0
+          ? Math.round((item.presentCount / item.totalMeetings) * 100)
+          : 0,
+    }));
+
+    const summariesSorted = [...summariesUnsorted].sort((a, b) => {
+      if (b.attendanceRate !== a.attendanceRate) return b.attendanceRate - a.attendanceRate;
+      if (b.presentCount !== a.presentCount) return b.presentCount - a.presentCount;
+      if (a.absentCount !== b.absentCount) return a.absentCount - b.absentCount;
+      return a.memberName.localeCompare(b.memberName);
+    });
+
+    const memberSummaries = assignCompetitionRanks(
+      summariesSorted,
+      item => `${item.attendanceRate}_${item.presentCount}`
+    );
+
+    const top5Attendance = memberSummaries
+      .filter(m => m.totalMeetings > 0 && m.presentCount > 0)
+      .slice(0, 5);
+
+    return {
+      attendanceRecords,
+      memberSummaries,
+      top5Attendance,
+    };
+  }, [
+    loggedInChapterId,
+    loggedInChapterObj,
+    meetingDateRangeInfo,
+    meetings,
+    resolveMeetingChapterId,
+    scopedChapterMembers,
+    chapters,
   ]);
 
   // ====================================================
@@ -1135,34 +1430,99 @@ export function Reports() {
   );
 
   const lastMonthContributors = useMemo(() => {
+    const emptyResult = {
+      topReferrals: [] as {
+        memberId: string;
+        name: string;
+        companyName: string;
+        businessCategory: string;
+        count: number;
+        rank: number;
+      }[],
+      topBusinessGiven: [] as {
+        memberId: string;
+        name: string;
+        companyName: string;
+        businessCategory: string;
+        amount: number;
+        count: number;
+        rank: number;
+      }[],
+      topVisitors: [] as {
+        memberId: string;
+        name: string;
+        companyName: string;
+        businessCategory: string;
+        count: number;
+        rank: number;
+      }[],
+      allMemberContributions: [] as {
+        rank: number;
+        memberId: string;
+        name: string;
+        companyName: string;
+        businessCategory: string;
+        referralsCount: number;
+        slipsCount: number;
+        contributionAmount: number;
+        visitorsCount: number;
+        latestDate: string;
+      }[],
+      contributionTransactions: [] as {
+        id: string;
+        date: string;
+        dateMs: number;
+        memberId: string;
+        memberName: string;
+        companyName: string;
+        businessCategory: string;
+        receivedByName: string;
+        referralId: string;
+        amount: number;
+      }[],
+      totals: {
+        totalMembers: 0,
+        totalReferrals: 0,
+        totalSlips: 0,
+        totalAmount: 0,
+        totalVisitors: 0,
+      },
+    };
+
     if (
       !loggedInChapterId ||
       contributorsDateRangeInfo.isInvalid ||
       !contributorsDateRangeInfo.start ||
       !contributorsDateRangeInfo.end
     ) {
-      return {
-        topReferrals: [] as { memberId: string; name: string; count: number; rank: number }[],
-        topBusinessGiven: [] as {
-          memberId: string;
-          name: string;
-          amount: number;
-          count: number;
-          rank: number;
-        }[],
-        topVisitors: [] as { memberId: string; name: string; count: number; rank: number }[]
-      };
+      return emptyResult;
     }
 
     const startMs = contributorsDateRangeInfo.start.getTime();
     const endMs = contributorsDateRangeInfo.end.getTime();
 
-    // Only members belonging to the LOGGED-IN USER'S CHAPTER
+    // Only eligible members belonging to the LOGGED-IN USER'S CHAPTER (Admin Member excluded)
     const allowedChapterMemberIds = new Set<string>();
+    const eligibleMembersByCanonicalId = new Map<string, UserProfile>();
     scopedChapterMembers.forEach(u => {
+      if (isExcludedAdminMember(u, chapters)) return;
+      const canonical = String(u.uid || u.id || '').trim();
       if (u.id) allowedChapterMemberIds.add(String(u.id).trim());
       if (u.uid) allowedChapterMemberIds.add(String(u.uid).trim());
+      if (canonical && !eligibleMembersByCanonicalId.has(canonical)) {
+        eligibleMembersByCanonicalId.set(canonical, u);
+      }
     });
+
+    const getMemberMeta = (memberId: string) => {
+      const u = eligibleMembersByCanonicalId.get(memberId) || usersByIdMap.get(memberId);
+      const { companyName, businessCategory } = resolveMemberCompanyAndCategory(u);
+      return {
+        name: resolveMemberName(memberId),
+        companyName,
+        businessCategory,
+      };
+    };
 
     const isDateInSelectedRange = (val: any): boolean => {
       if (!val) return false;
@@ -1172,13 +1532,14 @@ export function Reports() {
       return t >= startMs && t <= endMs;
     };
 
-    // Canonical ID resolver strictly restricted to the logged-in chapter's members
+    // Canonical ID resolver strictly restricted to the logged-in chapter's eligible members
     const getCanonicalChapterMemberId = (rawId: string): string | null => {
       if (!rawId) return null;
       const trimmed = String(rawId).trim();
       if (!trimmed) return null;
       const u = usersByIdMap.get(trimmed);
       if (u) {
+        if (isExcludedAdminMember(u, chapters)) return null;
         const canonical = String(u.uid || u.id).trim();
         if (!allowedChapterMemberIds.has(canonical) && !allowedChapterMemberIds.has(trimmed)) {
           return null;
@@ -1190,6 +1551,15 @@ export function Reports() {
 
     // A. TOP REFERRAL (Logged-in Chapter + Selected Date Range)
     const referralCountsMap = new Map<string, number>();
+    const latestDateMap = new Map<string, number>();
+    const recordLatestDate = (memberId: string, rawDate: any) => {
+      const parsed = parseSafeDate(rawDate);
+      if (!parsed) return;
+      const ms = parsed.getTime();
+      const prev = latestDateMap.get(memberId) || 0;
+      if (ms > prev) latestDateMap.set(memberId, ms);
+    };
+
     referrals.forEach(r => {
       if (!isNormalReferral(r)) return;
       const rDate = r.createdAt || (r as any).created_at || (r as any).date;
@@ -1204,20 +1574,24 @@ export function Reports() {
       if (!memberId) return;
 
       referralCountsMap.set(memberId, (referralCountsMap.get(memberId) || 0) + 1);
+      recordLatestDate(memberId, rDate);
     });
 
-    const allReferralRanked = Array.from(referralCountsMap.entries())
+    const allReferralSorted = Array.from(referralCountsMap.entries())
       .filter(([, count]) => count > 0)
-      .map(([memberId, count]) => ({
-        memberId,
-        name: resolveMemberName(memberId),
-        count
-      }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-      .map((item, idx) => ({
-        ...item,
-        rank: idx + 1
-      }));
+      .map(([memberId, count]) => {
+        const meta = getMemberMeta(memberId);
+        return {
+          memberId,
+          name: meta.name,
+          companyName: meta.companyName,
+          businessCategory: meta.businessCategory,
+          count,
+        };
+      })
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+    const allReferralRanked = assignCompetitionRanks(allReferralSorted, item => item.count);
 
     // B. TOP BUSINESS GIVEN (Logged-in Chapter + Selected Date Range)
     const referralsByIdMap = new Map<string, Referral>();
@@ -1226,6 +1600,8 @@ export function Reports() {
     });
 
     const businessGivenMap = new Map<string, { amount: number; count: number }>();
+    const contributionTransactions: typeof emptyResult.contributionTransactions = [];
+
     thankYouSlips.forEach(s => {
       const sDate = s.createdAt || s.created_at || s.date;
       if (!isDateInSelectedRange(sDate)) return;
@@ -1236,46 +1612,64 @@ export function Reports() {
       const refId = String(s.referralId || s.referral_id || '');
       const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
 
-      let rawGiverId = linkedRef
+      const rawGiverId = linkedRef
         ? String(linkedRef.fromUserId || (linkedRef as any).from_user_id || linkedRef.sender_id || '')
         : String(s.toUserId || s.to_user_id || s.receiver_id || '');
 
-      let memberId = getCanonicalChapterMemberId(rawGiverId);
-      if (!memberId) {
-        const fallbackGiverId = String(
-          s.fromUserId || s.from_user_id || s.sender_id || s.submitted_by || ''
-        );
-        memberId = getCanonicalChapterMemberId(fallbackGiverId);
-      }
+      const memberId = getCanonicalChapterMemberId(rawGiverId);
       if (!memberId) return;
 
-      const amount =
-        linkedRef && (linkedRef as any).business_amount
-          ? Number((linkedRef as any).business_amount)
-          : Number(s.businessValue ?? s.business_value ?? s.amount ?? s.transactionValue ?? 0);
-
+      const amount = resolveSlipAmount(s, linkedRef);
       if (amount <= 0) return;
 
       const prev = businessGivenMap.get(memberId) || { amount: 0, count: 0 };
       businessGivenMap.set(memberId, {
         amount: prev.amount + amount,
-        count: prev.count + 1
+        count: prev.count + 1,
       });
+      recordLatestDate(memberId, sDate);
+
+      if (selectedAssociateId === 'ALL' || memberId === selectedAssociateId) {
+        const meta = getMemberMeta(memberId);
+        const receiverRawId = linkedRef
+          ? String(linkedRef.toUserId || (linkedRef as any).to_user_id || linkedRef.receiver_id || '')
+          : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '');
+        const parsedSlipDate = parseSafeDate(sDate);
+        contributionTransactions.push({
+          id: String(s.id || `${memberId}_${sDate}_${amount}`),
+          date: parsedSlipDate ? format(parsedSlipDate, 'dd MMM yyyy') : String(sDate || 'N/A'),
+          dateMs: parsedSlipDate ? parsedSlipDate.getTime() : 0,
+          memberId,
+          memberName: meta.name,
+          companyName: meta.companyName,
+          businessCategory: meta.businessCategory,
+          receivedByName: receiverRawId ? resolveMemberName(receiverRawId) : 'Member',
+          referralId: refId || 'Direct',
+          amount,
+        });
+      }
     });
 
-    const allBusinessRanked = Array.from(businessGivenMap.entries())
+    contributionTransactions.sort((a, b) => b.dateMs - a.dateMs || b.amount - a.amount);
+
+    const allBusinessSorted = Array.from(businessGivenMap.entries())
       .filter(([, data]) => data.amount > 0)
-      .map(([memberId, data]) => ({
-        memberId,
-        name: resolveMemberName(memberId),
-        amount: data.amount,
-        count: data.count
-      }))
-      .sort((a, b) => b.amount - a.amount || b.count - a.count || a.name.localeCompare(b.name))
-      .map((item, idx) => ({
-        ...item,
-        rank: idx + 1
-      }));
+      .map(([memberId, data]) => {
+        const meta = getMemberMeta(memberId);
+        return {
+          memberId,
+          name: meta.name,
+          companyName: meta.companyName,
+          businessCategory: meta.businessCategory,
+          amount: data.amount,
+          count: data.count,
+        };
+      })
+      .sort((a, b) => b.amount - a.amount || b.count - a.count || a.name.localeCompare(b.name));
+
+    const allBusinessRanked = assignCompetitionRanks(allBusinessSorted, item =>
+      Math.round(item.amount * 100)
+    );
 
     // C. TOP VISITOR GOT IN (Logged-in Chapter + Selected Date Range)
     const chapterMeetings = meetings.filter(
@@ -1356,30 +1750,97 @@ export function Reports() {
       countedVisitorKeys.add(visitorUniqueKey);
 
       visitorCountsMap.set(memberId, (visitorCountsMap.get(memberId) || 0) + 1);
+      recordLatestDate(memberId, meetingDateToCheck);
     });
 
-    const allVisitorRanked = Array.from(visitorCountsMap.entries())
+    const allVisitorSorted = Array.from(visitorCountsMap.entries())
       .filter(([, count]) => count > 0)
-      .map(([memberId, count]) => ({
+      .map(([memberId, count]) => {
+        const meta = getMemberMeta(memberId);
+        return {
+          memberId,
+          name: meta.name,
+          companyName: meta.companyName,
+          businessCategory: meta.businessCategory,
+          count,
+        };
+      })
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+    const allVisitorRanked = assignCompetitionRanks(allVisitorSorted, item => item.count);
+
+    // Complete Member Contribution List (ALL eligible members matching filter)
+    const targetMembersForTable =
+      selectedAssociateId === 'ALL'
+        ? Array.from(eligibleMembersByCanonicalId.keys())
+        : [selectedAssociateId];
+
+    const unsortedAllContributions = targetMembersForTable.map(memberId => {
+      const meta = getMemberMeta(memberId);
+      const biz = businessGivenMap.get(memberId) || { amount: 0, count: 0 };
+      const refCount = referralCountsMap.get(memberId) || 0;
+      const visCount = visitorCountsMap.get(memberId) || 0;
+      const latestMs = latestDateMap.get(memberId) || 0;
+      return {
         memberId,
-        name: resolveMemberName(memberId),
-        count
-      }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-      .map((item, idx) => ({
-        ...item,
-        rank: idx + 1
-      }));
+        name: meta.name,
+        companyName: meta.companyName,
+        businessCategory: meta.businessCategory,
+        referralsCount: refCount,
+        slipsCount: biz.count,
+        contributionAmount: biz.amount,
+        visitorsCount: visCount,
+        latestDate: latestMs > 0 ? format(new Date(latestMs), 'dd MMM yyyy') : 'No Activity',
+      };
+    });
+
+    unsortedAllContributions.sort((a, b) => {
+      if (b.contributionAmount !== a.contributionAmount) {
+        return b.contributionAmount - a.contributionAmount;
+      }
+      if (b.referralsCount !== a.referralsCount) {
+        return b.referralsCount - a.referralsCount;
+      }
+      if (b.visitorsCount !== a.visitorsCount) {
+        return b.visitorsCount - a.visitorsCount;
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+    const allMemberContributions = assignCompetitionRanks(
+      unsortedAllContributions,
+      item => Math.round(item.contributionAmount * 100)
+    );
+
+    const totals = allMemberContributions.reduce(
+      (acc, m) => ({
+        totalMembers: acc.totalMembers + 1,
+        totalReferrals: acc.totalReferrals + m.referralsCount,
+        totalSlips: acc.totalSlips + m.slipsCount,
+        totalAmount: acc.totalAmount + m.contributionAmount,
+        totalVisitors: acc.totalVisitors + m.visitorsCount,
+      }),
+      {
+        totalMembers: 0,
+        totalReferrals: 0,
+        totalSlips: 0,
+        totalAmount: 0,
+        totalVisitors: 0,
+      }
+    );
 
     if (selectedAssociateId === 'ALL') {
       return {
-        topReferrals: allReferralRanked.slice(0, 3),
-        topBusinessGiven: allBusinessRanked.slice(0, 3),
-        topVisitors: allVisitorRanked.slice(0, 3)
+        topReferrals: allReferralRanked.slice(0, 5),
+        topBusinessGiven: allBusinessRanked.slice(0, 5),
+        topVisitors: allVisitorRanked.slice(0, 5),
+        allMemberContributions,
+        contributionTransactions,
+        totals,
       };
     }
 
-    const selectedName = resolveMemberName(selectedAssociateId);
+    const selectedMeta = getMemberMeta(selectedAssociateId);
     const memberRef = allReferralRanked.find(r => r.memberId === selectedAssociateId);
     const memberBiz = allBusinessRanked.find(b => b.memberId === selectedAssociateId);
     const memberVis = allVisitorRanked.find(v => v.memberId === selectedAssociateId);
@@ -1388,28 +1849,37 @@ export function Reports() {
       topReferrals: [
         memberRef || {
           memberId: selectedAssociateId,
-          name: selectedName,
+          name: selectedMeta.name,
+          companyName: selectedMeta.companyName,
+          businessCategory: selectedMeta.businessCategory,
           count: 0,
-          rank: 0
-        }
+          rank: 0,
+        },
       ],
       topBusinessGiven: [
         memberBiz || {
           memberId: selectedAssociateId,
-          name: selectedName,
+          name: selectedMeta.name,
+          companyName: selectedMeta.companyName,
+          businessCategory: selectedMeta.businessCategory,
           amount: 0,
           count: 0,
-          rank: 0
-        }
+          rank: 0,
+        },
       ],
       topVisitors: [
         memberVis || {
           memberId: selectedAssociateId,
-          name: selectedName,
+          name: selectedMeta.name,
+          companyName: selectedMeta.companyName,
+          businessCategory: selectedMeta.businessCategory,
           count: 0,
-          rank: 0
-        }
-      ]
+          rank: 0,
+        },
+      ],
+      allMemberContributions,
+      contributionTransactions,
+      totals,
     };
   }, [
     loggedInChapterId,
@@ -1424,7 +1894,8 @@ export function Reports() {
     resolveMeetingChapterId,
     isVisitorConfirmedPresent,
     resolveMemberName,
-    selectedAssociateId
+    selectedAssociateId,
+    chapters,
   ]);
 
   // ====================================================
@@ -1465,19 +1936,22 @@ export function Reports() {
       return t >= startMs && t <= endMs;
     };
 
-    // 1. Total Referrals Given across ALL CHAPTERS
+    // 1. Total Referrals Given across ALL CHAPTERS (excluding Admin Member)
     let totalReferrals = 0;
     const referralsByIdMap = new Map<string, Referral>();
     referrals.forEach(r => {
       if (r.id) referralsByIdMap.set(String(r.id), r);
       if (!isNormalReferral(r)) return;
+      const fromId = String(r.fromUserId || (r as any).from_user_id || r.sender_id || '').trim();
+      const senderUser = fromId ? usersByIdMap.get(fromId) : undefined;
+      if (senderUser && isExcludedAdminMember(senderUser, chapters)) return;
       const rDate = r.createdAt || (r as any).created_at || (r as any).date;
       if (isDateInGlobalRange(rDate)) {
         totalReferrals += 1;
       }
     });
 
-    // 2. Total Business Given across ALL CHAPTERS
+    // 2. Total Business Given across ALL CHAPTERS (excluding Admin Member)
     let totalBusinessGiven = 0;
     thankYouSlips.forEach(s => {
       const sDate = s.createdAt || s.created_at || s.date;
@@ -1486,10 +1960,13 @@ export function Reports() {
       const refId = String(s.referralId || s.referral_id || '');
       const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
 
-      const amount =
-        linkedRef && (linkedRef as any).business_amount
-          ? Number((linkedRef as any).business_amount)
-          : Number(s.businessValue ?? s.business_value ?? s.amount ?? s.transactionValue ?? 0);
+      const giverId = linkedRef
+        ? String(linkedRef.fromUserId || (linkedRef as any).from_user_id || linkedRef.sender_id || '').trim()
+        : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim();
+      const giverUser = giverId ? usersByIdMap.get(giverId) : undefined;
+      if (giverUser && isExcludedAdminMember(giverUser, chapters)) return;
+
+      const amount = resolveSlipAmount(s, linkedRef);
 
       if (amount > 0) {
         totalBusinessGiven += amount;
@@ -1680,10 +2157,7 @@ export function Reports() {
         (sChap !== '' && (sChap === loggedInChapterId || (chapAdminId !== '' && sChap === chapAdminId)));
       if (!belongsToChapter) return;
 
-      const val =
-        linkedRef && (linkedRef as any).business_amount
-          ? Number((linkedRef as any).business_amount)
-          : Number(s.businessValue ?? (s as any).business_value ?? (s as any).amount ?? (s as any).transactionValue ?? 0);
+      const val = resolveSlipAmount(s, linkedRef);
 
       if (val > 0) {
         totalBusiness += val;
@@ -1983,22 +2457,10 @@ export function Reports() {
       .trim()
       .toLowerCase();
 
-    // Filter eligible members of the logged-in chapter (active members, excluding pure chapter-placeholder accounts if real members exist)
-    const activeMembers = scopedChapterMembers.filter(u => isMemberActive(u));
-    const nonPlaceholderMembers = activeMembers.filter(u => {
-      const roleUpper = String(u.role || '').trim().toUpperCase();
-      const rawName = String(u.name || (u as any).full_name || '').trim().toLowerCase();
-      if (
-        roleUpper === 'CHAPTER_ADMIN' &&
-        (rawName.endsWith('chapter') || (chapterNameNorm && rawName.includes(chapterNameNorm)))
-      ) {
-        return false;
-      }
-      return true;
-    });
-
-    const candidateMembers =
-      nonPlaceholderMembers.length > 0 ? nonPlaceholderMembers : activeMembers;
+    // Filter eligible members of the logged-in chapter (Admin Member already excluded in scopedChapterMembers)
+    const candidateMembers = scopedChapterMembers.filter(
+      u => isMemberActive(u) && !isExcludedAdminMember(u, chapters)
+    );
 
     if (candidateMembers.length === 0) {
       return {
@@ -2059,16 +2521,10 @@ export function Reports() {
         const giverId = linkedRef
           ? String(linkedRef.fromUserId || (linkedRef as any).from_user_id || linkedRef.sender_id || '').trim()
           : String(s.toUserId || (s as any).to_user_id || (s as any).receiver_id || '').trim();
-        const submitterId = String(
-          s.fromUserId || (s as any).from_user_id || (s as any).submitted_by || ''
-        ).trim();
 
-        if (giverId !== memberId && submitterId !== memberId) return;
+        if (giverId !== memberId) return;
 
-        const val =
-          linkedRef && (linkedRef as any).business_amount
-            ? Number((linkedRef as any).business_amount)
-            : Number(s.businessValue ?? (s as any).business_value ?? (s as any).amount ?? 0);
+        const val = resolveSlipAmount(s, linkedRef);
         if (val > 0) {
           businessAmount += val;
         }
@@ -2120,9 +2576,12 @@ export function Reports() {
         if (inviterId !== memberId) return;
 
         const rawMeetingId = String((g as any).meeting_id || (g as any).meetingId || '').trim();
+        if (rawMeetingId && meetings.some(m => String(m.id) === rawMeetingId && isMeetingCancelled(m))) {
+          return;
+        }
         const guestMeetingDateRaw = (g as any).meeting_date || g.meetingDate || (g as any).date;
         let matchedMeeting = rawMeetingId ? chapterMeetingsByIdMap.get(rawMeetingId) : undefined;
-        if (!matchedMeeting && guestMeetingDateRaw) {
+        if (!matchedMeeting && !rawMeetingId && guestMeetingDateRaw) {
           matchedMeeting = chapterMeetings.find(m => {
             const mDateRaw = m.date || (m as any).meeting_date;
             return mDateRaw && isSameMeetingDate(mDateRaw, guestMeetingDateRaw);
@@ -2138,13 +2597,15 @@ export function Reports() {
         visitorsCount += 1;
       });
 
+      const { companyName, businessCategory } = resolveMemberCompanyAndCategory(member);
+
       return {
         memberId,
         name: getCleanFullName(
           member.name || (member as any).full_name || (member as any).displayName || 'Member'
         ),
-        category: member.category || (member as any).business_category || 'General Member',
-        businessName: member.businessName || (member as any).business_name || '',
+        category: businessCategory,
+        businessName: companyName,
         photoURL: member.photoURL || (member as any).profile_photo || '',
         growthScore: scoreData.score,
         status: scoreData.status,
@@ -2186,10 +2647,12 @@ export function Reports() {
       };
     }
 
-    const topPerformers = scoredMembers.slice(0, 3).map((m, idx) => ({
-      ...m,
-      rank: idx + 1
-    }));
+    const ranked = assignCompetitionRanks(
+      scoredMembers,
+      (m: (typeof scoredMembers)[number]) =>
+        `${m.growthScore}_${m.completedTasks}_${m.referralsCount}_${Math.round(m.businessAmount)}`
+    );
+    const topPerformers = ranked.slice(0, 5);
 
     return {
       topPerformers,
@@ -2207,7 +2670,8 @@ export function Reports() {
     guestInvitations,
     testimonials,
     resolveMeetingChapterId,
-    isVisitorConfirmedPresent
+    isVisitorConfirmedPresent,
+    chapters
   ]);
 
   const getRankBadgeStyle = (rank: number) => {
@@ -2254,8 +2718,396 @@ export function Reports() {
     return found ? found.label : 'Last 3 Months';
   };
 
+  const chapterDisplayName =
+    loggedInChapterObj?.name ||
+    (loggedInChapterObj as any)?.chapter_name ||
+    'Logged-in Chapter';
+
+  const buildMeetingAttendanceSections = (): ExportSection[] => {
+    const sub = `Chapter: ${chapterDisplayName} | Period (${getMeetingFilterLabel(meetingDateFilter)}): ${meetingDateRangeInfo.label}`;
+    const totalSummaryFees = attendanceReportDetails.memberSummaries.reduce(
+      (sum, m) => sum + m.totalAmountCollected,
+      0
+    );
+
+    const summarySection: ExportSection = {
+      title: '1A. Attendance Summary Overview',
+      subtitle: sub,
+      columns: [
+        { key: 'metric', header: 'Attendance Metric' },
+        { key: 'value', header: 'Count', align: 'right' },
+      ],
+      rows: [
+        { metric: 'Total Meetings', value: meetingSummaryStats.totalMeetings },
+        { metric: 'Members Present', value: meetingSummaryStats.presentCount },
+        { metric: 'Members Absent', value: meetingSummaryStats.absentCount },
+        { metric: 'Guests Attended (Present)', value: meetingSummaryStats.guestCount },
+        { metric: 'Total Attendance Records', value: attendanceReportDetails.attendanceRecords.length },
+      ],
+    };
+
+    const top5Section: ExportSection = {
+      title: '1B. Top 5 Members (Attendance)',
+      subtitle: sub,
+      columns: [
+        { key: 'rank', header: 'Rank', align: 'center' },
+        { key: 'memberName', header: 'Member Name' },
+        { key: 'companyName', header: 'Company Name' },
+        { key: 'businessCategory', header: 'Business Category' },
+        { key: 'attended', header: 'Present / Meetings', align: 'center' },
+        { key: 'rate', header: 'Attendance %', align: 'right' },
+      ],
+      rows: attendanceReportDetails.top5Attendance.map(m => ({
+        rank: `#${m.rank}`,
+        memberName: m.memberName,
+        companyName: m.companyName,
+        businessCategory: m.businessCategory,
+        attended: `${m.presentCount} / ${m.totalMeetings}`,
+        rate: `${m.attendanceRate}%`,
+      })),
+      emptyMessage: 'No member attendance recorded for selected period.',
+    };
+
+    const memberSummaryRows = attendanceReportDetails.memberSummaries.map(m => ({
+      rank: `#${m.rank}`,
+      memberName: m.memberName,
+      companyName: m.companyName,
+      businessCategory: m.businessCategory,
+      chapterName: m.chapterName,
+      present: m.presentCount,
+      absent: m.absentCount,
+      totalMeetings: m.totalMeetings,
+      rate: `${m.attendanceRate}%`,
+      amountCollected: `₹${Math.round(m.totalAmountCollected).toLocaleString('en-IN')}`,
+    }));
+
+    if (memberSummaryRows.length > 0) {
+      memberSummaryRows.push({
+        rank: '',
+        memberName: `TOTAL (${attendanceReportDetails.memberSummaries.length} Members)`,
+        companyName: '',
+        businessCategory: '',
+        chapterName: chapterDisplayName,
+        present: meetingSummaryStats.presentCount,
+        absent: meetingSummaryStats.absentCount,
+        totalMeetings: meetingSummaryStats.totalMeetings,
+        rate: '',
+        amountCollected: `₹${Math.round(totalSummaryFees).toLocaleString('en-IN')}`,
+      });
+    }
+
+    const memberSummarySection: ExportSection = {
+      title: '1C. Member Attendance Totals',
+      subtitle: sub,
+      columns: [
+        { key: 'rank', header: 'Rank', align: 'center' },
+        { key: 'memberName', header: 'Member Name' },
+        { key: 'companyName', header: 'Company Name' },
+        { key: 'businessCategory', header: 'Business Category' },
+        { key: 'chapterName', header: 'Chapter Name' },
+        { key: 'present', header: 'Present', align: 'right' },
+        { key: 'absent', header: 'Absent', align: 'right' },
+        { key: 'totalMeetings', header: 'Total Meetings', align: 'right' },
+        { key: 'rate', header: 'Attendance %', align: 'right' },
+        { key: 'amountCollected', header: 'Amount Collected', align: 'right' },
+      ],
+      rows: memberSummaryRows,
+      emptyMessage: 'No eligible members found for this chapter.',
+    };
+
+    const fullRecordsSection: ExportSection = {
+      title: '1D. Complete Attendance Records',
+      subtitle: sub,
+      columns: [
+        { key: 'memberName', header: 'Member Name' },
+        { key: 'companyName', header: 'Company Name' },
+        { key: 'businessCategory', header: 'Business Category' },
+        { key: 'chapterName', header: 'Chapter Name' },
+        { key: 'meetingDate', header: 'Meeting Date' },
+        { key: 'meetingTitle', header: 'Meeting' },
+        { key: 'role', header: 'Role' },
+        { key: 'attendanceStatus', header: 'Attendance Status', align: 'center' },
+        { key: 'amountCollected', header: 'Amount Collected', align: 'right' },
+      ],
+      rows: attendanceReportDetails.attendanceRecords.map(rec => ({
+        memberName: rec.memberName,
+        companyName: rec.companyName,
+        businessCategory: rec.businessCategory,
+        chapterName: rec.chapterName,
+        meetingDate: rec.meetingDate,
+        meetingTitle: rec.meetingTitle,
+        role: rec.role,
+        attendanceStatus: rec.attendanceStatus,
+        amountCollected: `₹${Math.round(rec.amountCollected).toLocaleString('en-IN')}`,
+      })),
+      emptyMessage: 'No attendance records found for the selected date range.',
+    };
+
+    return [summarySection, top5Section, memberSummarySection, fullRecordsSection];
+  };
+
+  const buildContributorsSections = (): ExportSection[] => {
+    const assocName =
+      selectedAssociateId === 'ALL'
+        ? 'All Members'
+        : activeChapterAssociates.find(
+            (m) => String(m.uid || m.id) === String(selectedAssociateId)
+          )?.name || selectedAssociateId;
+    const sub = `Chapter: ${chapterDisplayName} | Period (${getEntireBizFilterLabel(contributorsDateFilter)}): ${contributorsDateRangeInfo.label} | Associate: ${assocName}`;
+
+    const memberRows = lastMonthContributors.allMemberContributions.map((m) => ({
+      rank: m.rank > 0 ? `#${m.rank}` : '—',
+      memberName: m.name,
+      companyName: m.companyName,
+      businessCategory: m.businessCategory,
+      referrals: m.referralsCount,
+      slips: m.slipsCount,
+      amount: `₹${Math.round(m.contributionAmount).toLocaleString('en-IN')}`,
+      visitors: m.visitorsCount,
+      latestDate: m.latestDate,
+    }));
+
+    if (memberRows.length > 0) {
+      memberRows.push({
+        rank: '',
+        memberName: `TOTAL (${lastMonthContributors.totals.totalMembers} Members)`,
+        companyName: '',
+        businessCategory: '',
+        referrals: lastMonthContributors.totals.totalReferrals,
+        slips: lastMonthContributors.totals.totalSlips,
+        amount: `₹${Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}`,
+        visitors: lastMonthContributors.totals.totalVisitors,
+        latestDate: '',
+      });
+    }
+
+    const txRows = lastMonthContributors.contributionTransactions.map((t) => ({
+      date: t.date,
+      memberName: t.memberName,
+      companyName: t.companyName,
+      businessCategory: t.businessCategory,
+      receivedBy: t.receivedByName,
+      referralId: t.referralId,
+      amount: `₹${Math.round(t.amount).toLocaleString('en-IN')}`,
+    }));
+
+    if (txRows.length > 0) {
+      const txSum = lastMonthContributors.contributionTransactions.reduce((s, t) => s + t.amount, 0);
+      txRows.push({
+        date: 'TOTAL',
+        memberName: `${lastMonthContributors.contributionTransactions.length} Contribution Record(s)`,
+        companyName: '',
+        businessCategory: '',
+        receivedBy: '',
+        referralId: '',
+        amount: `₹${Math.round(txSum).toLocaleString('en-IN')}`,
+      });
+    }
+
+    return [
+      {
+        title: '2A. Top 5 Business Given Contributors',
+        subtitle: sub,
+        columns: [
+          { key: 'rank', header: 'Rank', align: 'center' },
+          { key: 'memberName', header: 'Member Name' },
+          { key: 'companyName', header: 'Company Name' },
+          { key: 'businessCategory', header: 'Business Category' },
+          { key: 'slips', header: 'Business Slips', align: 'right' },
+          { key: 'amount', header: 'Contribution Amount (INR)', align: 'right' },
+        ],
+        rows: lastMonthContributors.topBusinessGiven.map((b) => ({
+          rank: b.rank > 0 ? `#${b.rank}` : '—',
+          memberName: b.name,
+          companyName: b.companyName,
+          businessCategory: b.businessCategory,
+          slips: b.count,
+          amount: `₹${Math.round(b.amount).toLocaleString('en-IN')}`,
+        })),
+        emptyMessage: 'No business given recorded for selected period.',
+      },
+      {
+        title: '2B. Top 5 Referral Contributors',
+        subtitle: sub,
+        columns: [
+          { key: 'rank', header: 'Rank', align: 'center' },
+          { key: 'memberName', header: 'Member Name' },
+          { key: 'companyName', header: 'Company Name' },
+          { key: 'businessCategory', header: 'Business Category' },
+          { key: 'referrals', header: 'Referrals Given', align: 'right' },
+        ],
+        rows: lastMonthContributors.topReferrals.map((r) => ({
+          rank: r.rank > 0 ? `#${r.rank}` : '—',
+          memberName: r.name,
+          companyName: r.companyName,
+          businessCategory: r.businessCategory,
+          referrals: r.count,
+        })),
+        emptyMessage: 'No referrals recorded for selected period.',
+      },
+      {
+        title: '2C. Top 5 Visitor Contributors',
+        subtitle: sub,
+        columns: [
+          { key: 'rank', header: 'Rank', align: 'center' },
+          { key: 'memberName', header: 'Member Name' },
+          { key: 'companyName', header: 'Company Name' },
+          { key: 'businessCategory', header: 'Business Category' },
+          { key: 'visitors', header: 'Visitors Got In', align: 'right' },
+        ],
+        rows: lastMonthContributors.topVisitors.map((v) => ({
+          rank: v.rank > 0 ? `#${v.rank}` : '—',
+          memberName: v.name,
+          companyName: v.companyName,
+          businessCategory: v.businessCategory,
+          visitors: v.count,
+        })),
+        emptyMessage: 'No visitors recorded for selected period.',
+      },
+      {
+        title: '2D. Complete Member Contribution List',
+        subtitle: sub,
+        columns: [
+          { key: 'rank', header: 'Rank', align: 'center' },
+          { key: 'memberName', header: 'Member Name' },
+          { key: 'companyName', header: 'Company Name' },
+          { key: 'businessCategory', header: 'Business Category' },
+          { key: 'referrals', header: 'Referrals', align: 'right' },
+          { key: 'slips', header: 'Slips', align: 'right' },
+          { key: 'amount', header: 'Contribution Amount (INR)', align: 'right' },
+          { key: 'visitors', header: 'Visitors', align: 'right' },
+          { key: 'latestDate', header: 'Latest Activity Date' },
+        ],
+        rows: memberRows,
+        emptyMessage: 'No member contributions found for selected period.',
+      },
+      {
+        title: '2E. Detailed Contribution Transactions',
+        subtitle: sub,
+        columns: [
+          { key: 'date', header: 'Date' },
+          { key: 'memberName', header: 'Member Name' },
+          { key: 'companyName', header: 'Company Name' },
+          { key: 'businessCategory', header: 'Business Category' },
+          { key: 'receivedBy', header: 'Business Given To' },
+          { key: 'referralId', header: 'Referral ID' },
+          { key: 'amount', header: 'Contribution Amount (INR)', align: 'right' },
+        ],
+        rows: txRows,
+        emptyMessage: 'No contribution transactions recorded for selected period.',
+      },
+    ];
+  };
+
+  const buildEntireChapterPerformanceSection = (): ExportSection => ({
+    title: '3. Entire Chapter Performance',
+    subtitle: `Period (${getEntireBizFilterLabel(entireBizDateFilter)}): ${entireBizDateRangeInfo.label}`,
+    columns: [
+      { key: 'metric', header: 'Performance Metric' },
+      { key: 'average', header: 'Monthly Average', align: 'right' },
+      { key: 'total', header: 'Period Total', align: 'right' },
+      { key: 'months', header: 'Months Covered', align: 'center' },
+    ],
+    rows: [
+      {
+        metric: 'Referrals Given',
+        average: formatAverageMetric(entireBusinessPerformanceStats.avgReferrals),
+        total: entireBusinessPerformanceStats.totalReferrals,
+        months: entireBusinessPerformanceStats.monthsCount,
+      },
+      {
+        metric: 'Business Given',
+        average: formatAverageCurrency(entireBusinessPerformanceStats.avgBusinessGiven),
+        total: `₹${entireBusinessPerformanceStats.totalBusinessGiven.toLocaleString('en-IN')}`,
+        months: entireBusinessPerformanceStats.monthsCount,
+      },
+      {
+        metric: 'Visitors Got In',
+        average: formatAverageMetric(entireBusinessPerformanceStats.avgVisitorsGotIn),
+        total: entireBusinessPerformanceStats.totalVisitorsGotIn,
+        months: entireBusinessPerformanceStats.monthsCount,
+      },
+    ],
+  });
+
+  const buildWeeklyChapterSection = (): ExportSection => ({
+    title: '4. Weekly Performance of Chapter',
+    subtitle: `Chapter: ${chapterDisplayName} | Period (${getWeeklyChapterFilterLabel(weeklyChapterFilter)}): ${weeklyChapterDateRangeInfo.label}`,
+    columns: [
+      { key: 'metric', header: 'Metric' },
+      { key: 'value', header: 'Value', align: 'right' },
+    ],
+    rows: [
+      { metric: 'Total Referrals', value: weeklyChapterPerformanceStats.totalReferrals },
+      { metric: 'Total Business', value: `₹${weeklyChapterPerformanceStats.totalBusiness.toLocaleString('en-IN')}` },
+      { metric: 'Total 1-to-1 Meetings', value: weeklyChapterPerformanceStats.totalOneToOnes },
+      { metric: 'Total Visitors (Present)', value: weeklyChapterPerformanceStats.totalVisitors },
+      { metric: 'Total Testimonials', value: weeklyChapterPerformanceStats.totalTestimonials },
+    ],
+  });
+
+  const buildTopPerformersSection = (): ExportSection => ({
+    title: '5. Top Performance of the Week',
+    subtitle: `Chapter: ${chapterDisplayName} | Last Completed Week: ${topPerformanceOfTheWeek.dateLabel}`,
+    columns: [
+      { key: 'rank', header: 'Rank', align: 'center' },
+      { key: 'name', header: 'Member Name' },
+      { key: 'category', header: 'Category' },
+      { key: 'growthScore', header: 'Growth Score', align: 'right' },
+      { key: 'status', header: 'Status', align: 'center' },
+      { key: 'tasks', header: 'Workspace Tasks', align: 'center' },
+      { key: 'referrals', header: 'Referrals Given', align: 'right' },
+      { key: 'business', header: 'Business Given (INR)', align: 'right' },
+      { key: 'oneToOnes', header: '1-to-1s', align: 'right' },
+      { key: 'visitors', header: 'Visitors', align: 'right' },
+    ],
+    rows: topPerformanceOfTheWeek.topPerformers.map((p) => ({
+      rank: `#${p.rank}`,
+      name: p.name,
+      category: p.category || '',
+      growthScore: `${p.growthScore}%`,
+      status: p.status,
+      tasks: `${p.completedTasks}/${p.totalTasks}`,
+      referrals: p.referralsCount,
+      business: `₹${p.businessAmount.toLocaleString('en-IN')}`,
+      oneToOnes: p.oneToOnesCount,
+      visitors: p.visitorsCount,
+    })),
+    emptyMessage: 'No top performer activity recorded for last week.',
+  });
+
+  const buildFullReportsPayload = (): ReportExportPayload => ({
+    title: 'Chapter Performance & Analytics Reports',
+    subtitle: `Chapter: ${chapterDisplayName}`,
+    fileName: `${chapterDisplayName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_performance_reports`,
+    generatedBy: profile?.name || 'Member',
+    orientation: 'landscape',
+    sections: [
+      ...buildMeetingAttendanceSections(),
+      ...buildContributorsSections(),
+      buildEntireChapterPerformanceSection(),
+      buildWeeklyChapterSection(),
+      buildTopPerformersSection(),
+    ],
+  });
+
   return (
     <div className="w-full max-w-[1400px] mx-auto space-y-8 pb-20">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-[#111827] border border-white/5 rounded-[20px] px-5 py-4">
+        <div>
+          <h1 className="text-lg sm:text-xl font-black text-white tracking-tight">
+            Chapter Performance Reports
+          </h1>
+          <p className="text-xs font-semibold text-[#9CA3AF] mt-0.5">
+            {chapterDisplayName} • Export full report or individual sections in CSV, PDF, or Excel
+          </p>
+        </div>
+        <ReportExportMenu
+          getPayload={buildFullReportsPayload}
+          label="Export Full Report"
+          size="md"
+        />
+      </div>
       {/* Error Banner if Supabase fetch encountered an error */}
       {error && (
         <div className="bg-red-500/10 border border-red-500/30 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
@@ -2265,7 +3117,7 @@ export function Reports() {
           </div>
           <button
             type="button"
-            onClick={fetchReportData}
+            onClick={() => fetchReportData(false, true)}
             className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-red-500/20 hover:bg-red-500/30 text-red-200 text-xs font-bold transition-colors"
           >
             <RefreshCw size={14} />
@@ -2294,13 +3146,37 @@ export function Reports() {
             </p>
           </div>
 
-          {/* Single Filter Button */}
-          <div className="relative self-start sm:self-auto" ref={meetingFilterRef}>
-            <button
-              type="button"
-              onClick={() => setMeetingFilterOpen(prev => !prev)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 h-10 rounded-xl text-xs font-bold bg-[#0B1220] hover:bg-[#151C2E] text-white border border-white/10 transition-all cursor-pointer"
-            >
+          <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+            <ReportExportMenu
+              mode="buttons"
+              getPayload={() => ({
+                title: 'Attendance Report',
+                subtitle: `Chapter: ${chapterDisplayName}`,
+                fileName: 'attendance_report',
+                generatedBy: profile?.name || 'Member',
+                orientation: 'landscape',
+                filters: [
+                  { label: 'Filter', value: getMeetingFilterLabel(meetingDateFilter) },
+                  { label: 'Period', value: meetingDateRangeInfo.label },
+                ],
+                summary: [
+                  { label: 'Total Meetings', value: meetingSummaryStats.totalMeetings },
+                  { label: 'Members Present', value: meetingSummaryStats.presentCount },
+                  { label: 'Members Absent', value: meetingSummaryStats.absentCount },
+                  { label: 'Guests Attended (Present)', value: meetingSummaryStats.guestCount },
+                  { label: 'Eligible Chapter Members', value: attendanceReportDetails.memberSummaries.length },
+                ],
+                sections: buildMeetingAttendanceSections(),
+              })}
+              size="sm"
+            />
+            {/* Single Filter Button */}
+            <div className="relative" ref={meetingFilterRef}>
+              <button
+                type="button"
+                onClick={() => setMeetingFilterOpen(prev => !prev)}
+                className="inline-flex items-center gap-2 px-4 py-2.5 h-10 rounded-xl text-xs font-bold bg-[#0B1220] hover:bg-[#151C2E] text-white border border-white/10 transition-all cursor-pointer"
+              >
               <Filter size={14} className="text-[#E53935]" />
               <span>Filter</span>
               <span className="text-[#9CA3AF] font-semibold">
@@ -2340,6 +3216,7 @@ export function Reports() {
                 ))}
               </div>
             )}
+          </div>
           </div>
         </div>
 
@@ -2456,6 +3333,119 @@ export function Reports() {
             </div>
           </div>
         )}
+
+        {/* Top 5 Members — Attendance Performance */}
+        {!loading && attendanceReportDetails.top5Attendance.length > 0 && (
+          <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3 border-b border-white/5 pb-3">
+              <div className="flex items-center gap-2">
+                <Trophy size={16} className="text-amber-400" />
+                <h3 className="text-sm font-black text-white uppercase tracking-wider">
+                  Top 5 Members — Attendance
+                </h3>
+              </div>
+              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
+                Ranked by Attendance Rate
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {attendanceReportDetails.top5Attendance.map((item) => (
+                <div
+                  key={item.memberId}
+                  className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border border-white/5"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span
+                      className={cn(
+                        'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                        getRankBadgeStyle(item.rank)
+                      )}
+                    >
+                      #{item.rank}
+                    </span>
+                    <div className="min-w-0">
+                      <span className="text-sm font-bold text-white truncate block">
+                        {item.memberName}
+                      </span>
+                      <span className="text-[11px] font-semibold text-[#9CA3AF] truncate block">
+                        {item.companyName} • {item.businessCategory}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className="text-xs sm:text-sm font-extrabold text-emerald-400 block">
+                      {item.attendanceRate}%
+                    </span>
+                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                      {item.presentCount}/{item.totalMeetings} Present
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Complete Attendance List (All Eligible Members) */}
+        {!loading && attendanceReportDetails.attendanceRecords.length > 0 && (
+          <div className="bg-[#0B1220] border border-white/5 rounded-2xl overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-white/5">
+              <div>
+                <h3 className="text-xs sm:text-sm font-black text-white uppercase tracking-wider">
+                  Complete Attendance List ({attendanceReportDetails.attendanceRecords.length} Records)
+                </h3>
+                <p className="text-[11px] text-[#9CA3AF] font-medium">
+                  Full chapter member attendance across {meetingSummaryStats.totalMeetings} meeting(s) — Admin Member excluded
+                </p>
+              </div>
+              <span className="text-[11px] font-bold text-emerald-400">
+                {attendanceReportDetails.memberSummaries.length} Members
+              </span>
+            </div>
+            <div className="max-h-72 overflow-auto custom-scrollbar">
+              <table className="w-full text-left border-collapse min-w-[780px]">
+                <thead className="bg-[#111827] sticky top-0 z-10">
+                  <tr className="border-b border-white/10 text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider">
+                    <th className="px-4 py-2.5">Member Name</th>
+                    <th className="px-4 py-2.5">Company Name</th>
+                    <th className="px-4 py-2.5">Business Category</th>
+                    <th className="px-4 py-2.5">Meeting Date</th>
+                    <th className="px-4 py-2.5 text-center">Status</th>
+                    <th className="px-4 py-2.5 text-right">Fee</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5 text-xs">
+                  {attendanceReportDetails.attendanceRecords.map((rec) => (
+                    <tr key={rec.recordKey} className="hover:bg-white/[0.02]">
+                      <td className="px-4 py-2.5 font-bold text-white">{rec.memberName}</td>
+                      <td className="px-4 py-2.5 text-neutral-300">{rec.companyName}</td>
+                      <td className="px-4 py-2.5 text-[#9CA3AF]">{rec.businessCategory}</td>
+                      <td className="px-4 py-2.5 text-neutral-300 whitespace-nowrap">{rec.meetingDate}</td>
+                      <td className="px-4 py-2.5 text-center">
+                        <span
+                          className={cn(
+                            'px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border',
+                            rec.attendanceStatus === 'Present' || rec.attendanceStatus === 'Substitute' || rec.attendanceStatus === 'Late'
+                              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                              : rec.attendanceStatus === 'Absent' || rec.attendanceStatus === 'Medical'
+                              ? 'bg-red-500/10 text-red-400 border-red-500/20'
+                              : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                          )}
+                        >
+                          {rec.attendanceStatus}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-bold text-white">
+                        ₹{Math.round(rec.amountCollected).toLocaleString('en-IN')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* ====================================================
@@ -2565,6 +3555,38 @@ export function Reports() {
                 </div>
               )}
             </div>
+            <ReportExportMenu
+              mode="buttons"
+              getPayload={() => ({
+                title: 'Contribution Report',
+                subtitle: `Chapter: ${chapterDisplayName}`,
+                fileName: 'contribution_report',
+                generatedBy: profile?.name || 'Member',
+                orientation: 'landscape',
+                filters: [
+                  { label: 'Period', value: `${getEntireBizFilterLabel(contributorsDateFilter)} (${contributorsDateRangeInfo.label})` },
+                  {
+                    label: 'Associate',
+                    value:
+                      selectedAssociateId === 'ALL'
+                        ? 'All Members'
+                        : activeChapterAssociates.find(
+                            m => String(m.uid || m.id) === String(selectedAssociateId)
+                          )?.name || selectedAssociateId,
+                  },
+                ],
+                summary: [
+                  { label: 'Eligible Members', value: lastMonthContributors.totals.totalMembers },
+                  { label: 'Total Referrals Given', value: lastMonthContributors.totals.totalReferrals },
+                  { label: 'Total Business Slips', value: lastMonthContributors.totals.totalSlips },
+                  { label: 'Total Contribution Amount', value: `₹${Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}` },
+                  { label: 'Total Visitors Got In', value: lastMonthContributors.totals.totalVisitors },
+                ],
+                sections: buildContributorsSections(),
+              })}
+              size="sm"
+              className="self-start sm:self-end"
+            />
           </div>
         </div>
 
@@ -2623,6 +3645,7 @@ export function Reports() {
             ))}
           </div>
         ) : (
+          <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
             {/* A. TOP REFERRAL */}
             <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 flex flex-col">
@@ -2636,7 +3659,7 @@ export function Reports() {
                   </h3>
                 </div>
                 <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
-                  {selectedAssociateId === 'ALL' ? 'Top 3' : 'Associate'}
+                  {selectedAssociateId === 'ALL' ? 'Top 5' : 'Associate'}
                 </span>
               </div>
 
@@ -2662,9 +3685,14 @@ export function Reports() {
                         >
                           {item.rank > 0 ? `#${item.rank}` : '—'}
                         </span>
-                        <span className="text-sm font-bold text-white truncate">
-                          {item.name}
-                        </span>
+                        <div className="min-w-0">
+                          <span className="text-sm font-bold text-white truncate block">
+                            {item.name}
+                          </span>
+                          <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                            {item.companyName} • {item.businessCategory}
+                          </span>
+                        </div>
                       </div>
                       <span className="text-xs sm:text-sm font-extrabold text-[#E53935] shrink-0">
                         {item.count} {item.count === 1 ? 'Referral' : 'Referrals'}
@@ -2687,7 +3715,7 @@ export function Reports() {
                   </h3>
                 </div>
                 <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
-                  {selectedAssociateId === 'ALL' ? 'Top 3' : 'Associate'}
+                  {selectedAssociateId === 'ALL' ? 'Top 5' : 'Associate'}
                 </span>
               </div>
 
@@ -2717,7 +3745,10 @@ export function Reports() {
                           <span className="text-sm font-bold text-white truncate block">
                             {item.name}
                           </span>
-                          <span className="text-[11px] font-semibold text-[#9CA3AF] block">
+                          <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                            {item.companyName} • {item.businessCategory}
+                          </span>
+                          <span className="text-[10px] font-semibold text-[#9CA3AF] block">
                             {item.count} {item.count === 1 ? 'Business Slip' : 'Business Slips'}
                           </span>
                         </div>
@@ -2743,7 +3774,7 @@ export function Reports() {
                   </h3>
                 </div>
                 <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
-                  {selectedAssociateId === 'ALL' ? 'Top 3' : 'Associate'}
+                  {selectedAssociateId === 'ALL' ? 'Top 5' : 'Associate'}
                 </span>
               </div>
 
@@ -2769,9 +3800,14 @@ export function Reports() {
                         >
                           {item.rank > 0 ? `#${item.rank}` : '—'}
                         </span>
-                        <span className="text-sm font-bold text-white truncate">
-                          {item.name}
-                        </span>
+                        <div className="min-w-0">
+                          <span className="text-sm font-bold text-white truncate block">
+                            {item.name}
+                          </span>
+                          <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                            {item.companyName} • {item.businessCategory}
+                          </span>
+                        </div>
                       </div>
                       <span className="text-xs sm:text-sm font-extrabold text-blue-400 shrink-0">
                         {item.count} {item.count === 1 ? 'Visitor' : 'Visitors'}
@@ -2781,6 +3817,75 @@ export function Reports() {
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Complete Contribution List & Totals */}
+          {lastMonthContributors.allMemberContributions.length > 0 && (
+            <div className="bg-[#0B1220] border border-white/5 rounded-2xl overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-white/5">
+                <div>
+                  <h3 className="text-xs sm:text-sm font-black text-white uppercase tracking-wider">
+                    Complete Member Contribution List ({lastMonthContributors.allMemberContributions.length} Members)
+                  </h3>
+                  <p className="text-[11px] text-[#9CA3AF] font-medium">
+                    Sorted descending by contribution amount • Total Business: ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                  </p>
+                </div>
+                <span className="text-[11px] font-bold text-emerald-400">
+                  {lastMonthContributors.totals.totalSlips} Slips • {lastMonthContributors.totals.totalReferrals} Referrals • {lastMonthContributors.totals.totalVisitors} Visitors
+                </span>
+              </div>
+              <div className="max-h-72 overflow-auto custom-scrollbar">
+                <table className="w-full text-left border-collapse min-w-[820px]">
+                  <thead className="bg-[#111827] sticky top-0 z-10">
+                    <tr className="border-b border-white/10 text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider">
+                      <th className="px-4 py-2.5 text-center">Rank</th>
+                      <th className="px-4 py-2.5">Member Name</th>
+                      <th className="px-4 py-2.5">Company Name</th>
+                      <th className="px-4 py-2.5">Business Category</th>
+                      <th className="px-4 py-2.5 text-right">Referrals</th>
+                      <th className="px-4 py-2.5 text-right">Slips</th>
+                      <th className="px-4 py-2.5 text-right">Contribution (INR)</th>
+                      <th className="px-4 py-2.5 text-right">Visitors</th>
+                      <th className="px-4 py-2.5">Latest Activity</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5 text-xs">
+                    {lastMonthContributors.allMemberContributions.map((row) => (
+                      <tr key={row.memberId} className="hover:bg-white/[0.02]">
+                        <td className="px-4 py-2.5 text-center font-black text-amber-400">#{row.rank}</td>
+                        <td className="px-4 py-2.5 font-bold text-white">{row.name}</td>
+                        <td className="px-4 py-2.5 text-neutral-300">{row.companyName}</td>
+                        <td className="px-4 py-2.5 text-[#9CA3AF]">{row.businessCategory}</td>
+                        <td className="px-4 py-2.5 text-right font-semibold text-[#E53935]">{row.referralsCount}</td>
+                        <td className="px-4 py-2.5 text-right font-semibold text-neutral-200">{row.slipsCount}</td>
+                        <td className="px-4 py-2.5 text-right font-extrabold text-emerald-400">
+                          ₹{Math.round(row.contributionAmount).toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-semibold text-blue-400">{row.visitorsCount}</td>
+                        <td className="px-4 py-2.5 text-neutral-400 whitespace-nowrap">{row.latestDate}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-[#111827] border-t border-white/10 text-xs font-black">
+                    <tr>
+                      <td className="px-4 py-3 text-center text-white">—</td>
+                      <td className="px-4 py-3 text-white">TOTAL ({lastMonthContributors.totals.totalMembers} Members)</td>
+                      <td className="px-4 py-3" />
+                      <td className="px-4 py-3" />
+                      <td className="px-4 py-3 text-right text-[#E53935]">{lastMonthContributors.totals.totalReferrals}</td>
+                      <td className="px-4 py-3 text-right text-white">{lastMonthContributors.totals.totalSlips}</td>
+                      <td className="px-4 py-3 text-right text-emerald-400">
+                        ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-4 py-3 text-right text-blue-400">{lastMonthContributors.totals.totalVisitors}</td>
+                      <td className="px-4 py-3" />
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          )}
           </div>
         )}
       </section>
@@ -2805,14 +3910,29 @@ export function Reports() {
             </p>
           </div>
 
-          {/* Single Filter Button for Entire Chapter Performance */}
-          <div className="relative self-start sm:self-auto" ref={entireBizFilterRef}>
-            <button
-              type="button"
-              onClick={() => setEntireBizDropdownOpen(prev => !prev)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 h-10 rounded-xl text-xs font-bold bg-[#0B1220] hover:bg-[#151C2E] text-white border border-white/10 transition-all cursor-pointer"
-              aria-label="Filter Entire Chapter Performance"
-            >
+          <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+            <ReportExportMenu
+              getPayload={() => ({
+                title: 'Entire Chapter Performance Report',
+                subtitle: 'Cross-Chapter Performance Summary',
+                fileName: 'entire_chapter_performance_report',
+                generatedBy: profile?.name || 'Member',
+                filters: [
+                  { label: 'Period', value: `${getEntireBizFilterLabel(entireBizDateFilter)} (${entireBizDateRangeInfo.label})` },
+                ],
+                sections: [buildEntireChapterPerformanceSection()],
+              })}
+              label="Export"
+              size="md"
+            />
+            {/* Single Filter Button for Entire Chapter Performance */}
+            <div className="relative" ref={entireBizFilterRef}>
+              <button
+                type="button"
+                onClick={() => setEntireBizDropdownOpen(prev => !prev)}
+                className="inline-flex items-center gap-2 px-4 py-2.5 h-10 rounded-xl text-xs font-bold bg-[#0B1220] hover:bg-[#151C2E] text-white border border-white/10 transition-all cursor-pointer"
+                aria-label="Filter Entire Chapter Performance"
+              >
               <Filter size={14} className="text-[#E53935]" />
               <span>Filter</span>
               <span className="text-[#9CA3AF] font-semibold">
@@ -2852,6 +3972,7 @@ export function Reports() {
                 ))}
               </div>
             )}
+          </div>
           </div>
         </div>
 
@@ -3001,13 +4122,28 @@ export function Reports() {
             </p>
           </div>
 
-          {/* Performance Filter Button */}
-          <div className="relative self-start sm:self-auto" ref={weeklyChapterFilterRef}>
-            <button
-              type="button"
-              onClick={() => setWeeklyChapterFilterOpen(prev => !prev)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 h-10 rounded-xl text-xs font-bold bg-[#0B1220] hover:bg-[#151C2E] text-white border border-white/10 transition-all cursor-pointer"
-            >
+          <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+            <ReportExportMenu
+              getPayload={() => ({
+                title: 'Weekly Performance of Chapter',
+                subtitle: `Chapter: ${chapterDisplayName}`,
+                fileName: 'weekly_chapter_performance_report',
+                generatedBy: profile?.name || 'Member',
+                filters: [
+                  { label: 'Period', value: `${getWeeklyChapterFilterLabel(weeklyChapterFilter)} (${weeklyChapterDateRangeInfo.label})` },
+                ],
+                sections: [buildWeeklyChapterSection()],
+              })}
+              label="Export"
+              size="md"
+            />
+            {/* Performance Filter Button */}
+            <div className="relative" ref={weeklyChapterFilterRef}>
+              <button
+                type="button"
+                onClick={() => setWeeklyChapterFilterOpen(prev => !prev)}
+                className="inline-flex items-center gap-2 px-4 py-2.5 h-10 rounded-xl text-xs font-bold bg-[#0B1220] hover:bg-[#151C2E] text-white border border-white/10 transition-all cursor-pointer"
+              >
               <Filter size={14} className="text-[#E53935]" />
               <span>Filter</span>
               <span className="text-[#9CA3AF] font-semibold">
@@ -3047,6 +4183,7 @@ export function Reports() {
                 ))}
               </div>
             )}
+          </div>
           </div>
         </div>
 
@@ -3122,7 +4259,11 @@ export function Reports() {
             </div>
 
             {/* 2. Total Business */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-emerald-500/30 transition-colors">
+            <button
+              type="button"
+              onClick={() => setIsBusinessDetailsOpen(true)}
+              className="w-full text-left bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-emerald-500/40 transition-colors cursor-pointer group"
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   Total Business
@@ -3130,14 +4271,14 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-emerald-400 mt-2 block">
                   ₹{weeklyChapterPerformanceStats.totalBusiness.toLocaleString('en-IN')}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1 block">
-                  Business value generated
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-emerald-300 transition-colors mt-1 block">
+                  Business value generated • View details
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
                 <Handshake size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 3. Total 1-to-1 Meetings */}
             <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-purple-500/30 transition-colors">
@@ -3227,9 +4368,26 @@ export function Reports() {
             </p>
           </div>
 
-          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#0B1220] border border-white/10 text-xs font-bold text-amber-400 self-start sm:self-auto">
-            <BarChart3 size={14} />
-            <span>Ranked by Growth Score (Last Week)</span>
+          <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+            <ReportExportMenu
+              getPayload={() => ({
+                title: 'Top Performance of the Week',
+                subtitle: `Chapter: ${chapterDisplayName}`,
+                fileName: 'top_performance_of_the_week',
+                generatedBy: profile?.name || 'Member',
+                filters: [
+                  { label: 'Last Completed Week', value: topPerformanceOfTheWeek.dateLabel },
+                ],
+                orientation: 'landscape',
+                sections: [buildTopPerformersSection()],
+              })}
+              label="Export"
+              size="md"
+            />
+            <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#0B1220] border border-white/10 text-xs font-bold text-amber-400">
+              <BarChart3 size={14} />
+              <span>Ranked by Growth Score (Last Week)</span>
+            </div>
           </div>
         </div>
 
@@ -3260,8 +4418,8 @@ export function Reports() {
           </div>
         ) : (
           <div className="space-y-4">
-            {/* 3 Identical Compact Cards (#1, #2, #3) */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+            {/* Top 5 Performance Cards */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {topPerformanceOfTheWeek.topPerformers.map(performer => {
                 const isSelected = selectedTopPerformerId === performer.memberId;
                 return (
@@ -3281,14 +4439,17 @@ export function Reports() {
                     )}
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="px-2.5 py-1 rounded-lg text-xs font-black border shrink-0 bg-slate-400/15 text-slate-300 border-slate-400/30">
+                      <span className={cn('px-2.5 py-1 rounded-lg text-xs font-black border shrink-0', getRankBadgeStyle(performer.rank))}>
                         #{performer.rank}
                       </span>
                       <div className="min-w-0">
                         <span className="text-sm font-bold text-white truncate block">
                           {performer.name}
                         </span>
-                        <span className="text-[11px] font-semibold text-[#9CA3AF] truncate block">
+                        <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                          {performer.businessName} • {performer.category}
+                        </span>
+                        <span className="text-[10px] font-semibold text-[#9CA3AF] truncate block">
                           Tasks: {performer.completedTasks}/{performer.totalTasks} • Refs:{' '}
                           {performer.referralsCount}
                         </span>
@@ -3455,6 +4616,21 @@ export function Reports() {
           </div>
         )}
       </section>
+
+      <BusinessValueDetailsModal
+        isOpen={isBusinessDetailsOpen}
+        onClose={() => setIsBusinessDetailsOpen(false)}
+        title="Chapter Business Value — Transaction Details"
+        transactions={buildBusinessTransactions({
+          slips: thankYouSlips,
+          referrals,
+          users,
+          viewerProfile: profile,
+          scopedChapterId: loggedInChapterId || undefined,
+        })}
+        initialDirection="all"
+        showDirectionFilter={false}
+      />
     </div>
   );
 }

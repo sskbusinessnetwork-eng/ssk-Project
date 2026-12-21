@@ -111,13 +111,17 @@ const MemberCard = memo(function MemberCard({
       {/* Action bar */}
       {showActions && (
         <div className="pt-3 mt-1 border-t border-white/5 flex flex-wrap items-center justify-end gap-2">
+          {(() => {
+            const memberId = member.uid || member.id;
+            return (
+              <>
           <button
-            onClick={() => onView(member.uid)}
+            onClick={() => onView(memberId)}
             className="px-2 py-1 bg-[#151C2E] text-neutral-200 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 transition-colors active:scale-95 hover:bg-[#1C2538]"
           >
             View
           </button>
-          {currentUserId === member.uid && (
+          {currentUserId === memberId && (
           <button
             onClick={() => onEditMember(member)}
             className="px-2 py-1 bg-[#151C2E] text-neutral-200 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 transition-colors active:scale-95 hover:bg-[#1C2538]"
@@ -146,14 +150,14 @@ const MemberCard = memo(function MemberCard({
 
           {member.membershipStatus === 'ACTIVE' ? (
             <button
-              onClick={() => onUpdateStatus(member.uid, 'SUSPENDED')}
+              onClick={() => onUpdateStatus(memberId, 'SUSPENDED')}
               className="px-2 py-1 bg-red-500/10 text-red-400 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 transition-colors active:scale-95 hover:bg-red-500/20"
             >
               Suspend
             </button>
           ) : (
             <button
-              onClick={() => onUpdateStatus(member.uid, 'ACTIVE')}
+              onClick={() => onUpdateStatus(memberId, 'ACTIVE')}
               className="px-2 py-1 bg-emerald-500/10 text-emerald-400 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 transition-colors active:scale-95 hover:bg-emerald-500/20"
             >
               Activate
@@ -166,6 +170,9 @@ const MemberCard = memo(function MemberCard({
           >
             <Trash2 size={10} />
           </button>
+              </>
+            );
+          })()}
         </div>
       )}
     </div>
@@ -207,7 +214,7 @@ export const MemberTable = memo(function MemberTable({
       {members.length > 0 ? (
         members.map((member) => (
           <MemberCard
-            key={member.uid}
+            key={member.uid || member.id}
             member={member}
             currentUserId={currentUserId}
             showActions={showActions}

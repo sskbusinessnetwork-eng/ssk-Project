@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import bcrypt from 'bcryptjs';
-import { db, collection, query, where, getDocs, doc, setDoc, getDoc, addDoc } from '../../lib/database';
+import { db, collection, query, where, getDocs, doc, setDoc, getDoc, addDoc, invalidateDocsCache } from '../../lib/database';
 import { useAuth } from '../../hooks/useAuth';
 import { User, Phone, Mail, Lock, CheckCircle2, AlertCircle, RefreshCw, Eye, EyeOff } from 'lucide-react';
 import { normalizePhoneNumber, normalizePhoneDigits } from '../../utils/phoneUtils';
@@ -9,6 +9,7 @@ import { MemberSuccessPopup } from './MemberSuccessPopup';
 import { supabase } from '../../lib/supabaseClient';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../../services/toastService';
 import { ContactPickerButton } from '../PhoneInputWithPicker';
+import { getTodayISTYMD, parseDateToYYYYMMDD } from '../../utils/memberStatus';
 
 
 const formatDateForStorage = (dateStr: string) => {
@@ -42,13 +43,18 @@ export function AddMemberForm() {
     password?: string;
   } | null>(null);
 
+  const defaultStart = getTodayISTYMD();
+  const nextYr = new Date();
+  nextYr.setFullYear(nextYr.getFullYear() + 1);
+  const defaultEnd = getTodayISTYMD(nextYr);
+
   const [formData, setFormData] = useState({
     fullName: '',
     phone: '',
     whatsapp: '',
     password: '',
-    subscriptionStart: new Date().toISOString().split('T')[0],
-    subscriptionEnd: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0]
+    subscriptionStart: defaultStart,
+    subscriptionEnd: defaultEnd
   });
 
   // Fetch/Resolve chapter for Chapter Admin securely from authenticated user record
@@ -218,10 +224,11 @@ export function AddMemberForm() {
         disabled: false,
         deleted: false,
         blocked: false,
+        password: formData.password,
         subscriptionStart: formatDateForStorage(formData.subscriptionStart),
         subscriptionStartDate: formatDateForStorage(formData.subscriptionStart),
         subscriptionEnd: formatDateForStorage(formData.subscriptionEnd),
-        subscriptionStatus: new Date(formData.subscriptionEnd) > new Date() ? 'Active' : 'Expired',
+        subscriptionStatus: parseDateToYYYYMMDD(formData.subscriptionEnd).ymd >= getTodayISTYMD() ? 'Active' : 'Expired',
         password_changed: false,
         passwordChanged: false,
         must_change_password: true,
@@ -233,14 +240,13 @@ export function AddMemberForm() {
         createdAt: new Date().toISOString()
       };
 
-      await addDoc(collection(db, 'users'), newMember);
-
-      
+      const res = await addDoc(collection(db, 'users'), newMember);
+      invalidateDocsCache('users');
 
       // 5. Setup Success Popup data
       setCreatedMemberData({
         name: newMember.name,
-        userId: memberId,
+        userId: res?.id || memberId,
         phone: cleanPhone,
         password: formData.password
       });
@@ -253,12 +259,14 @@ export function AddMemberForm() {
         fullName: '',
         phone: '',
         whatsapp: '',
-    
-        password: ''
+        password: '',
+        subscriptionStart: defaultStart,
+        subscriptionEnd: defaultEnd
       });
 
       // 7. Dispatch Global Event to refresh active screens instantly without page reloads
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+      window.dispatchEvent(new CustomEvent('members-refresh'));
 
     } catch (err: any) {
       const errMsg = err.message || 'An error occurred while creating member.';

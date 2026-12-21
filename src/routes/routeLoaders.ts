@@ -1,4 +1,6 @@
 import type { ComponentType } from 'react';
+import { LandingPage } from '../pages/LandingPage';
+import { attemptChunkRecoveryReload, isDynamicImportError, loadModuleWithRetry } from '../utils/chunkRecovery';
 
 type ModuleLoader<T extends ComponentType<any> = ComponentType<any>> = () => Promise<{ default: T }>;
 
@@ -6,7 +8,10 @@ function createCachedLoader<T extends ComponentType<any>>(loader: ModuleLoader<T
   let cachedPromise: Promise<{ default: T }> | null = null;
   return () => {
     if (!cachedPromise) {
-      cachedPromise = loader().catch((err) => {
+      cachedPromise = loadModuleWithRetry(loader, {
+        retries: 2,
+        retryDelayMs: 180,
+      }).catch((err) => {
         cachedPromise = null;
         throw err;
       });
@@ -15,8 +20,18 @@ function createCachedLoader<T extends ComponentType<any>>(loader: ModuleLoader<T
   };
 }
 
+function createActiveLazyLoader<T extends ComponentType<any>>(cachedLoader: ModuleLoader<T>): ModuleLoader<T> {
+  return () =>
+    cachedLoader().catch((err) => {
+      if (isDynamicImportError(err) && attemptChunkRecoveryReload()) {
+        return new Promise<{ default: T }>(() => {});
+      }
+      throw err;
+    });
+}
+
 export const routeLoaders = {
-  landing: createCachedLoader(() => import('../pages/LandingPage').then(m => ({ default: m.LandingPage }))),
+  landing: createCachedLoader(() => Promise.resolve({ default: LandingPage })),
   register: createCachedLoader(() => import('../pages/Register').then(m => ({ default: m.Register }))),
   login: createCachedLoader(() => import('../pages/Login').then(m => ({ default: m.Login }))),
   analytics: createCachedLoader(() => import('../pages/Dashboard').then(m => ({ default: m.Analytics }))),
@@ -44,6 +59,37 @@ export const routeLoaders = {
   memberTYS: createCachedLoader(() => import('../pages/MemberTYS').then(m => ({ default: m.MemberTYS }))),
   futurePresentations: createCachedLoader(() => import('../pages/FuturePresentations').then(m => ({ default: m.FuturePresentations }))),
   wallet: createCachedLoader(() => import('../pages/Wallet').then(m => ({ default: m.Wallet }))),
+};
+
+export const lazyRouteLoaders = {
+  landing: routeLoaders.landing,
+  register: createActiveLazyLoader(routeLoaders.register),
+  login: createActiveLazyLoader(routeLoaders.login),
+  analytics: createActiveLazyLoader(routeLoaders.analytics),
+  myReport: createActiveLazyLoader(routeLoaders.myReport),
+  activity: createActiveLazyLoader(routeLoaders.activity),
+  testimonials: createActiveLazyLoader(routeLoaders.testimonials),
+  testimonialReports: createActiveLazyLoader(routeLoaders.testimonialReports),
+  positions: createActiveLazyLoader(routeLoaders.positions),
+  manageChapter: createActiveLazyLoader(routeLoaders.manageChapter),
+  onboardMember: createActiveLazyLoader(routeLoaders.onboardMember),
+  setPassword: createActiveLazyLoader(routeLoaders.setPassword),
+  profile: createActiveLazyLoader(routeLoaders.profile),
+  categories: createActiveLazyLoader(routeLoaders.categories),
+  admins: createActiveLazyLoader(routeLoaders.admins),
+  members: createActiveLazyLoader(routeLoaders.members),
+  meetings: createActiveLazyLoader(routeLoaders.meetings),
+  guests: createActiveLazyLoader(routeLoaders.guests),
+  oneToOneMeetings: createActiveLazyLoader(routeLoaders.oneToOneMeetings),
+  connections: createActiveLazyLoader(routeLoaders.connections),
+  notifications: createActiveLazyLoader(routeLoaders.notifications),
+  subscriptionExpired: createActiveLazyLoader(routeLoaders.subscriptionExpired),
+  reports: createActiveLazyLoader(routeLoaders.reports),
+  manageSubscriptions: createActiveLazyLoader(routeLoaders.manageSubscriptions),
+  settings: createActiveLazyLoader(routeLoaders.settings),
+  memberTYS: createActiveLazyLoader(routeLoaders.memberTYS),
+  futurePresentations: createActiveLazyLoader(routeLoaders.futurePresentations),
+  wallet: createActiveLazyLoader(routeLoaders.wallet),
 };
 
 const pathToLoader: Record<string, ModuleLoader> = {
@@ -98,11 +144,11 @@ export function preloadRouteByPath(path?: string | null): void {
 export function preloadAuthenticatedRoutes(role?: string | null): void {
   const normalizedRole = String(role || '').toUpperCase();
   const loaders: ModuleLoader[] = [
-    routeLoaders.activity,
     routeLoaders.analytics,
+    routeLoaders.activity,
+    routeLoaders.meetings,
     routeLoaders.wallet,
     routeLoaders.connections,
-    routeLoaders.meetings,
     routeLoaders.oneToOneMeetings,
     routeLoaders.guests,
     routeLoaders.notifications,
@@ -131,7 +177,17 @@ export function preloadAuthenticatedRoutes(role?: string | null): void {
     );
   }
 
-  loaders.forEach((loader) => {
-    loader().catch(() => {});
-  });
+  // Preload in small batches of 2 to avoid saturating HTTP/Vite connections during initial page boot
+  let index = 0;
+  const runNextBatch = () => {
+    const batch = loaders.slice(index, index + 2);
+    index += 2;
+    if (batch.length === 0) return;
+    Promise.allSettled(batch.map((loader) => loader())).then(() => {
+      if (index < loaders.length) {
+        setTimeout(runNextBatch, 150);
+      }
+    });
+  };
+  runNextBatch();
 }

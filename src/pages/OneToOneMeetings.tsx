@@ -25,13 +25,14 @@ import { OneToOneMeeting, UserProfile } from '../types';
 import { Modal } from '../components/Modal';
 import { isAfter, parseISO, isValid, addDays, addWeeks, addMonths } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
-import { where, orderBy, collection, getDocs, query, or } from '../lib/database';
+import { where, orderBy, collection, getDocs, query, or, invalidateDocsCache } from '../lib/database';
 import { db } from '../lib/database';
 import { cn } from '../lib/utils';
 import { formatTime12h, parseTo12hParts, parseTimeTo24h } from '../utils/timeUtils';
 import { getCleanFullName, isChapterLeaderRole } from '../utils/authUtils';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
-import { isMemberActive } from '../utils/memberStatus';
+import { isMemberActive, getTodayISTYMD } from '../utils/memberStatus';
+import { getISTNow } from '../utils/recurringMeetingUtils';
 import { getDirectorySnapshot, withTimeout, fetchWithTimeout } from '../utils/directoryCache';
 import {
   extractMemberExtraData,
@@ -39,6 +40,9 @@ import {
   buildCategoryLookup,
   resolveMemberCategory
 } from '../components/OfflineReferralMemberSelect';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 const WEEKDAYS: Record<string, number> = {
   'Sunday': 0,
@@ -57,7 +61,7 @@ function calculateNextOccurrenceDate(
 ): string {
   try {
     const d = currentDateStr ? parseISO(currentDateStr) : new Date();
-    if (!isValid(d)) return new Date().toISOString().split('T')[0];
+    if (!isValid(d)) return getTodayISTYMD();
 
     let nextDate: Date;
     const freqLower = (frequency || 'weekly').toLowerCase();
@@ -79,7 +83,7 @@ function calculateNextOccurrenceDate(
     return format(nextDate, 'yyyy-MM-dd');
   } catch (e) {
     console.warn("Error calculating next occurrence date:", e);
-    return new Date().toISOString().split('T')[0];
+    return getTodayISTYMD();
   }
 }
 
@@ -300,7 +304,8 @@ export function OneToOneMeetings() {
         const currentChapterId = profile?.chapter_id || profile?.chapterId;
         const memberList = processedUsers
           .filter((m: any) => {
-            if (m.role === 'MASTER_ADMIN') return false;
+            if (m.deleted === true || m.deleted === 'true' || m.status === 'DELETED' || m.membershipStatus === 'DELETED') return false;
+            if (isExcludedAdminMember(m)) return false;
             if (!isMemberActive(m)) return false;
             const statusUpper = String(m.membership_status || m.membershipStatus || m.status || '').trim().toUpperCase();
             if (statusUpper === 'INACTIVE' || statusUpper === 'SUSPENDED') return false;
@@ -312,8 +317,9 @@ export function OneToOneMeetings() {
           .map((doc: any) => {
             const cleanName = getUserFullName(doc) || doc.name || doc.displayName || 'Member';
             return {
-              uid: doc.id,
               ...doc,
+              uid: doc.uid || doc.id,
+              id: doc.id || doc.uid,
               name: cleanName
             } as UserProfile;
           });
@@ -340,7 +346,7 @@ export function OneToOneMeetings() {
         receiver_id: receiverId,
         participantIds: [receiverId].filter(Boolean),
         chapter_id: m.chapter_id,
-        date: m.scheduled_date || m.date || new Date().toISOString().split('T')[0],
+        date: m.scheduled_date || m.date || getTodayISTYMD(),
         time: m.scheduled_time || m.meeting_time || m.time || '10:00 AM',
         venue: m.meeting_location || m.venue || 'Online Meeting',
         notes: m.notes || '',
@@ -386,15 +392,17 @@ export function OneToOneMeetings() {
 
     refreshUsersAndChapters(false);
 
-    // Fetch & subscribe to meetings (databaseService.subscribe handles initial load + realtime + dashboard-refresh)
+    const myIds = Array.from(new Set([profile.uid, profile.id].filter(Boolean).map(String)));
     const meetingsConstraints = (isAdmin || isChapterAdmin)
       ? [orderBy('scheduled_date', 'desc')]
       : [
           or(
-            where('organizer_id', '==', profile.uid),
-            where('member_id', '==', profile.uid),
-            where('sender_id', '==', profile.uid),
-            where('receiver_id', '==', profile.uid)
+            ...myIds.flatMap(uidVal => [
+              where('organizer_id', '==', uidVal),
+              where('member_id', '==', uidVal),
+              where('sender_id', '==', uidVal),
+              where('receiver_id', '==', uidVal)
+            ])
           ),
           orderBy('scheduled_date', 'desc')
         ];
@@ -409,7 +417,7 @@ export function OneToOneMeetings() {
     );
 
     return () => unsubscribe();
-  }, [profile?.uid, profile?.chapter_id, profile?.role, isAdmin, isChapterAdmin, refreshUsersAndChapters, formatOneToOneMeetingsList]);
+  }, [profile?.uid, profile?.id, profile?.chapter_id, profile?.role, isAdmin, isChapterAdmin, refreshUsersAndChapters, formatOneToOneMeetingsList]);
 
   // Listen for profile-updated and members-refresh events (debounced); dashboard-refresh is already handled by subscribe()
   useEffect(() => {
@@ -483,13 +491,13 @@ export function OneToOneMeetings() {
       const uid = String(u.id || u.uid || '').trim();
       if (!uid || seenIds.has(uid)) continue;
 
-      // 1. Exclude pure MASTER_ADMIN
-      if (u.role === 'MASTER_ADMIN') continue;
+      // 1. Exclude Admin Member accounts (Master Admin / Chapter Admin) while preserving office bearers (President, VP, Treasurer)
+      if (isExcludedAdminMember(u)) continue;
 
-      // 2. Validate member eligibility (MEMBER, CHAPTER_ADMIN, or position holders like President, VP, Treasurer, etc.)
+      // 2. Validate member eligibility
       const isPositionHolder = Boolean(u.position || u.chapter_position || u.chapterPosition);
-      const isMemberOrChapterAdmin = u.role === 'MEMBER' || u.role === 'CHAPTER_ADMIN' || u.user_type === 'MEMBER' || u.member_type === 'MEMBER';
-      if (!isMemberOrChapterAdmin && !isPositionHolder && u.is_member === false) {
+      const isMemberOrPosition = u.role === 'MEMBER' || u.user_type === 'MEMBER' || u.member_type === 'MEMBER';
+      if (!isMemberOrPosition && !isPositionHolder && u.is_member === false) {
         continue;
       }
 
@@ -528,8 +536,8 @@ export function OneToOneMeetings() {
   // Derive Available Members based on Tab (My Chapter Members vs All Members)
   const availableMembers = useMemo(() => {
     return allUsersList.filter(u => {
-      // Exclude MASTER_ADMIN
-      if (u.role === 'MASTER_ADMIN') return false;
+      // Exclude Admin Member accounts
+      if (isExcludedAdminMember(u)) return false;
 
       // Validate active member
       if (!isMemberActive(u)) {
@@ -639,7 +647,7 @@ export function OneToOneMeetings() {
     setFormData({
       title: '',
       participantId: '',
-      date: new Date().toISOString().split('T')[0],
+      date: getTodayISTYMD(),
       time: '10:00 AM',
       venue: '',
       notes: ''
@@ -879,6 +887,7 @@ export function OneToOneMeetings() {
         console.warn("Notification notice:", nErr);
       }
 
+      invalidateDocsCache('one_to_one_meetings');
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
       window.dispatchEvent(new CustomEvent('onetoone-updated'));
       window.dispatchEvent(new CustomEvent('meetings-refresh'));
@@ -944,7 +953,7 @@ export function OneToOneMeetings() {
       setReceiverAttendance('PRESENT');
     }
 
-    setRescheduleDate(meeting.date || new Date().toISOString().split('T')[0]);
+    setRescheduleDate(meeting.date || getTodayISTYMD());
     setRescheduleTime(meeting.time || '10:00 AM');
     setRescheduleVenue(meeting.venue || meeting.meeting_location || (meeting as any).location || '');
     setRescheduleLocationOption('');
@@ -982,8 +991,10 @@ export function OneToOneMeetings() {
         await databaseService.update('one_to_one_meetings', updatingMeeting.id, payload);
       }
 
+      invalidateDocsCache('one_to_one_meetings');
       await fetchMeetingsAndUsers();
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+      window.dispatchEvent(new CustomEvent('onetoone-updated'));
 
       triggerSuccessToast('Meeting marked as completed.');
       setIsAttendanceModalOpen(false);
@@ -1028,8 +1039,10 @@ export function OneToOneMeetings() {
         await databaseService.update('one_to_one_meetings', updatingMeeting.id, payload);
       }
 
+      invalidateDocsCache('one_to_one_meetings');
       await fetchMeetingsAndUsers();
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+      window.dispatchEvent(new CustomEvent('onetoone-updated'));
 
       triggerSuccessToast('Meeting marked as not completed.');
       setIsAttendanceModalOpen(false);
@@ -1066,8 +1079,10 @@ export function OneToOneMeetings() {
         await databaseService.update('one_to_one_meetings', updatingMeeting.id, payload);
       }
 
+      invalidateDocsCache('one_to_one_meetings');
       await fetchMeetingsAndUsers();
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+      window.dispatchEvent(new CustomEvent('onetoone-updated'));
 
       triggerSuccessToast('Meeting cancelled successfully.');
       setIsAttendanceModalOpen(false);
@@ -1186,8 +1201,10 @@ export function OneToOneMeetings() {
         console.warn("Notification error:", nErr);
       }
 
+      invalidateDocsCache('one_to_one_meetings');
       await fetchMeetingsAndUsers();
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+      window.dispatchEvent(new CustomEvent('onetoone-updated'));
 
       triggerSuccessToast('Meeting rescheduled successfully.');
       setIsRescheduleModalOpen(false);
@@ -1207,36 +1224,34 @@ export function OneToOneMeetings() {
   const stats = React.useMemo(() => {
     if (!isAdmin && !isChapterAdmin) return null;
     
-    let filteredMeetings = meetings;
+    let filteredMeetings = meetings.filter(m => String(m.status || '').toUpperCase() !== 'CANCELLED');
     
     // For Chapter Admin, we only care about meetings involving their chapter members
     if (isChapterAdmin) {
-      const chapterMemberIds = memberFilterOptions.map(m => m.uid);
-      // Include the chapter admin themselves in the IDs to check
-      if (profile?.uid) chapterMemberIds.push(profile.uid);
-      if (profile?.id) chapterMemberIds.push(profile.id);
+      const chapterMemberIds = Array.from(new Set([
+        ...memberFilterOptions.flatMap(m => [m.uid, m.id].filter(Boolean).map(String)),
+        profile?.uid ? String(profile.uid) : '',
+        profile?.id ? String(profile.id) : ''
+      ].filter(Boolean)));
       
-      filteredMeetings = meetings.filter(m => 
-        chapterMemberIds.includes(m.creatorId) || 
-        chapterMemberIds.includes(m.organizer_id) || 
-        chapterMemberIds.includes(m.sender_id) || 
-        m.participantIds.some(id => chapterMemberIds.includes(id))
+      filteredMeetings = filteredMeetings.filter(m => 
+        chapterMemberIds.includes(String(m.creatorId || '')) || 
+        chapterMemberIds.includes(String(m.organizer_id || '')) || 
+        chapterMemberIds.includes(String(m.sender_id || '')) || 
+        m.participantIds.some(id => chapterMemberIds.includes(String(id)))
       );
     }
 
     if (selectedMemberId) {
-      // If a member is selected, we show their specific stats
       const memberScheduled = filteredMeetings.filter(m => 
-        m.creatorId === selectedMemberId || 
-        m.organizer_id === selectedMemberId || 
-        m.sender_id === selectedMemberId
+        String(m.creatorId || '') === String(selectedMemberId) || 
+        String(m.organizer_id || '') === String(selectedMemberId) || 
+        String(m.sender_id || '') === String(selectedMemberId)
       ).length;
       const memberAttended = filteredMeetings.filter(m => m.attendance?.[selectedMemberId] === 'PRESENT').length;
       return { scheduled: memberScheduled, attended: memberAttended };
     } else {
-      // Overall stats
       const totalScheduled = filteredMeetings.length;
-      // Total attendance across all meetings
       const totalAttended = filteredMeetings.reduce((acc, m) => {
         const presentCount = Object.values(m.attendance || {}).filter(status => status === 'PRESENT').length;
         return acc + presentCount;
@@ -1252,14 +1267,16 @@ export function OneToOneMeetings() {
 
     // For Chapter Admin, filter by chapter members
     if (isChapterAdmin) {
-      const chapterMemberIds = memberFilterOptions.map(m => m.uid);
-      if (profile?.uid) chapterMemberIds.push(profile.uid);
-      if (profile?.id) chapterMemberIds.push(profile.id);
+      const chapterMemberIds = Array.from(new Set([
+        ...memberFilterOptions.flatMap(m => [m.uid, m.id].filter(Boolean).map(String)),
+        profile?.uid ? String(profile.uid) : '',
+        profile?.id ? String(profile.id) : ''
+      ].filter(Boolean)));
       filtered = meetings.filter(m => 
-        chapterMemberIds.includes(m.creatorId) || 
-        chapterMemberIds.includes(m.organizer_id) || 
-        chapterMemberIds.includes(m.sender_id) || 
-        m.participantIds.some(id => chapterMemberIds.includes(id))
+        chapterMemberIds.includes(String(m.creatorId || '')) || 
+        chapterMemberIds.includes(String(m.organizer_id || '')) || 
+        chapterMemberIds.includes(String(m.sender_id || '')) || 
+        m.participantIds.some(id => chapterMemberIds.includes(String(id)))
       );
     }
 
@@ -1352,8 +1369,92 @@ export function OneToOneMeetings() {
             </p>
           </div>
         </div>
-        {!isAdmin && (
-          <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <ReportExportMenu
+            label="Export"
+            variant="dark"
+            size="sm"
+            getPayload={(): ReportExportPayload => {
+              const filterMatchesSelected = (m: OneToOneMeeting) => {
+                if (!selectedMemberId) return true;
+                const sId = String(m.sender_id || m.organizer_id || m.creatorId || '');
+                const rId = String(m.receiver_id || m.member_id || (m.participantIds && m.participantIds[0]) || '');
+                return sId === selectedMemberId || rId === selectedMemberId || m.participantIds?.map(String).includes(selectedMemberId);
+              };
+              const visibleUpcoming = upcomingMeetings.filter(filterMatchesSelected);
+              const visiblePast = pastMeetings.filter(filterMatchesSelected);
+              const selectedMemberObj = selectedMemberId ? usersByIdMap.get(String(selectedMemberId)) : null;
+
+              const mapMeetingRow = (m: OneToOneMeeting) => {
+                const sId = m.sender_id || m.organizer_id || m.creatorId;
+                const rId = m.receiver_id || m.member_id || (m.participantIds && m.participantIds[0]);
+                const sender = sId ? usersByIdMap.get(String(sId)) : undefined;
+                const receiver = rId ? usersByIdMap.get(String(rId)) : undefined;
+                return {
+                  title: m.title || '1:1 Meeting',
+                  senderName: getUserFullName(sender) || 'Sender',
+                  receiverName: getUserFullName(receiver) || 'Receiver',
+                  date: m.date ? format(new Date(m.date), 'dd MMM yyyy') : 'N/A',
+                  time: formatTime12h(m.time),
+                  venue: (m as any).meeting_location || m.venue || '-',
+                  status: m.status || 'UPCOMING',
+                  notes: m.notes || '-',
+                };
+              };
+
+              const activeFilters: { label: string; value: string }[] = [];
+              if (selectedMemberObj) {
+                activeFilters.push({ label: 'Member Filter', value: getUserFullName(selectedMemberObj) });
+              }
+
+              return {
+                fileName: 'one_to_one_meetings_report',
+                title: '1-to-1 Meetings Report',
+                subtitle: 'Upcoming Scheduled Meetings & Historical 1-to-1 Networking Log',
+                generatedBy: profile?.name || 'Member',
+                filters: activeFilters,
+                summary: [
+                  { label: 'Upcoming Meetings', value: visibleUpcoming.length },
+                  { label: 'Meeting History', value: visiblePast.length },
+                  ...(stats ? [
+                    { label: 'Total Scheduled', value: stats.scheduled },
+                    { label: 'Total Attended', value: stats.attended },
+                  ] : []),
+                ],
+                sections: [
+                  {
+                    title: 'Upcoming Meetings',
+                    columns: [
+                      { header: 'Meeting Title', key: 'title' },
+                      { header: 'Organizer', key: 'senderName' },
+                      { header: 'Participant', key: 'receiverName' },
+                      { header: 'Date', key: 'date' },
+                      { header: 'Time', key: 'time' },
+                      { header: 'Venue / Mode', key: 'venue' },
+                      { header: 'Status', key: 'status' },
+                      { header: 'Notes', key: 'notes' },
+                    ],
+                    rows: visibleUpcoming.map(mapMeetingRow),
+                  },
+                  {
+                    title: 'Meeting History',
+                    columns: [
+                      { header: 'Meeting Title', key: 'title' },
+                      { header: 'Organizer', key: 'senderName' },
+                      { header: 'Participant', key: 'receiverName' },
+                      { header: 'Date', key: 'date' },
+                      { header: 'Time', key: 'time' },
+                      { header: 'Venue / Mode', key: 'venue' },
+                      { header: 'Status', key: 'status' },
+                      { header: 'Notes', key: 'notes' },
+                    ],
+                    rows: visiblePast.map(mapMeetingRow),
+                  },
+                ],
+              };
+            }}
+          />
+          {!isAdmin && (
             <button
               onClick={handleOpenScheduleModal}
               className="flex items-center justify-center gap-2 px-4 sm:px-6 h-9 sm:h-11 bg-primary text-white rounded-xl sm:rounded-[12px] font-bold uppercase tracking-wider transition-all active:scale-95 text-[10px] sm:text-xs shrink-0 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10 hover:bg-primary/90 cursor-pointer"
@@ -1361,8 +1462,8 @@ export function OneToOneMeetings() {
               <Plus className="w-4 h-4" />
               <span>Schedule 1:1 Meeting</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       {(isAdmin || isChapterAdmin) && (
@@ -2221,7 +2322,7 @@ function isMeetingOverdue(meeting: OneToOneMeeting): boolean {
   if (!meeting.date) return false;
 
   try {
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getTodayISTYMD();
     if (meeting.date < todayStr) {
       return true;
     }
@@ -2233,10 +2334,8 @@ function isMeetingOverdue(meeting: OneToOneMeeting): boolean {
       if (ampm === 'PM' && hours < 12) hours += 12;
       if (ampm === 'AM' && hours === 12) hours = 0;
 
-      const meetingDateTime = new Date();
-      meetingDateTime.setHours(hours, minutes, 0, 0);
-
-      return new Date() > meetingDateTime;
+      const istNow = getISTNow();
+      return (istNow.hours * 60 + istNow.minutes) > (hours * 60 + minutes);
     }
   } catch (e) {
     console.warn("Error checking overdue status:", e);

@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { normalizePhoneNumber, normalizePhoneDigits } from '../utils/phoneUtils';
 import { isChapterLeaderRole } from '../utils/authUtils';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 import { useAuth } from '../hooks/useAuth';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { useSearchParams, useLocation } from 'react-router-dom';
@@ -44,16 +45,19 @@ import { EditMemberModal } from '../components/members/EditMemberModal';
 import { SubscriptionModal } from '../components/members/SubscriptionModal';
 import { MemberSuccessPopup } from '../components/members/MemberSuccessPopup';
 import { PositionManagement } from '../components/positions/PositionManagement';
-import {  where, doc, setDoc, addDoc, collection, query, getDocs, orderBy  } from '../lib/database';
+import {  where, doc, setDoc, addDoc, collection, query, getDocs, orderBy, invalidateDocsCache  } from '../lib/database';
 import { db } from '../lib/database';
 import { isValid } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
 import { cn } from '../lib/utils';
 import { notificationService } from '../services/notificationService';
 import { safeFetch } from '../utils/apiUtils';
-import { fetchWithTimeout } from '../utils/directoryCache';
+import { fetchWithTimeout, invalidateDirectoryCache } from '../utils/directoryCache';
+import { getSubscriptionDates, getTodayISTYMD, parseDateToYYYYMMDD } from '../utils/memberStatus';
 import { supabase } from '../lib/supabaseClient';
 import bcrypt from 'bcryptjs';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
 
 const formatDateForStorage = (dateStr: string) => {
   if (!dateStr) return '';
@@ -191,14 +195,19 @@ export function Members() {
     subscriptionEnd: ''
   });
 
-  const [newMemberData, setNewMemberData] = useState({
-    name: '',
-    phone: '',
-    whatsapp: '',
-    category: '',
-    password: '',
-    subscriptionStart: new Date().toISOString().split('T')[0],
-    subscriptionEnd: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0]
+  const [newMemberData, setNewMemberData] = useState(() => {
+    const startYmd = getTodayISTYMD();
+    const [y, m, d] = startYmd.split('-').map(Number);
+    const endYmd = new Date(Date.UTC(y + 1, m - 1, d)).toISOString().split('T')[0];
+    return {
+      name: '',
+      phone: '',
+      whatsapp: '',
+      category: '',
+      password: '',
+      subscriptionStart: startYmd,
+      subscriptionEnd: endYmd
+    };
   });
 
   const [editMemberData, setEditMemberData] = useState({
@@ -223,14 +232,17 @@ export function Members() {
 
   function handleOpenAddModal() {
     setError(null);
+    const startYmd = getTodayISTYMD();
+    const [y, m, d] = startYmd.split('-').map(Number);
+    const endYmd = new Date(Date.UTC(y + 1, m - 1, d)).toISOString().split('T')[0];
     setNewMemberData({
       name: '',
       phone: '',
       whatsapp: '',
       category: '',
       password: '',
-      subscriptionStart: new Date().toISOString().split('T')[0],
-      subscriptionEnd: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0]
+      subscriptionStart: startYmd,
+      subscriptionEnd: endYmd
     });
     setIsAddModalOpen(true);
   }
@@ -426,7 +438,7 @@ export function Members() {
         subscriptionStart: formatDateForStorage(newMemberData.subscriptionStart),
         subscriptionStartDate: formatDateForStorage(newMemberData.subscriptionStart),
         subscriptionEnd: formatDateForStorage(newMemberData.subscriptionEnd),
-        subscriptionStatus: new Date(newMemberData.subscriptionEnd) > new Date() ? "Active" : "Expired",
+        subscriptionStatus: parseDateToYYYYMMDD(newMemberData.subscriptionEnd).ymd >= getTodayISTYMD() ? "Active" : "Expired",
         subscriptionType: "Annual",
         renewalRequested: false
       };
@@ -465,14 +477,17 @@ export function Members() {
       triggerSuccessToast('Member created successfully!');
       setTimeout(() => setSuccessMessage(null), 3000);
 
+      const resetStart = getTodayISTYMD();
+      const [ry, rm, rd] = resetStart.split('-').map(Number);
+      const resetEnd = new Date(Date.UTC(ry + 1, rm - 1, rd)).toISOString().split('T')[0];
       setNewMemberData({
         name: '',
         phone: '',
         whatsapp: '',
         category: '',
         password: '',
-        subscriptionStart: new Date().toISOString().split('T')[0],
-        subscriptionEnd: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0]
+        subscriptionStart: resetStart,
+        subscriptionEnd: resetEnd
       });
     } catch (err: any) {
       console.error("Create Member Error:", err);
@@ -491,23 +506,16 @@ export function Members() {
 
     setIsSubmitting(true);
     try {
-      const normalizedPhone = normalizePhoneNumber(editMemberData.phone);
-
-      // Update Auth via Admin SDK
-      const updatePayload: any = {
-        uid: selectedMember.newUserId,
-        displayName: editMemberData.name,
-        adminUid: profile?.uid
-      };
-      
-      if (editMemberData.password) {
-        updatePayload.password = editMemberData.password;
+      const targetMemberId = selectedMember.uid || selectedMember.id;
+      if (!targetMemberId) {
+        throw new Error('Missing member ID.');
       }
+      const normalizedPhone = editMemberData.phone?.trim()
+        ? normalizePhoneNumber(editMemberData.phone)
+        : selectedMember.phone;
 
-      /* No need to call update-user API, we update DB directly */
-
-      const updates: Partial<UserProfile> = {
-        name: editMemberData.name,
+      const updates: Partial<UserProfile> & Record<string, any> = {
+        name: editMemberData.name.trim(),
         phone: normalizedPhone,
         businessName: editMemberData.businessName,
         category: editMemberData.category,
@@ -517,7 +525,16 @@ export function Members() {
         address: editMemberData.address
       };
 
-      await databaseService.update('users', selectedMember.newUserId, updates);
+      if (editMemberData.password && editMemberData.password.trim()) {
+        if (editMemberData.password.trim().length < 6) {
+          throw new Error('Password must be at least 6 characters long.');
+        }
+        updates.password = bcrypt.hashSync(editMemberData.password.trim(), 10);
+      }
+
+      await databaseService.update('users', targetMemberId, updates);
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
       setIsEditModalOpen(false);
       setSelectedMember(null);
       window.dispatchEvent(new Event('dashboard-refresh'));
@@ -555,9 +572,14 @@ export function Members() {
 
   const openSubModal = (member: UserProfile) => {
     setSelectedMember(member);
+    const { startDateStr, endDateStr } = getSubscriptionDates(member);
+    const todayStr = getTodayISTYMD();
+    const nextYear = new Date();
+    nextYear.setFullYear(nextYear.getFullYear() + 1);
+    const nextYearStr = getTodayISTYMD(nextYear);
     setSubDates({
-      subscriptionStart: member.subscriptionStart?.split('T')[0] || new Date().toISOString().split('T')[0],
-      subscriptionEnd: member.subscriptionEnd?.split('T')[0] || new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0]
+      subscriptionStart: startDateStr || todayStr,
+      subscriptionEnd: endDateStr || nextYearStr
     });
     setIsSubModalOpen(true);
   };
@@ -571,11 +593,14 @@ export function Members() {
       const targetUserId = selectedMember.uid || selectedMember.id;
       const startDateFormatted = formatDateForStorage(subDates.subscriptionStart);
       const endDateFormatted = formatDateForStorage(subDates.subscriptionEnd);
+      const isEndValid = parseDateToYYYYMMDD(subDates.subscriptionEnd).ymd >= getTodayISTYMD();
 
       await databaseService.update('users', targetUserId, {
         subscriptionStart: startDateFormatted,
         subscriptionStartDate: startDateFormatted,
         subscriptionEnd: endDateFormatted,
+        subscriptionEndDate: endDateFormatted,
+        subscriptionStatus: isEndValid ? 'Active' : 'Expired',
       });
 
       // Also save to member_subscriptions table
@@ -587,7 +612,7 @@ export function Members() {
         position_name: selectedMember.position || selectedMember.role || 'Member',
         subscription_start: startDateFormatted,
         subscription_end: endDateFormatted,
-        membership_status: 'Active',
+        membership_status: isEndValid ? 'Active' : 'Expired',
         account_status: 'Active'
       });
 
@@ -597,6 +622,10 @@ export function Members() {
         return;
       }
 
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
+      window.dispatchEvent(new Event('members-refresh'));
+      window.dispatchEvent(new Event('dashboard-refresh'));
       setIsSubModalOpen(false);
       setSuccessMessage('Subscription updated successfully!');
       triggerSuccessToast('Subscription updated successfully!');
@@ -666,7 +695,7 @@ export function Members() {
 
   const deleteMember = async (member: UserProfile) => {
     const memberUid = member.uid || (member as any).id;
-    const adminUid = profile?.uid;
+    const adminUid = profile?.uid || profile?.id;
 
     const isUserChapterAdmin = isChapterLeaderRole(profile);
     if (!profile || (profile.role !== 'MASTER_ADMIN' && !isUserChapterAdmin)) {
@@ -708,6 +737,8 @@ export function Members() {
       triggerSuccessToast('Member deleted successfully.');
 
       // 4. Trigger global refresh events
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
       window.dispatchEvent(new Event('dashboard-refresh'));
       window.dispatchEvent(new Event('members-refresh'));
     } catch (err: any) {
@@ -749,13 +780,15 @@ export function Members() {
 
     return members.filter(m => {
       // Hide self from the list
-      if (m.uid === profile?.uid) return false;
+      const mId = m.uid || m.id;
+      const myId = profile?.uid || profile?.id;
+      if (mId && myId && mId === myId) return false;
 
       // Filter out deleted members
       if (m.deleted === true || m.deleted === 'true' || m.status === 'DELETED' || m.membershipStatus === 'DELETED') return false;
 
-      // Show ONLY users with role 'MEMBER'
-      if (m.role !== 'MEMBER' && m.role !== 'CHAPTER_ADMIN') return false;
+      // Exclude Master Admin & Chapter Admin non-member administrative accounts while keeping regular office bearers (President, VP, Treasurer)
+      if (isExcludedAdminMember(m, chapters)) return false;
 
       // Chapter Admin & Chapter Leaders can ONLY see members in their chapter
       if (isUserChapterAdmin) {
@@ -831,27 +864,91 @@ export function Members() {
             </div>
           </div>
           
-          {isChapterAdmin && (
-            <button
-              onClick={handleOpenAddModal}
-              className="h-11 px-6 bg-primary text-white rounded-[12px] text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10 flex items-center gap-2 hover:bg-primary/90 hover:shadow-[0_4px_20px_rgba(0,0,0,0.03)]"
-            >
-              <Plus size={16} />
-              + Add Member
-            </button>
-          )}
-          {isMasterAdmin && (
-            <button
-              onClick={() => {
-                setTransferMember(null);
-                setIsTransferModalOpen(true);
+          <div className="flex flex-wrap items-center gap-3">
+            <ReportExportMenu
+              label="Export"
+              variant="light"
+              size="sm"
+              getPayload={(): ReportExportPayload => {
+                const activeFilters: { label: string; value: string }[] = [];
+                if (deferredSearchTerm.trim()) activeFilters.push({ label: 'Search', value: deferredSearchTerm.trim() });
+                if (filters.chapter_id) {
+                  const chap = chapters.find((c) => c.id === filters.chapter_id)?.chapter_name || filters.chapter_id;
+                  activeFilters.push({ label: 'Chapter', value: chap });
+                }
+                if (filters.category) activeFilters.push({ label: 'Category', value: filters.category });
+                if (filters.city) activeFilters.push({ label: 'City', value: filters.city });
+
+                return {
+                  fileName: 'members_directory_report',
+                  title: 'Members Directory Report',
+                  subtitle: 'Chapter & Business Network Roster',
+                  generatedBy: profile?.name || 'Admin',
+                  filters: activeFilters,
+                  summary: [
+                    { label: 'Total Members Exported', value: filteredMembers.length },
+                  ],
+                  sections: [
+                    {
+                      title: 'Members Roster',
+                      columns: [
+                        { header: 'Name', key: 'name' },
+                        { header: 'Phone', key: 'phone' },
+                        { header: 'Email', key: 'email' },
+                        { header: 'Business Name', key: 'businessName' },
+                        { header: 'Category', key: 'category' },
+                        { header: 'Chapter', key: 'chapter' },
+                        { header: 'Position / Role', key: 'position' },
+                        { header: 'City', key: 'city' },
+                        { header: 'Membership Status', key: 'status' },
+                        { header: 'Subscription Start', key: 'subStart' },
+                        { header: 'Subscription End', key: 'subEnd' },
+                      ],
+                      rows: filteredMembers.map((m) => {
+                        const { startDateStr, endDateStr } = getSubscriptionDates(m);
+                        const chapId = String(m.chapter_id || (m as any).chapterId || '').trim();
+                        const chapName = m.chapter_name || (m as any).chapterName || chapters.find((c) => c.id === chapId)?.chapter_name || '-';
+                        return {
+                          name: m.name || m.displayName || 'Member',
+                          phone: m.phone || '-',
+                          email: m.email || '-',
+                          businessName: m.businessName || (m as any).company_name || '-',
+                          category: m.category || (m as any).business_category || '-',
+                          chapter: chapName,
+                          position: m.position || m.role || 'Member',
+                          city: m.city || '-',
+                          status: m.membershipStatus || (m as any).status || 'ACTIVE',
+                          subStart: startDateStr || '-',
+                          subEnd: endDateStr || '-',
+                        };
+                      }),
+                    },
+                  ],
+                };
               }}
-              className="h-11 px-6 bg-amber-600 text-white rounded-[12px] text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-amber-500/10 flex items-center gap-2 hover:bg-amber-700 hover:shadow-[0_4px_20px_rgba(0,0,0,0.03)]"
-            >
-              <ArrowRight size={16} />
-              Transfer Member
-            </button>
-          )}
+            />
+            {isChapterAdmin && (
+              <button
+                onClick={handleOpenAddModal}
+                className="h-11 px-6 bg-primary text-white rounded-[12px] text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10 flex items-center gap-2 hover:bg-primary/90 hover:shadow-[0_4px_20px_rgba(0,0,0,0.03)]"
+              >
+                <Plus size={16} />
+                + Add Member
+              </button>
+            )}
+            {isMasterAdmin && (
+              <button
+                onClick={() => {
+                  setTransferMember(null);
+                  setIsTransferModalOpen(true);
+                }}
+                className="h-11 px-6 bg-amber-600 text-white rounded-[12px] text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-amber-500/10 flex items-center gap-2 hover:bg-amber-700 hover:shadow-[0_4px_20px_rgba(0,0,0,0.03)]"
+              >
+                <ArrowRight size={16} />
+                Transfer Member
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

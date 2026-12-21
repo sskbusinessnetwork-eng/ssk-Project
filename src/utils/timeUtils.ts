@@ -88,14 +88,14 @@ export function calculateSubscriptionDetails(endDateStr?: string) {
     return { daysRemaining: 0, monthsRemaining: 0, isExpired: false, isExpiring30: false };
   }
 
-  const today = new Date();
+  const istToday = new Date(Date.now() + 19_800_000);
   
-  // Set time of both to midnight to count pure full calendar days safely
+  // Set time of both to midnight to count pure full calendar days safely in IST
   const endUtc = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate());
-  const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  const todayUtc = Date.UTC(istToday.getUTCFullYear(), istToday.getUTCMonth(), istToday.getUTCDate());
   
   const diffTime = endUtc - todayUtc;
-  const daysRemaining = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  const daysRemaining = Math.round(diffTime / (1000 * 60 * 60 * 24));
   
   const monthsRemaining = Math.max(0, Math.round(daysRemaining / 30.4));
   

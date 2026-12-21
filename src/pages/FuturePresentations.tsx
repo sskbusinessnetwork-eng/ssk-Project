@@ -4,7 +4,7 @@ import { Calendar, Trash2, Edit2 } from 'lucide-react';
 import { databaseService } from '../services/databaseService';
 import { useAuth } from '../hooks/useAuth';
 import { Meeting, UserProfile } from '../types';
-import { where } from '../lib/database';
+import { where, invalidateDocsCache } from '../lib/database';
 import { cn } from '../lib/utils';
 import { getCleanFullName, isChapterLeaderRole } from '../utils/authUtils';
 import {
@@ -17,6 +17,9 @@ import {
   parseMeetingDateParts
 } from '../utils/recurringMeetingUtils';
 import { showSuccess, showError } from '../services/toastService';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 export type PresentationDisplayStatus = 'Upcoming' | 'Pending' | 'Completed' | 'Absent';
 
@@ -30,6 +33,7 @@ export function FuturePresentations() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [, setNowTick] = useState<number>(() => Date.now());
   const syncedStatusRef = useRef<Record<string, string>>({});
+  const membersRef = useRef<UserProfile[]>([]);
 
   const [formData, setFormData] = useState({
     memberId: '',
@@ -46,13 +50,15 @@ export function FuturePresentations() {
         : [];
       const membersList = await databaseService.list<UserProfile>('users', constraints);
       const filteredMembers = (membersList || [])
-        .filter(m => m.role !== 'MASTER_ADMIN')
+        .filter((m: any) => !(m.deleted === true || m.deleted === 'true' || m.status === 'DELETED' || m.membershipStatus === 'DELETED'))
+        .filter(m => !isExcludedAdminMember(m))
         .filter(m => {
           if (profile?.role === 'MASTER_ADMIN' || !userChapId) return true;
           const mChap = m.chapter_id || (m as any)?.chapterId;
           return !mChap || String(mChap) === String(userChapId);
         })
         .sort((a, b) => getCleanFullName(a.name).localeCompare(getCleanFullName(b.name)));
+      membersRef.current = filteredMembers;
       setMembers(filteredMembers);
 
       const meetingsList = await databaseService.list<Meeting>('meetings', constraints);
@@ -88,7 +94,8 @@ export function FuturePresentations() {
         if (profile?.role === 'MASTER_ADMIN' || !userChapId) return true;
         const pChap = p.chapter_id || p.chapterId;
         if (pChap) return String(pChap) === String(userChapId);
-        return true;
+        const mId = p.memberId || p.member_id;
+        return membersRef.current.some(m => String(m.uid || m.id) === String(mId));
       });
       setExistingPresentations(filteredPres);
     });
@@ -322,6 +329,7 @@ export function FuturePresentations() {
           createdAt: new Date().toISOString(),
           createdBy: profile?.uid || profile?.id
         });
+        invalidateDocsCache('future_presentations');
         showSuccess('Feature Presentation scheduled successfully.');
       }
 
@@ -348,6 +356,7 @@ export function FuturePresentations() {
   const handleDelete = async (id: string) => {
     try {
       await databaseService.delete('future_presentations', id);
+      invalidateDocsCache('future_presentations');
       showSuccess('Feature Presentation removed.');
       await loadData();
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
@@ -372,18 +381,61 @@ export function FuturePresentations() {
 
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 md:py-8 space-y-8">
-      <header className="flex items-center gap-4 border-b border-white/5 pb-6">
-        <div className="w-12 h-12 bg-primary/10 text-primary rounded-[16px] flex items-center justify-center shrink-0">
-          <Calendar size={24} />
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/5 pb-6">
+        <div className="flex items-center gap-4">
+          <div className="w-12 h-12 bg-primary/10 text-primary rounded-[16px] flex items-center justify-center shrink-0">
+            <Calendar size={24} />
+          </div>
+          <div>
+            <h1 className="text-xl md:text-2xl font-bold text-white tracking-tight uppercase">
+              Feature Presentation
+            </h1>
+            <p className="text-[10px] text-neutral-400 font-bold uppercase tracking-[0.15em] mt-0.5">
+              Schedule member presentations for upcoming chapter meetings
+            </p>
+          </div>
         </div>
-        <div>
-          <h1 className="text-xl md:text-2xl font-bold text-white tracking-tight uppercase">
-            Feature Presentation
-          </h1>
-          <p className="text-[10px] text-neutral-400 font-bold uppercase tracking-[0.15em] mt-0.5">
-            Schedule member presentations for upcoming chapter meetings
-          </p>
-        </div>
+        <ReportExportMenu
+          label="Export"
+          variant="dark"
+          size="sm"
+          getPayload={(): ReportExportPayload => ({
+            fileName: 'feature_presentations_schedule',
+            title: 'Feature Presentations Schedule',
+            subtitle: 'Scheduled Member Feature Presentations & Status',
+            generatedBy: profile?.name || 'Admin',
+            summary: [{ label: 'Total Scheduled', value: sortedPresentations.length }],
+            sections: [
+              {
+                title: 'Scheduled Presentations',
+                columns: [
+                  { header: 'Member Name', key: 'memberName' },
+                  { header: 'Category', key: 'category' },
+                  { header: 'Scheduled Date', key: 'date' },
+                  { header: 'Status', key: 'status' },
+                ],
+                rows: sortedPresentations.map((item) => {
+                  const mId = item.memberId || item.member_id;
+                  const memberObj = members.find(
+                    (m) => String(m.uid || m.id) === String(mId) || String(m.id) === String(mId) || String(m.uid) === String(mId)
+                  );
+                  return {
+                    memberName:
+                      item.memberName || item.member_name || (memberObj ? getCleanFullName(memberObj.name) : 'Member'),
+                    category:
+                      item.memberCategory ||
+                      item.member_category ||
+                      memberObj?.category ||
+                      (memberObj as any)?.business_category ||
+                      '-',
+                    date: formatDateDDMMYYYY(item.presentationDate || item.presentation_date || ''),
+                    status: resolvePresentationStatus(item),
+                  };
+                }),
+              },
+            ],
+          })}
+        />
       </header>
 
       <form onSubmit={handleSubmit} className="bg-[#111827] p-5 sm:p-6 rounded-[20px] border border-white/5 space-y-5 shadow-lg">

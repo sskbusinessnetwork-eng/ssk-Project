@@ -1,4 +1,5 @@
-import React, { Component, ErrorInfo, ReactNode } from 'react';
+import React, { ErrorInfo, ReactNode } from 'react';
+import { attemptChunkRecoveryReload, isDynamicImportError } from '../utils/chunkRecovery';
 
 interface Props {
   children: ReactNode;
@@ -26,6 +27,12 @@ export class ErrorBoundary extends React.Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    if (isDynamicImportError(error)) {
+      if (attemptChunkRecoveryReload()) {
+        return;
+      }
+    }
+
     try {
       const userStr = localStorage.getItem('user');
       const parsedUser = userStr ? JSON.parse(userStr) : null;
@@ -50,12 +57,17 @@ export class ErrorBoundary extends React.Component<Props, State> {
 
   public render() {
     if (this.state.hasError) {
-      let errorData;
+      const isChunkError = isDynamicImportError(this.state.error);
+      let errorData: { error?: string; path?: string; operationType?: string };
       try {
         errorData = JSON.parse(this.state.error?.message || '{}');
       } catch (e) {
         errorData = { error: this.state.error?.message };
       }
+
+      const displayMessage = isChunkError
+        ? 'Updated page files could not be loaded right now. Please reload the application to continue.'
+        : errorData.error || 'An unexpected error occurred. Please try again later.';
 
       return (
         <div className="min-h-screen flex items-center justify-center bg-[#F9FAFB] p-6">
@@ -63,9 +75,11 @@ export class ErrorBoundary extends React.Component<Props, State> {
             <div className="w-16 h-16 bg-red-100 rounded-full flex items-center justify-center text-red-600 mb-6 mx-auto">
               <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
             </div>
-            <h1 className="text-2xl font-bold text-[#111827] text-center mb-2">Something went wrong</h1>
+            <h1 className="text-2xl font-bold text-[#111827] text-center mb-2">
+              {isChunkError ? 'Page update available' : 'Something went wrong'}
+            </h1>
             <p className="text-[#4B5563] text-center mb-6">
-              {errorData.error || "An unexpected error occurred. Please try again later."}
+              {displayMessage}
             </p>
             {errorData.path && (
               <div className="bg-[#F9FAFB] rounded-lg p-4 mb-6 text-xs font-mono text-[#6B7280] overflow-hidden">

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import bcrypt from 'bcryptjs';
 import { db } from '../lib/database';
-import { collection, query, where, getDocs, doc, setDoc, updateDoc, deleteDoc, onSnapshot, addDoc } from '../lib/database';
+import { collection, query, where, getDocs, doc, setDoc, updateDoc, deleteDoc, onSnapshot, addDoc, invalidateDocsCache } from '../lib/database';
 import { useAuth } from '../hooks/useAuth';
 import { User, Phone, PhoneCall, Mail, CheckCircle, X, Search, ShieldAlert, KeyRound, Check, RefreshCw, Trash2, Edit2 } from 'lucide-react';
 import { cn } from '../lib/utils';
@@ -48,10 +48,13 @@ export function OnboardMember() {
   useEffect(() => {
     if (!isMasterAdmin) return;
     
-    // Fetch chapters (chapter admins)
-    getDocs(query(collection(db, 'users'), where('position', '==', 'chapter_admin')))
-      .then((snap: any) => setChapters((snap?.docs || []).map((d: any) => ({ uid: d.id, ...d.data() } as UserProfile))))
-      .catch(err => console.warn("OnboardMember fetch chapter admins notice:", err));
+    // Fetch chapters from chapters table
+    getDocs(collection(db, 'chapters'))
+      .then((snap: any) => setChapters((snap?.docs || []).map((d: any) => {
+        const data = d.data();
+        return { id: d.id, uid: d.id, name: data.chapter_name || data.chapterName || data.name || 'SSK Chapter', ...data } as UserProfile;
+      })))
+      .catch(err => console.warn("OnboardMember fetch chapters notice:", err));
       
     // Fetch categories
     supabase.from('categories').select('id, name').order('name').then(
@@ -83,20 +86,26 @@ export function OnboardMember() {
     try {
       // Validation
       const cleanPhone = normalizePhoneNumber(formData.phone);
+      const cleanWhatsapp = formData.whatsapp ? normalizePhoneNumber(formData.whatsapp) : cleanPhone;
       const { data: existingUser, error: checkError } = await supabase
         .from('users')
-        .select('id')
-        .eq('phone', cleanPhone)
-        .limit(1);
+        .select('id, deleted, status')
+        .eq('phone', cleanPhone);
 
       if (checkError) throw checkError;
-      const isDuplicate = existingUser && existingUser.length > 0 && existingUser[0].id !== editingId;
+      const isDuplicate = (existingUser || []).some(
+        (u: any) => !(u.deleted === true || u.deleted === 'true' || u.status === 'DELETED') && u.id !== editingId
+      );
       if (isDuplicate) {
         throw new Error('This phone number is already registered. Please use a different phone number.');
       }
       
       if (formData.email) {
-        const emailExists = members.some(m => m.email === formData.email && m.uid !== editingId);
+        const emailExists = members.some(
+          m => !(m.deleted === true || (m.deleted as any) === 'true' || m.status === 'DELETED') &&
+               m.email?.toLowerCase() === formData.email.trim().toLowerCase() &&
+               (m.uid || m.id) !== editingId
+        );
         if (emailExists) throw new Error('Email ID already exists.');
       }
 
@@ -104,29 +113,37 @@ export function OnboardMember() {
         throw new Error('Please select a Chapter for this member. Chapter assignment is required.');
       }
 
+      const selectedChapterObj = chapters.find(c => (c.uid || c.id) === formData.chapterId);
+      const selectedChapterName = (selectedChapterObj as any)?.chapter_name || selectedChapterObj?.name || '';
+
       if (editingId) {
         await updateDoc(doc(db, 'users', editingId), {
-          name: formData.fullName,
+          name: formData.fullName.trim(),
           category: formData.category,
-          phone: formData.phone,
-          whatsappNumber: formData.whatsapp,
+          phone: cleanPhone,
+          whatsappNumber: cleanWhatsapp,
           email: formData.email,
           chapter_id: formData.chapterId,
+          chapter_name: selectedChapterName || undefined,
           membershipStatus: formData.status
         });
-        
-        
+        invalidateDocsCache('users');
+        window.dispatchEvent(new Event('members-refresh'));
+        window.dispatchEvent(new Event('dashboard-refresh'));
       } else {
         const memberId = generateMemberId();
+        const defaultPlainPassword = 'Welcometosskbusiness';
         
         const newMember = {
           memberId,
-          name: formData.fullName,
+          name: formData.fullName.trim(),
           category: formData.category,
-          phone: formData.phone,
-          whatsappNumber: formData.whatsapp,
+          phone: cleanPhone,
+          whatsappNumber: cleanWhatsapp,
           email: formData.email,
           chapter_id: formData.chapterId,
+          chapter_name: selectedChapterName || undefined,
+          chapterName: selectedChapterName || undefined,
           role: 'MEMBER',
           position: 'member' as ChapterPosition,
           status: 'ACTIVE',
@@ -136,6 +153,7 @@ export function OnboardMember() {
           disabled: false,
           deleted: false,
           blocked: false,
+          password: defaultPlainPassword,
           password_changed: false,
           passwordChanged: false,
           must_change_password: true,
@@ -143,15 +161,16 @@ export function OnboardMember() {
           createdAt: new Date().toISOString()
         };
 
-        await addDoc(collection(db, 'users'), newMember);
-        
-        
+        const createdRef = await addDoc(collection(db, 'users'), newMember);
+        invalidateDocsCache('users');
+        window.dispatchEvent(new Event('members-refresh'));
+        window.dispatchEvent(new Event('dashboard-refresh'));
         
         setCreatedMemberData({
-          name: formData.fullName,
-          userId: memberId,
-          phone: formData.phone,
-          password: bcrypt.hashSync('Welcometosskbusiness', 10)
+          name: formData.fullName.trim(),
+          userId: createdRef?.id || memberId,
+          phone: cleanPhone,
+          password: defaultPlainPassword
         });
       }
 
@@ -208,7 +227,7 @@ export function OnboardMember() {
   const handleToggleStatus = async (member: UserProfile) => {
     const newStatus = member.membershipStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
     try {
-      await updateDoc(doc(db, 'users', member.uid), { membershipStatus: newStatus });
+      await updateDoc(doc(db, 'users', member.uid || member.id), { membershipStatus: newStatus });
       triggerSuccessToast(`Member status changed to ${newStatus}.`);
     } catch (err: any) {
       console.error(err);
@@ -364,9 +383,9 @@ export function OnboardMember() {
                   </td>
                   <td className="p-4 text-right">
                     <div className="flex items-center justify-end gap-2">
-                      {profile?.uid === member.uid && <button 
+                      {(profile?.uid || profile?.id) === (member.uid || member.id) && <button 
                         onClick={() => {
-                          setEditingId(member.uid);
+                          setEditingId(member.uid || member.id);
                           setFormData({
                             fullName: member.name,
                             category: member.category || '',
@@ -391,14 +410,14 @@ export function OnboardMember() {
                         {member.membershipStatus === 'ACTIVE' ? <X size={16} /> : <Check size={16} />}
                       </button>
                       <button 
-                        onClick={() => handleResetPassword(member.uid)}
+                        onClick={() => handleResetPassword(member.uid || member.id)}
                         className="p-2 text-primary hover:bg-primary/10 rounded-lg transition-colors"
                         title="Reset Password"
                       >
                         <KeyRound size={16} />
                       </button>
                       <button 
-                        onClick={() => handleDeleteMember(member.uid)}
+                        onClick={() => handleDeleteMember(member.uid || member.id)}
                         className="p-2 text-red-500 hover:bg-red-50 rounded-lg transition-colors"
                         title="Delete Member"
                       >

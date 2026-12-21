@@ -10,7 +10,6 @@ import {
   IndianRupee,
   ChevronRight,
   CheckCircle2,
-  Download,
   AlertCircle,
   AlertTriangle,
   Loader2
@@ -21,10 +20,18 @@ import { supabase } from '../lib/supabaseClient';
 import { ThankYouSlip, Referral, UserProfile, Category, isOfflineReferral, isNormalReferral } from '../types';
 import { Modal } from '../components/Modal';
 import { ContactPickerButton } from '../components/PhoneInputWithPicker';
+import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
+import {
+  buildBusinessTransactions,
+  deduplicateReferrals,
+  getCandidateUserIds,
+  resolveSlipAmount,
+} from '../utils/referralAnalytics';
 import { isValid } from 'date-fns';
-import { safeFormat as format } from '../utils/dateUtils';
-import {  where, orderBy  } from '../lib/database';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
+import { getISTDayBounds, getISTDateString } from '../utils/growthScore';
+import {  where, orderBy, invalidateDocsCache  } from '../lib/database';
 import { cn } from '../lib/utils';
 import { WriteTestimonialModal } from '../components/WriteTestimonialModal';
 import { notificationService } from '../services/notificationService';
@@ -35,6 +42,9 @@ import {
   NormalizedMemberOption,
   normalizeMemberOption,
 } from '../components/OfflineReferralMemberSelect';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 export function ThankYouSlips() {
   const { profile } = useAuth();
@@ -58,6 +68,9 @@ export function ThankYouSlips() {
   const [loading, setLoading] = useState(true);
   const [allCategories, setAllCategories] = useState<Category[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [allReferralsForJoin, setAllReferralsForJoin] = useState<any[]>([]);
+  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
+  const [businessDetailsDirection, setBusinessDetailsDirection] = useState<'all' | 'given' | 'received'>('all');
   const [chapterMap, setChapterMap] = useState<Map<string, string>>(new Map());
   const [categoryMap, setCategoryMap] = useState<Map<string, string>>(new Map());
 
@@ -236,13 +249,22 @@ export function ThankYouSlips() {
 
       setError(null);
       try {
-        const sentOrClause = userCandidateIds.flatMap(id => [`from_user_id.eq.${id}`, `submitted_by.eq.${id}`]).join(',');
-        const receivedOrClause = userCandidateIds.flatMap(id => [`to_user_id.eq.${id}`]).join(',');
+        const sentOrClause = userCandidateIds.flatMap(id => [`from_user_id.eq.${id}`, `sender_id.eq.${id}`, `submitted_by.eq.${id}`]).join(',');
+        const receivedOrClause = userCandidateIds.flatMap(id => [`to_user_id.eq.${id}`, `receiver_id.eq.${id}`]).join(',');
 
-        const [sentRes, recRes] = await Promise.all([
+        const [sentRes, recRes, refsJoinRes] = await Promise.all([
           supabase.from('thank_you_slips').select('*').or(sentOrClause).order('created_at', { ascending: false }),
-          supabase.from('thank_you_slips').select('*').or(receivedOrClause).order('created_at', { ascending: false })
+          supabase.from('thank_you_slips').select('*').or(receivedOrClause).order('created_at', { ascending: false }),
+          isMasterAdmin
+            ? supabase.from('referrals').select('*')
+            : supabase.from('referrals').select('*').or(
+                userCandidateIds.flatMap(id => [`sender_id.eq.${id}`, `from_user_id.eq.${id}`, `receiver_id.eq.${id}`, `to_user_id.eq.${id}`]).join(',')
+              )
         ]);
+
+        if (refsJoinRes?.data) {
+          setAllReferralsForJoin(deduplicateReferrals(refsJoinRes.data));
+        }
 
         if (sentRes.error) {
           console.error("Error fetching sent thank you slips:", sentRes.error);
@@ -250,17 +272,18 @@ export function ThankYouSlips() {
         } else if (sentRes.data) {
           const mapSent = new Map<string, ThankYouSlip>();
           sentRes.data.forEach((s: any) => {
-            const from = String(s.from_user_id || s.fromUserId || s.submitted_by || '');
-            const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : (s.sender_id && String(s.sender_id) !== from ? s.sender_id : '')) || '');
+            const from = String(s.from_user_id || s.fromUserId || s.submitted_by || s.sender_id || '').trim();
+            const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : '') || '').trim();
             const item: ThankYouSlip = {
               id: String(s.id),
               referralId: String(s.referral_id || s.referralId || ''),
               fromUserId: from,
               toUserId: to,
               customerName: s.customer_name || s.customerName || s.contact_name || '',
-              businessValue: Number(s.business_value || s.businessValue || s.amount || 0),
+              businessValue: Number(s.business_value ?? s.businessValue ?? s.amount ?? 0),
               notes: s.notes || s.thank_you_message || '',
-              createdAt: s.created_at || s.createdAt || new Date().toISOString()
+              createdAt: s.created_at || s.createdAt || new Date().toISOString(),
+              businessRequirement: s.business_requirement || s.requirement || ''
             };
             mapSent.set(item.id, item);
           });
@@ -273,17 +296,18 @@ export function ThankYouSlips() {
         } else if (recRes.data) {
           const mapRec = new Map<string, ThankYouSlip>();
           recRes.data.forEach((s: any) => {
-            const from = String(s.from_user_id || s.fromUserId || s.submitted_by || '');
-            const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : (s.sender_id && String(s.sender_id) !== from ? s.sender_id : '')) || '');
+            const from = String(s.from_user_id || s.fromUserId || s.submitted_by || s.sender_id || '').trim();
+            const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : '') || '').trim();
             const item: ThankYouSlip = {
               id: String(s.id),
               referralId: String(s.referral_id || s.referralId || ''),
               fromUserId: from,
               toUserId: to,
               customerName: s.customer_name || s.customerName || s.contact_name || '',
-              businessValue: Number(s.business_value || s.businessValue || s.amount || 0),
+              businessValue: Number(s.business_value ?? s.businessValue ?? s.amount ?? 0),
               notes: s.notes || s.thank_you_message || '',
-              createdAt: s.created_at || s.createdAt || new Date().toISOString()
+              createdAt: s.created_at || s.createdAt || new Date().toISOString(),
+              businessRequirement: s.business_requirement || s.requirement || ''
             };
             mapRec.set(item.id, item);
           });
@@ -300,17 +324,18 @@ export function ThankYouSlips() {
             console.error("Error fetching all thank you slips:", allError);
           } else if (allData) {
             const mappedAll: ThankYouSlip[] = allData.map((s: any) => {
-              const from = String(s.from_user_id || s.fromUserId || s.submitted_by || '');
-              const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : (s.sender_id && String(s.sender_id) !== from ? s.sender_id : '')) || '');
+              const from = String(s.from_user_id || s.fromUserId || s.submitted_by || s.sender_id || '').trim();
+              const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : '') || '').trim();
               return {
                 id: String(s.id),
                 referralId: String(s.referral_id || s.referralId || ''),
                 fromUserId: from,
                 toUserId: to,
                 customerName: s.customer_name || s.customerName || s.contact_name || '',
-                businessValue: Number(s.business_value || s.businessValue || s.amount || 0),
+                businessValue: Number(s.business_value ?? s.businessValue ?? s.amount ?? 0),
                 notes: s.notes || s.thank_you_message || '',
-                createdAt: s.created_at || s.createdAt || new Date().toISOString()
+                createdAt: s.created_at || s.createdAt || new Date().toISOString(),
+                businessRequirement: s.business_requirement || s.requirement || ''
               };
             });
             setAllSlips(deduplicateSlips(mappedAll));
@@ -451,7 +476,7 @@ export function ThankYouSlips() {
     if (selected) {
       const senderId = selected.sender_id || selected.fromUserId || '';
       const sName = memberNames[senderId] || (allUsers.find(u => String(u.id) === senderId || String(u.uid) === senderId)?.name) || (selected as any).senderName || 'Member';
-      const refDate = selected.createdAt ? format(new Date(selected.createdAt), 'dd MMM yyyy') : '';
+      const refDate = selected.createdAt ? format(selected.createdAt, 'dd MMM yyyy') : '';
       setFormData(prev => ({
         ...prev,
         referralId: refId,
@@ -478,9 +503,11 @@ export function ThankYouSlips() {
     const selfId = String(profile?.uid || profile?.id || '').trim().toLowerCase();
     return allUsers
       .filter((u: any) => {
+        if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED' || String(u.membershipStatus || '').toUpperCase() === 'DELETED') {
+          return false;
+        }
         const uId = String(u.uid || u.id || '').trim().toLowerCase();
-        const isMaster = String(u.role || '').trim().toUpperCase() === 'MASTER_ADMIN';
-        return Boolean(uId) && uId !== selfId && !isMaster;
+        return Boolean(uId) && uId !== selfId && !isExcludedAdminMember(u);
       })
       .map((u: any) => normalizeMemberOption(u, chapterMap, categoryMap))
       .filter((m): m is NormalizedMemberOption => Boolean(m))
@@ -715,6 +742,9 @@ export function ThankYouSlips() {
         }
       }
 
+      invalidateDocsCache('thank_you_slips');
+      invalidateDocsCache('referrals');
+
       window.dispatchEvent(new CustomEvent('slips-updated'));
       window.dispatchEvent(new CustomEvent('referrals-updated'));
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
@@ -758,11 +788,14 @@ export function ThankYouSlips() {
     setIsDeleting(true);
     try {
       await databaseService.delete('thank_you_slips', slipToDelete.id);
+      invalidateDocsCache('thank_you_slips');
       
       // Also delete from UI state immediately
       setSlips(prev => prev.filter(s => s.id !== slipToDelete.id));
       setReceivedSlips(prev => prev.filter(s => s.id !== slipToDelete.id));
       setAllSlips(prev => prev.filter(s => s.id !== slipToDelete.id));
+      window.dispatchEvent(new CustomEvent('slips-updated'));
+      window.dispatchEvent(new CustomEvent('dashboard-refresh'));
       
       triggerSuccessToast("Thank you slip deleted successfully!");
       setSlipToDelete(null);
@@ -774,86 +807,155 @@ export function ThankYouSlips() {
     }
   };
 
-  const filteredSlips = allSlips.filter(slip => {
-    if (isChapterAdmin) {
-      const associatedMemberIds = [...allUsers.filter(m => m.chapter_id === profile?.chapter_id || m.adminId === profile?.uid).map(m => m.uid || (m as any).id), profile?.uid];
-      if (!associatedMemberIds.includes(slip.fromUserId) && !associatedMemberIds.includes(slip.toUserId)) return false;
-    }
-    
-    // Date filter
-    if (filters.startDate && new Date(slip.createdAt) < new Date(filters.startDate)) return false;
-    if (filters.endDate) {
-      const end = new Date(filters.endDate);
-      end.setHours(23, 59, 59, 999);
-      if (new Date(slip.createdAt) > end) return false;
-    }
-    
-    // User filters
-    if (filters.fromUserId && slip.fromUserId !== filters.fromUserId) return false;
-    if (filters.toUserId && slip.toUserId !== filters.toUserId) return false;
-    
-    // Category filter (based on the recipient's category)
-    if (filters.category) {
-      const recipient = allUsers.find(u => u.uid === slip.toUserId);
-      if (recipient?.category !== filters.category) return false;
-    }
-    
-    return true;
-  });
+  const filteredSlips = useMemo(() => {
+    const dedupedAll = deduplicateSlips(allSlips);
+    return dedupedAll.filter(slip => {
+      if (isChapterAdmin) {
+        const associatedMemberIds = [
+          ...allUsers.filter(m => m.chapter_id === profile?.chapter_id || m.adminId === profile?.uid).flatMap(m => [String(m.uid || ''), String((m as any).id || '')]),
+          String(profile?.uid || ''),
+          String(profile?.id || '')
+        ].filter(Boolean);
+        if (!associatedMemberIds.includes(String(slip.fromUserId || '')) && !associatedMemberIds.includes(String(slip.toUserId || ''))) return false;
+      }
 
-  // Business Generated & Business Sent: Total business sent by the user (slips submitted by user)
-  const totalBusinessSent = isMasterAdmin 
-    ? filteredSlips.reduce((acc, slip) => acc + (Number(slip.businessValue || slip.business_value || (slip as any).amount) || 0), 0)
-    : receivedSlips.reduce((acc, slip) => {
-        const ref = referrals.find(r => String(r.id) === String(slip.referralId || slip.referral_id));
-        const val = ref && (ref as any).business_amount ? Number((ref as any).business_amount) : Number(slip.businessValue || slip.business_value || (slip as any).amount) || 0;
-        return acc + val;
+      if (filters.startDate) {
+        const d = parseSafeDate(slip.createdAt);
+        const { start } = getISTDayBounds(filters.startDate);
+        if (d && d < start) return false;
+      }
+      if (filters.endDate) {
+        const d = parseSafeDate(slip.createdAt);
+        const { end } = getISTDayBounds(filters.endDate);
+        if (d && d > end) return false;
+      }
+
+      if (filters.fromUserId && slip.fromUserId !== filters.fromUserId) return false;
+      if (filters.toUserId && slip.toUserId !== filters.toUserId) return false;
+
+      if (filters.category) {
+        const recipient = allUsers.find(u => String(u.uid || u.id || '') === String(slip.toUserId || ''));
+        if (recipient?.category !== filters.category) return false;
+      }
+
+      return true;
+    });
+  }, [allSlips, isChapterAdmin, allUsers, profile?.chapter_id, profile?.uid, profile?.id, filters]);
+
+  const referralJoinMap = useMemo(() => {
+    const map = new Map<string, any>();
+    [...referrals, ...allReferralsForJoin].forEach((r) => {
+      if (r?.id) map.set(String(r.id), r);
+    });
+    return map;
+  }, [referrals, allReferralsForJoin]);
+
+  const authorizedTransactions = useMemo(() => {
+    const combinedSlips = isMasterAdmin ? filteredSlips : deduplicateSlips([...slips, ...receivedSlips]);
+    return buildBusinessTransactions({
+      slips: combinedSlips,
+      referrals: allReferralsForJoin.length > 0 ? allReferralsForJoin : referrals,
+      users: allUsers,
+      viewerProfile: profile,
+    });
+  }, [isMasterAdmin, filteredSlips, slips, receivedSlips, allReferralsForJoin, referrals, allUsers, profile]);
+
+  // Business Generated & Business Sent: Total business sent by the user (slips received from referrals user gave)
+  const totalBusinessSent = isMasterAdmin
+    ? filteredSlips.reduce((acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || ''))), 0)
+    : deduplicateSlips(receivedSlips).reduce((acc, slip) => {
+        const ref = referralJoinMap.get(String(slip.referralId || slip.referral_id || ''));
+        return acc + resolveSlipAmount(slip, ref);
       }, 0);
 
   // Business Generated always equals Business Sent
   const totalBusinessGenerated = totalBusinessSent;
 
-  // Business Received: Total business received by the user (slips received where user is toUserId)
+  // Business Received: Total business received by the user (slips submitted by user)
   const totalBusinessReceived = isMasterAdmin
-    ? filteredSlips.reduce((acc, slip) => acc + (Number(slip.businessValue || slip.business_value || (slip as any).amount) || 0), 0)
-    : slips.reduce((acc, slip) => {
-        const ref = referrals.find(r => String(r.id) === String(slip.referralId || slip.referral_id));
-        const val = ref && (ref as any).business_amount ? Number((ref as any).business_amount) : Number(slip.businessValue || slip.business_value || (slip as any).amount) || 0;
-        return acc + val;
+    ? filteredSlips.reduce((acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || ''))), 0)
+    : deduplicateSlips(slips).reduce((acc, slip) => {
+        const ref = referralJoinMap.get(String(slip.referralId || slip.referral_id || ''));
+        return acc + resolveSlipAmount(slip, ref);
       }, 0);
 
-  // totalBusinessGenerated is synchronized with totalBusinessSent above
-  const totalBusinessReceivedFiltered = filteredSlips.reduce((acc, slip) => acc + (Number(slip.businessValue || slip.business_value || (slip as any).amount) || 0), 0);
+  const totalBusinessReceivedFiltered = filteredSlips.reduce(
+    (acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || ''))),
+    0
+  );
 
-  const totalNetworkBusiness = filteredSlips.reduce((acc, slip) => acc + (Number(slip.businessValue || slip.business_value || (slip as any).amount) || 0), 0);
+  const totalNetworkBusiness = totalBusinessReceivedFiltered;
 
-  const downloadReport = () => {
-    const dataToExport = isMasterAdmin || activeTab === 'chapter' ? filteredSlips : (activeTab === 'sent' ? slips : activeTab === 'received' ? receivedSlips : filteredSlips);
-    
-    const headers = ['Date', 'Customer', 'From Member', 'To Member', 'Business Value (₹)', 'Notes'];
-    const rows = dataToExport.map(slip => [
-      format(new Date(slip.createdAt), 'yyyy-MM-dd HH:mm'),
-      `"${slip.customerName.replace(/"/g, '""')}"`,
-      `"${(memberNames[slip.fromUserId] || slip.fromUserId).replace(/"/g, '""')}"`,
-      `"${(memberNames[slip.toUserId] || slip.toUserId).replace(/"/g, '""')}"`,
-      slip.businessValue,
-      `"${(slip.notes || '').replace(/"/g, '""').replace(/\n/g, ' ')}"`
-    ]);
+  const buildThankYouSlipsExportPayload = (): ReportExportPayload => {
+    const dataToExport =
+      isMasterAdmin || activeTab === 'chapter'
+        ? filteredSlips
+        : activeTab === 'sent'
+        ? slips
+        : activeTab === 'received'
+        ? receivedSlips
+        : filteredSlips;
 
-    const csvContent = [
-      headers.join(','),
-      ...rows.map(row => row.join(','))
-    ].join('\n');
+    const tabLabel =
+      isMasterAdmin
+        ? 'All Network Slips'
+        : activeTab === 'chapter'
+        ? 'Chapter Slips'
+        : activeTab === 'sent'
+        ? 'Given Slips'
+        : 'Received Slips';
 
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    link.setAttribute('href', url);
-    link.setAttribute('download', `thank_you_slips_report_${format(new Date(), 'yyyyMMdd')}.csv`);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const totalVal = dataToExport.reduce(
+      (acc, slip) =>
+        acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || ''))),
+      0
+    );
+
+    const activeFilters: { label: string; value: string }[] = [
+      { label: 'View', value: tabLabel },
+    ];
+    if (filters.startDate) activeFilters.push({ label: 'Start Date', value: filters.startDate });
+    if (filters.endDate) activeFilters.push({ label: 'End Date', value: filters.endDate });
+    if (filters.category) activeFilters.push({ label: 'Category', value: filters.category });
+
+    return {
+      fileName: `thank_you_slips_${tabLabel.toLowerCase().replace(/\s+/g, '_')}`,
+      title: `Thank You Slips Report (${tabLabel})`,
+      subtitle: 'SSK Business Network — Verified Closed Business & Thank You Slips',
+      generatedBy: profile?.name || (profile as any)?.full_name || 'Member',
+      filters: activeFilters,
+      summary: [
+        { label: 'Total Slips', value: dataToExport.length },
+        { label: 'Total Business Value', value: `₹${totalVal.toLocaleString('en-IN')}` },
+      ],
+      sections: [
+        {
+          title: tabLabel,
+          columns: [
+            { header: 'Date & Time', key: 'date' },
+            { header: 'Customer / Client', key: 'customer' },
+            { header: 'From Member (Submitted By)', key: 'fromMember' },
+            { header: 'To Member (Referrer)', key: 'toMember' },
+            { header: 'Business Value (INR)', key: 'amount', align: 'right' },
+            { header: 'Referral ID', key: 'referralId' },
+            { header: 'Notes', key: 'notes' },
+          ],
+          rows: dataToExport.map((slip) => {
+            const linkedRef = referralJoinMap.get(String(slip.referralId || slip.referral_id || ''));
+            const resolvedAmt = resolveSlipAmount(slip, linkedRef);
+            return {
+              date: format(slip.createdAt, 'yyyy-MM-dd HH:mm'),
+              customer: slip.customerName || linkedRef?.contact_name || linkedRef?.customer_name || 'N/A',
+              fromMember: getUserName(slip.fromUserId) !== 'Unknown Member' ? getUserName(slip.fromUserId) : (memberNames[slip.fromUserId] || slip.fromUserId || 'N/A'),
+              toMember: getUserName(slip.toUserId) !== 'Unknown Member' ? getUserName(slip.toUserId) : (memberNames[slip.toUserId] || slip.toUserId || 'N/A'),
+              amount: `₹${Number(resolvedAmt || 0).toLocaleString('en-IN')}`,
+              referralId: slip.referralId || slip.referral_id || 'N/A',
+              notes: (slip.notes || '').replace(/\n/g, ' '),
+            };
+          }),
+        },
+      ],
+    };
   };
 
   return (
@@ -892,13 +994,12 @@ export function ThankYouSlips() {
                   <span>Give Thank You Slip</span>
                 </button>
               )}
-              <button
-                onClick={downloadReport}
-                className="group relative flex items-center justify-center gap-2 sm:gap-3 px-4 py-2.5 sm:px-6 sm:py-4 bg-white/10 backdrop-blur-md border border-white/20 text-white rounded-xl sm:rounded-[16px] text-[10px] sm:text-xs font-bold uppercase tracking-[0.15em] sm:tracking-[0.2em] transition-all hover:bg-white/20 active:scale-95 shadow-[0_4px_20px_rgba(0,0,0,0.03)] cursor-pointer"
-              >
-                <Download className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
-                <span>Export Report</span>
-              </button>
+              <ReportExportMenu
+                getPayload={buildThankYouSlipsExportPayload}
+                label="Export Report"
+                variant="dark"
+                size="md"
+              />
             </div>
           </div>
         </header>
@@ -949,82 +1050,117 @@ export function ThankYouSlips() {
       <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
         {!isMasterAdmin ? (
           <>
-            <div className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBusinessDetailsDirection('given');
+                setIsBusinessDetailsOpen(true);
+              }}
+              className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 hover:border-emerald-500/40 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1 cursor-pointer active:scale-[0.98]"
+            >
               <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0 border border-emerald-500/30 bg-emerald-950/80 text-emerald-400 shadow-[0_0_12px_rgba(16,185,129,0.2)]">
                 <TrendingUp className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={2.5} />
               </div>
               <span className="text-[9px] sm:text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider leading-none truncate w-full mt-0.5">Business Generated</span>
               <div className="text-[15px] sm:text-[22px] font-black text-white leading-none tracking-tight truncate w-full mt-0.5">
-                ₹{totalBusinessSent.toLocaleString()}
+                ₹{totalBusinessSent.toLocaleString('en-IN')}
               </div>
               <div className="flex flex-col items-center justify-center gap-0.5 w-full mt-0.5">
                 <span className="text-[7.5px] sm:text-[9px] font-bold text-[#9CA3AF] leading-none uppercase truncate w-full">
                   {receivedSlips.length} slips received
                 </span>
               </div>
-            </div>
+            </button>
 
-            <div className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBusinessDetailsDirection('received');
+                setIsBusinessDetailsOpen(true);
+              }}
+              className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 hover:border-blue-500/40 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1 cursor-pointer active:scale-[0.98]"
+            >
               <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0 border border-blue-500/30 bg-blue-950/80 text-blue-400 shadow-[0_0_12px_rgba(59,130,246,0.2)]">
                 <Award className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={2.5} />
               </div>
               <span className="text-[9px] sm:text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider leading-none truncate w-full mt-0.5">Business Received</span>
               <div className="text-[15px] sm:text-[22px] font-black text-white leading-none tracking-tight truncate w-full mt-0.5">
-                ₹{totalBusinessReceived.toLocaleString()}
+                ₹{totalBusinessReceived.toLocaleString('en-IN')}
               </div>
               <div className="flex flex-col items-center justify-center gap-0.5 w-full mt-0.5">
                 <span className="text-[7.5px] sm:text-[9px] font-bold text-[#9CA3AF] leading-none uppercase truncate w-full">
                   {slips.length} slips submitted
                 </span>
               </div>
-            </div>
+            </button>
           </>
         ) : (
           <>
-            <div className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBusinessDetailsDirection('all');
+                setIsBusinessDetailsOpen(true);
+              }}
+              className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 hover:border-emerald-500/40 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1 cursor-pointer active:scale-[0.98]"
+            >
               <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0 border border-emerald-500/30 bg-emerald-950/80 text-emerald-400 shadow-[0_0_12px_rgba(16,185,129,0.2)]">
                 <TrendingUp className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={2.5} />
               </div>
               <span className="text-[9px] sm:text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider leading-none truncate w-full mt-0.5">Total Generated</span>
               <div className="text-[15px] sm:text-[22px] font-black text-white leading-none tracking-tight truncate w-full mt-0.5">
-                ₹{totalBusinessGenerated.toLocaleString()}
+                ₹{totalBusinessGenerated.toLocaleString('en-IN')}
               </div>
               <div className="flex flex-col items-center justify-center gap-0.5 w-full mt-0.5">
                 <span className="text-[7.5px] sm:text-[9px] font-bold text-[#9CA3AF] leading-none uppercase truncate w-full">
                   Network-wide passed
                 </span>
               </div>
-            </div>
+            </button>
 
-            <div className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBusinessDetailsDirection('all');
+                setIsBusinessDetailsOpen(true);
+              }}
+              className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 hover:border-blue-500/40 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1 cursor-pointer active:scale-[0.98]"
+            >
               <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0 border border-blue-500/30 bg-blue-950/80 text-blue-400 shadow-[0_0_12px_rgba(59,130,246,0.2)]">
                 <Award className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={2.5} />
               </div>
               <span className="text-[9px] sm:text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider leading-none truncate w-full mt-0.5">Total Received</span>
               <div className="text-[15px] sm:text-[22px] font-black text-white leading-none tracking-tight truncate w-full mt-0.5">
-                ₹{totalBusinessReceivedFiltered.toLocaleString()}
+                ₹{totalBusinessReceivedFiltered.toLocaleString('en-IN')}
               </div>
               <div className="flex flex-col items-center justify-center gap-0.5 w-full mt-0.5">
                 <span className="text-[7.5px] sm:text-[9px] font-bold text-[#9CA3AF] leading-none uppercase truncate w-full">
                   Network-wide received
                 </span>
               </div>
-            </div>
+            </button>
 
-            <div className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1 col-span-2 sm:col-span-1 lg:col-span-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBusinessDetailsDirection('all');
+                setIsBusinessDetailsOpen(true);
+              }}
+              className="bg-[#0F172A]/80 backdrop-blur-md rounded-xl sm:rounded-[14px] p-2.5 sm:p-3.5 shadow-[0_8px_25px_rgba(0,0,0,0.5)] border border-white/10 hover:border-amber-500/40 flex flex-col justify-center items-center text-center h-[95px] sm:h-[135px] transition-all duration-300 w-full gap-0.5 sm:gap-1 col-span-2 sm:col-span-1 lg:col-span-1 cursor-pointer active:scale-[0.98]"
+            >
               <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0 border border-amber-500/30 bg-amber-950/80 text-amber-400 shadow-[0_0_12px_rgba(251,191,36,0.2)]">
                 <TrendingUp className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={2.5} />
               </div>
               <span className="text-[9px] sm:text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider leading-none truncate w-full mt-0.5">Network Volume</span>
               <div className="text-[15px] sm:text-[22px] font-black text-white leading-none tracking-tight truncate w-full mt-0.5">
-                ₹{totalNetworkBusiness.toLocaleString()}
+                ₹{totalNetworkBusiness.toLocaleString('en-IN')}
               </div>
               <div className="flex flex-col items-center justify-center gap-0.5 w-full mt-0.5">
                 <span className="text-[7.5px] sm:text-[9px] font-bold text-[#9CA3AF] leading-none uppercase truncate w-full">
                   Total transaction volume
                 </span>
               </div>
-            </div>
+            </button>
           </>
         )}
       </div>
@@ -1700,6 +1836,14 @@ export function ThankYouSlips() {
         </div>
       </Modal>
 
+      <BusinessValueDetailsModal
+        isOpen={isBusinessDetailsOpen}
+        onClose={() => setIsBusinessDetailsOpen(false)}
+        title="Business Value — Transaction Details"
+        transactions={authorizedTransactions}
+        initialDirection={businessDetailsDirection}
+        loading={loading}
+      />
     </div>
   );
 }

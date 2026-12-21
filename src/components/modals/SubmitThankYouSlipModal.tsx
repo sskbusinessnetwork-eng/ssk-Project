@@ -7,6 +7,7 @@ import { Modal } from '../Modal';
 import { IndianRupee, AlertCircle, CheckCircle2, Award, FileText, User, Calendar } from 'lucide-react';
 import { showError, showSuccess, scrollToError } from '../../services/toastService';
 import { safeFormat as format } from '../../utils/dateUtils';
+import { invalidateDocsCache } from '../../lib/database';
 import { cn } from '../../lib/utils';
 import { isOfflineReferral } from '../../types';
 import { ContactPickerButton } from '../PhoneInputWithPicker';
@@ -16,6 +17,8 @@ import {
   normalizeMemberOption,
 } from '../OfflineReferralMemberSelect';
 import { getDirectorySnapshot, withTimeout } from '../../utils/directoryCache';
+import { idsMatch } from '../../utils/referralAnalytics';
+import { isExcludedAdminMember } from '../../utils/adminExclusion';
 
 interface SubmitThankYouSlipModalProps {
   isOpen: boolean;
@@ -132,7 +135,12 @@ export function SubmitThankYouSlipModal({
 
         if (isMounted && refData) {
           const eligible = refData
-            .filter((r: any) => !thankedRefIds.has(String(r.id)) && !isOfflineReferral(r))
+            .filter((r: any) => {
+              if (thankedRefIds.has(String(r.id)) || isOfflineReferral(r)) return false;
+              const st = String(r.status || '').toUpperCase().trim();
+              if (['REJECTED', 'NOT_CONVERTED', 'COMPLETED', 'CONVERTED', 'CLOSED'].includes(st)) return false;
+              return true;
+            })
             .map((r: any) => {
               const sId = r.sender_id || r.from_user_id || '';
               const senderObj = uMap[String(sId).toLowerCase()];
@@ -185,7 +193,7 @@ export function SubmitThankYouSlipModal({
                 businessRequirement: target.requirement,
                 senderName: target.senderName,
                 senderId: target.senderId,
-                referralDate: target.createdAt ? format(new Date(target.createdAt), 'dd MMM yyyy') : ''
+                referralDate: target.createdAt ? format(target.createdAt, 'dd MMM yyyy') : ''
               }));
             }
           }
@@ -210,7 +218,7 @@ export function SubmitThankYouSlipModal({
         businessRequirement: selected.requirement || '',
         senderName: selected.senderName || 'Member',
         senderId: selected.senderId || '',
-        referralDate: selected.createdAt ? format(new Date(selected.createdAt), 'dd MMM yyyy') : ''
+        referralDate: selected.createdAt ? format(selected.createdAt, 'dd MMM yyyy') : ''
       }));
     } else {
       setFormData(prev => ({
@@ -268,6 +276,9 @@ export function SubmitThankYouSlipModal({
 
       if (isOffline) {
         targetReferrerId = String(offlineMemberId);
+        if (idsMatch(targetReferrerId, currentAuthId)) {
+          throw new Error('You cannot submit a Thank You Slip for yourself.');
+        }
         customerName = customerName || 'Offline Customer';
         businessRequirement = businessRequirement || 'Offline Referral';
 
@@ -304,6 +315,21 @@ export function SubmitThankYouSlipModal({
       } else {
         effectiveReferralId = String(formData.referralId);
         targetReferrerId = String(formData.senderId || '');
+
+        if (targetReferrerId && idsMatch(targetReferrerId, currentAuthId)) {
+          throw new Error('You cannot submit a Thank You Slip for yourself.');
+        }
+
+        // Prevent duplicate Thank You Slip for the same referral
+        const { data: existingSlips } = await supabase
+          .from('thank_you_slips')
+          .select('id')
+          .eq('referral_id', effectiveReferralId)
+          .limit(1);
+
+        if (existingSlips && existingSlips.length > 0) {
+          throw new Error('A Thank You Slip has already been submitted for this referral.');
+        }
       }
 
       const cleanDbPayload = {
@@ -336,13 +362,16 @@ export function SubmitThankYouSlipModal({
 
       if (!isOffline && formData.referralId) {
         // Update referral status to Completed
-        await supabase
+        const { error: refUpdateErr } = await supabase
           .from('referrals')
           .update({
             status: 'Completed',
             updated_at: new Date().toISOString()
           })
           .eq('id', formData.referralId);
+        if (refUpdateErr) {
+          console.warn('Warning updating referral status:', refUpdateErr);
+        }
       }
 
       // Send notification to referrer
@@ -363,6 +392,8 @@ export function SubmitThankYouSlipModal({
         }
       }
 
+      invalidateDocsCache('thank_you_slips');
+      invalidateDocsCache('referrals');
       showSuccess('Thank You Slip submitted successfully!');
       window.dispatchEvent(new CustomEvent('slips-updated'));
       window.dispatchEvent(new CustomEvent('referrals-updated'));
@@ -400,9 +431,11 @@ export function SubmitThankYouSlipModal({
     const normalizedSelfId = String(effectiveSenderId || '').trim().toLowerCase();
     return allUsersList
       .filter((u) => {
+        if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED' || String(u.membership_status || u.membershipStatus || '').toUpperCase() === 'DELETED') {
+          return false;
+        }
         const uId = String(u.uid || u.id || '').trim().toLowerCase();
-        const isMaster = String(u.role || '').trim().toUpperCase() === 'MASTER_ADMIN';
-        return Boolean(uId) && uId !== normalizedSelfId && !isMaster;
+        return Boolean(uId) && uId !== normalizedSelfId && !isExcludedAdminMember(u);
       })
       .map((u) => normalizeMemberOption(u, chapterMap, categoryMap))
       .filter((m): m is NormalizedMemberOption => Boolean(m))

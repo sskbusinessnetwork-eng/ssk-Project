@@ -9,6 +9,9 @@ import {
 } from 'lucide-react';
 import { safeFormat as format } from '../utils/dateUtils';
 import { Chapter, isOfflineReferral } from '../types';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 export interface PendingTysRecord {
   referralId: string;
@@ -132,7 +135,10 @@ export function MemberTYS() {
         const uChapName = String(u.chapter_name || u.chapterName || '').trim().toLowerCase();
         const targetChapName = currentChapter?.chapter_name?.trim().toLowerCase() || '';
 
-        if (uChapId === selectedChapterId || (targetChapName && uChapName === targetChapName)) {
+        if (
+          !isExcludedAdminMember(u, allChapters) &&
+          (uChapId === selectedChapterId || (targetChapName && uChapName === targetChapName))
+        ) {
           chapterMemberIds.add(String(u.id || '').toLowerCase());
           chapterMemberIds.add(String(u.uid || '').toLowerCase());
         }
@@ -185,6 +191,10 @@ export function MemberTYS() {
 
         const senderObj = usersMap[senderId] || {};
         const receiverObj = usersMap[receiverId] || {};
+
+        if (isExcludedAdminMember(senderObj, allChapters) || isExcludedAdminMember(receiverObj, allChapters)) {
+          return;
+        }
 
         // In SSK Business Network, the member who RECEIVED the referral is the one who owes
         // and submits the Thank You Slip to the Referrer (who gave the business lead).
@@ -364,8 +374,67 @@ export function MemberTYS() {
           </div>
         </div>
 
-        {/* Quick Refresh Button */}
-        <div className="flex items-center justify-end z-10 shrink-0">
+        {/* Quick Refresh & Export Controls */}
+        <div className="flex items-center justify-end gap-2 z-10 shrink-0">
+          <ReportExportMenu
+            label="Export"
+            variant="dark"
+            size="sm"
+            getPayload={(): ReportExportPayload => {
+              const chapterName =
+                currentChapter?.chapter_name || profile?.chapter_name || (profile as any)?.chapterName || 'Chapter';
+              const activeFilters: { label: string; value: string }[] = [
+                { label: 'Chapter', value: chapterName },
+              ];
+              if (selectedCategory !== 'ALL') activeFilters.push({ label: 'Category', value: selectedCategory });
+              if (searchTerm.trim()) activeFilters.push({ label: 'Search', value: searchTerm.trim() });
+
+              return {
+                fileName: `pending_tys_report_${chapterName}`,
+                title: `Pending Member Thank You Slips — ${chapterName}`,
+                subtitle: 'Pending Converted Referrals Requiring Thank You Slip Submission',
+                generatedBy: profile?.name || 'Admin',
+                filters: activeFilters,
+                summary: [
+                  { label: 'Filtered Pending Slips', value: filteredPending.length },
+                  { label: 'Total Pending Slips', value: pendingRecords.length },
+                ],
+                sections: [
+                  {
+                    title: 'Pending Thank You Slips',
+                    columns: [
+                      { header: 'Referral Date', key: 'referralDate' },
+                      { header: 'Referral ID', key: 'referralId' },
+                      { header: 'TYS Sender (Member)', key: 'memberName' },
+                      { header: 'Member Code', key: 'memberCode' },
+                      { header: 'Member Company', key: 'memberCompany' },
+                      { header: 'Member Category', key: 'memberCategory' },
+                      { header: 'Referrer (Given By)', key: 'referrerName' },
+                      { header: 'Referrer Category', key: 'referrerCategory' },
+                      { header: 'Client Name', key: 'customerName' },
+                      { header: 'Client Phone', key: 'contactPhone' },
+                      { header: 'Business Requirement', key: 'businessRequirement' },
+                      { header: 'Status', key: 'rawStatus' },
+                    ],
+                    rows: filteredPending.map((item) => ({
+                      referralDate: item.referralDate ? format(item.referralDate, 'dd MMM yyyy') : '-',
+                      referralId: item.referralId,
+                      memberName: item.memberName,
+                      memberCode: item.memberCode || '-',
+                      memberCompany: item.memberCompany || '-',
+                      memberCategory: item.memberCategory || '-',
+                      referrerName: item.referrerName,
+                      referrerCategory: item.referrerCategory || '-',
+                      customerName: item.customerName,
+                      contactPhone: item.contactPhone || '-',
+                      businessRequirement: item.businessRequirement,
+                      rawStatus: item.rawStatus,
+                    })),
+                  },
+                ],
+              };
+            }}
+          />
           <button
             onClick={() => loadTysData()}
             className="w-full sm:w-auto px-3.5 py-2 sm:p-2.5 bg-white/5 hover:bg-white/10 border border-white/10 text-neutral-300 hover:text-white rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2 text-xs font-semibold min-h-[42px] sm:min-h-[40px]"

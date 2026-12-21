@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import { isValid } from 'date-fns';
-import { safeFormat as format } from '../utils/dateUtils';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 
 import { cn } from '../lib/utils';
 
@@ -74,30 +74,30 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
     
     // Filter to current month slips
     const monthlySlips = (allSlips || []).filter(s => {
-      const d = new Date(s.createdAt || s.date);
-      return d.getFullYear() === year && d.getMonth() === month;
+      const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+      return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
     });
 
     // Filter to current month referrals
     const monthlyRefs = (allReferrals || []).filter(r => {
-      const d = new Date(r.createdAt || r.date);
-      return d.getFullYear() === year && d.getMonth() === month;
+      const d = parseSafeDate(r.createdAt || r.created_at || r.date);
+      return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
     });
 
     const targetDays = [1, 7, 14, 21, 28, 31];
     
     const revenueVals = targetDays.map(day => {
       const itemsUpToDay = monthlySlips.filter(s => {
-        const d = new Date(s.createdAt || s.date);
-        return d.getDate() <= day;
+        const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+        return d ? d.getDate() <= day : false;
       });
-      return itemsUpToDay.reduce((sum, s) => sum + (Number(s.businessValue) || 0), 0);
+      return itemsUpToDay.reduce((sum, s) => sum + (Number(s.businessValue || s.business_value || s.transactionValue) || 0), 0);
     });
 
     const referralVals = targetDays.map(day => {
       const itemsUpToDay = monthlyRefs.filter(r => {
-        const d = new Date(r.createdAt || r.date);
-        return d.getDate() <= day;
+        const d = parseSafeDate(r.createdAt || r.created_at || r.date);
+        return d ? d.getDate() <= day : false;
       });
       return itemsUpToDay.length;
     });
@@ -200,7 +200,7 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
                   let memName = act.memberName || act.fromUserName || act.senderName || 'Member';
                   const chapName = act.chapterName || 'Organization';
                   const rawTime = act.dateTime || act.time;
-                  const formattedDateTime = rawTime ? format(new Date(rawTime), 'MMM dd, yyyy HH:mm') : 'Just now';
+                  const formattedDateTime = rawTime ? format(rawTime, 'MMM dd, yyyy HH:mm') : 'Just now';
                   const statusVal = (act.status || 'COMPLETED').toUpperCase();
 
                   if (act.type === 'onetoone') {

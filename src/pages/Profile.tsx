@@ -40,13 +40,16 @@ import { isValid } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
 import { MemberTestimonials } from '../components/MemberTestimonials';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
+import { getTodayISTYMD, parseDateToYYYYMMDD } from '../utils/memberStatus';
+import { invalidateDocsCache } from '../lib/database';
 
 export function Profile() {
   const { profile: currentUserProfile, refreshProfile } = useAuth();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const targetUserId = searchParams.get('id');
-  const isViewMode = !!targetUserId && targetUserId !== currentUserProfile?.uid;
+  const currentProfileId = currentUserProfile?.uid || currentUserProfile?.id;
+  const isViewMode = !!targetUserId && targetUserId !== currentProfileId;
 
   const [targetProfile, setTargetProfile] = useState<UserProfile | null>(null);
   const [adminData, setAdminData] = useState<UserProfile | null>(null);
@@ -309,7 +312,7 @@ export function Profile() {
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !currentUserProfile?.uid) return;
+    if (!file || !(currentUserProfile?.uid || currentUserProfile?.id)) return;
 
     // Validate file type
     const lowerType = (file.type || '').toLowerCase();
@@ -406,22 +409,9 @@ export function Profile() {
       // Update local form state immediately so the new picture displays instantly
       setFormData(prev => ({ ...prev, photoURL: photoUrlWithCacheBust }));
 
-      // Update Supabase users table directly
-      const { error: directDbError } = await supabase
-        .from('users')
-        .update({
-          profile_photo: photoUrlWithCacheBust,
-          photo_url: photoUrlWithCacheBust,
-          photoURL: photoUrlWithCacheBust
-        })
-        .eq('id', currentUserId);
-
-      if (directDbError) {
-        console.warn("Direct Supabase users table update warning:", directDbError);
-      }
-
-      // Also update via databaseService to ensure local cached objects/helpers are updated
+      // Update Supabase users table via databaseService (preserves wallet_transactions and extra JSON metadata)
       await databaseService.update('users', currentUserId, { photoURL: photoUrlWithCacheBust });
+      invalidateDocsCache('users');
 
       // If user is Master Admin, update master_admins table if applicable
       if (currentUserProfile.role === 'MASTER_ADMIN') {
@@ -470,14 +460,23 @@ export function Profile() {
     
     try {
       setIsUpdatingSubscription(true);
-      await databaseService.update('users', targetProfile.uid, {
-        subscriptionEnd: (!isNaN(new Date(newSubscriptionEnd).getTime()) ? new Date(newSubscriptionEnd).toISOString() : targetProfile.subscriptionEnd),
-        membershipStatus: (!isNaN(new Date(newSubscriptionEnd).getTime()) ? (new Date(newSubscriptionEnd) > new Date() ? 'ACTIVE' : 'EXPIRED') : targetProfile.membershipStatus)
+      const targetId = targetProfile.uid || targetProfile.id;
+      const parsedEnd = parseDateToYYYYMMDD(newSubscriptionEnd);
+      const isEndValid = parsedEnd.ymd ? parsedEnd.ymd >= getTodayISTYMD() : false;
+      const endToSave = parsedEnd.date ? newSubscriptionEnd : targetProfile.subscriptionEnd;
+      const nextStatus = parsedEnd.ymd ? (isEndValid ? 'ACTIVE' : 'EXPIRED') : targetProfile.membershipStatus;
+
+      await databaseService.update('users', targetId, {
+        subscriptionEnd: endToSave,
+        subscriptionEndDate: endToSave,
+        membershipStatus: nextStatus,
+        subscriptionStatus: isEndValid ? 'Active' : 'Expired'
       });
+      invalidateDocsCache('users');
       
       // Notify the member
       await notificationService.createNotification(
-        targetProfile.uid,
+        targetId,
         'MEMBER',
         'UPGRADE',
         "Your subscription has been successfully upgraded by the Chapter Admin"
@@ -485,8 +484,8 @@ export function Profile() {
       
       setTargetProfile(prev => prev ? {
         ...prev,
-        subscriptionEnd: (!isNaN(new Date(newSubscriptionEnd).getTime()) ? new Date(newSubscriptionEnd).toISOString() : targetProfile.subscriptionEnd),
-        membershipStatus: (!isNaN(new Date(newSubscriptionEnd).getTime()) ? (new Date(newSubscriptionEnd) > new Date() ? 'ACTIVE' : 'EXPIRED') : targetProfile.membershipStatus)
+        subscriptionEnd: endToSave,
+        membershipStatus: nextStatus
       } : null);
       
       triggerSuccessToast("Subscription updated successfully.");
@@ -506,28 +505,20 @@ export function Profile() {
     try {
       setIsReferring(true);
       
-      const sender_id = currentUserProfile.uid;
-      const receiver_id = targetProfile.uid;
-      const chapter_id = currentUserProfile.chapter_id;
+      const sender_id = currentUserProfile.uid || currentUserProfile.id;
+      const receiver_id = targetProfile.uid || targetProfile.id;
+      const chapter_id = currentUserProfile.chapter_id || targetProfile.chapter_id;
 
       if (!sender_id) throw new Error("Missing sender_id");
       if (!receiver_id) throw new Error("Missing receiver_id");
       if (!chapter_id) throw new Error("Missing chapter_id: Your account is not assigned to any chapter.");
       const contact_name = referralForm.customerName ? referralForm.customerName.trim() : null;
-      const contact_phone = referralForm.mobileNumber ? referralForm.mobileNumber.trim() : null;
+      const rawPhone = referralForm.mobileNumber ? referralForm.mobileNumber.trim() : '';
+      const contact_phone = rawPhone ? (normalizePhoneNumber(rawPhone) || rawPhone) : null;
       const business_requirement = (referralForm.requirement || 'General Referral').trim();
 
       if (!contact_name) throw new Error("Missing contact_name (Customer Name)");
       if (!contact_phone) throw new Error("Missing contact_phone (Mobile Number)");
-
-      console.log({
-        sender_id,
-        receiver_id,
-        chapter_id,
-        contact_name,
-        contact_phone,
-        business_requirement
-      });
 
       const newReferral = {
         sender_id,
@@ -550,6 +541,18 @@ export function Profile() {
         .insert([newReferral]);
 
       if (error) throw error;
+      invalidateDocsCache('referrals');
+
+      try {
+        await notificationService.sendNotification({
+          userId: receiver_id,
+          type: 'REFERRAL',
+          title: 'New Referral Received',
+          message: `${currentUserProfile.name || 'A member'} sent you a referral for ${contact_name}.`,
+          relatedUserId: sender_id,
+          link: '/referrals'
+        });
+      } catch {}
       
       triggerSuccessToast(`Referral sent to ${targetProfile.name} successfully!`);
       setSuccessMessage(`Referral sent to ${targetProfile.name} successfully!`);
@@ -860,7 +863,7 @@ export function Profile() {
               <div>
                 <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Date of Joining</p>
                 <p className="text-sm font-bold text-white">
-                  {targetProfile.createdAt ? format(new Date(targetProfile.createdAt), 'dd MMMM yyyy') : 'Not available'}
+                  {targetProfile.createdAt ? format(targetProfile.createdAt, 'dd MMMM yyyy') : 'Not available'}
                 </p>
               </div>
             </div>
@@ -903,13 +906,13 @@ export function Profile() {
                   <div>
                     <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Current Start Date</p>
                     <p className="text-sm font-bold text-white">
-                      {targetProfile.subscriptionStart ? format(new Date(targetProfile.subscriptionStart), 'dd MMM yyyy') : 'Not set'}
+                      {targetProfile.subscriptionStart ? format(targetProfile.subscriptionStart, 'dd MMM yyyy') : 'Not set'}
                     </p>
                   </div>
                   <div>
                     <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Current End Date</p>
                     <p className="text-sm font-bold text-white">
-                      {targetProfile.subscriptionEnd ? format(new Date(targetProfile.subscriptionEnd), 'dd MMM yyyy') : 'Not set'}
+                      {targetProfile.subscriptionEnd ? format(targetProfile.subscriptionEnd, 'dd MMM yyyy') : 'Not set'}
                     </p>
                   </div>
                 </div>

@@ -25,14 +25,29 @@ import { Referral, UserProfile, ThankYouSlip, isOfflineReferral } from '../types
 import { Modal } from '../components/Modal';
 import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import { isValid } from 'date-fns';
-import { safeFormat as format } from '../utils/dateUtils';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
+import { getISTDayBounds } from '../utils/growthScore';
+import { getTodayISTYMD, parseDateToYYYYMMDD } from '../utils/memberStatus';
 import { cn } from '../lib/utils';
 import { normalizePhoneNumber } from '../utils/phoneUtils';
 import { notificationService } from '../services/notificationService';
 import { databaseService } from '../services/databaseService';
+import { invalidateDocsCache } from '../lib/database';
 import { supabase } from '../lib/supabaseClient';
 import { getCleanFullName } from '../utils/authUtils';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
+import { deduplicateSlips } from '../utils/deduplicateSlips';
+import {
+  deduplicateReferrals,
+  findDuplicateReferral,
+  getCandidateUserIds,
+  idsMatch,
+  normalizeId,
+  resolveSlipAmount,
+} from '../utils/referralAnalytics';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
+import { isExcludedAdminMember } from '../utils/adminExclusion';
 
 const getUserFullName = (user: any): string => {
   if (!user) return '';
@@ -77,6 +92,7 @@ export function Referrals() {
   const [filter, setFilter] = useState<'passed' | 'received'>('received');
   const [loading, setLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isThankYouModalOpen, setIsThankYouModalOpen] = useState(false);
@@ -238,13 +254,23 @@ export function Referrals() {
         `)
         .order('created_at', { ascending: false });
 
+      const candidateIds = getCandidateUserIds(profile);
+      if (candidateIds.length === 0 && currentUserId) {
+        candidateIds.push(String(currentUserId));
+      }
+      const candidateSet = new Set(candidateIds.map((id) => id.toLowerCase()));
+
       if (!joinedErr && joinedData) {
         if (profile?.role === 'MASTER_ADMIN') {
           refRows = joinedData;
         } else if (filter === 'passed') {
-          refRows = joinedData.filter((r: any) => String(r.sender_id) === String(currentUserId) || String(r.from_user_id) === String(currentUserId));
+          refRows = joinedData.filter((r: any) =>
+            candidateSet.has(normalizeId(r.sender_id)) || candidateSet.has(normalizeId(r.from_user_id))
+          );
         } else {
-          refRows = joinedData.filter((r: any) => String(r.receiver_id) === String(currentUserId) || String(r.to_user_id) === String(currentUserId));
+          refRows = joinedData.filter((r: any) =>
+            candidateSet.has(normalizeId(r.receiver_id)) || candidateSet.has(normalizeId(r.to_user_id))
+          );
         }
       } else {
         if (joinedErr) {
@@ -258,9 +284,11 @@ export function Referrals() {
         if (profile?.role === 'MASTER_ADMIN') {
           // fetch all
         } else if (filter === 'passed') {
-          fallbackQuery = fallbackQuery.or(`sender_id.eq.${currentUserId},from_user_id.eq.${currentUserId}`);
+          const orClause = candidateIds.flatMap(id => [`sender_id.eq.${id}`, `from_user_id.eq.${id}`]).join(',');
+          fallbackQuery = fallbackQuery.or(orClause);
         } else {
-          fallbackQuery = fallbackQuery.or(`receiver_id.eq.${currentUserId},to_user_id.eq.${currentUserId}`);
+          const orClause = candidateIds.flatMap(id => [`receiver_id.eq.${id}`, `to_user_id.eq.${id}`]).join(',');
+          fallbackQuery = fallbackQuery.or(orClause);
         }
 
         const fallbackRes = await fallbackQuery;
@@ -312,8 +340,8 @@ export function Referrals() {
         const senderUser = r.sender || userMap.get(senderKey);
         const receiverUser = r.receiver || userMap.get(receiverKey);
 
-        // Master Admin must never appear as a sender or receiver
-        if (senderUser?.role === 'MASTER_ADMIN' || receiverUser?.role === 'MASTER_ADMIN') {
+        // Admin Member must never appear as a sender or receiver
+        if (isExcludedAdminMember(senderUser) || isExcludedAdminMember(receiverUser)) {
           continue;
         }
 
@@ -364,21 +392,23 @@ export function Referrals() {
         } as Referral);
       }
 
-      setReferrals(formattedList);
+      setReferrals(deduplicateReferrals(formattedList));
 
       // Fetch thank you slips if any
       const { data: slips } = await supabase.from('thank_you_slips').select('*');
       if (slips) {
-        setThankYouSlips(slips.map((s: any) => ({
+        const mappedSlips = slips.map((s: any) => ({
+          ...s,
           id: String(s.id),
           referralId: String(s.referral_id || s.referralId || ''),
-          fromUserId: String(s.from_user_id || s.fromUserId || s.sender_id || s.senderId || ''),
-          toUserId: String(s.to_user_id || s.toUserId || s.receiver_id || s.receiverId || ''),
-          customerName: s.customer_name || s.customerName || '',
-          businessValue: Number(s.business_value || s.businessValue || 0),
-          notes: s.notes || '',
+          fromUserId: String(s.from_user_id || s.fromUserId || s.submitted_by || s.sender_id || s.senderId || '').trim(),
+          toUserId: String(s.to_user_id || s.toUserId || s.receiver_id || s.receiverId || '').trim(),
+          customerName: s.customer_name || s.customerName || s.contact_name || '',
+          businessValue: Number(s.business_value ?? s.businessValue ?? s.amount ?? 0),
+          notes: s.notes || s.thank_you_message || '',
           createdAt: s.created_at || s.createdAt || new Date().toISOString()
-        })));
+        }));
+        setThankYouSlips(deduplicateSlips(mappedSlips));
       }
 
     } catch (err: any) {
@@ -449,8 +479,9 @@ export function Referrals() {
       if (usersData) {
         const activeMembers = usersData
           .filter((m: any) => {
-            // Exclude MASTER_ADMIN
-            if (m.role === 'MASTER_ADMIN') return false;
+            // Exclude Admin Member and soft-deleted accounts
+            if (isExcludedAdminMember(m)) return false;
+            if (m.deleted === true || m.deleted === 'true') return false;
 
             // Exclude currently logged in user
             if (currentUserId && (String(m.id) === String(currentUserId) || String(m.uid) === String(currentUserId))) {
@@ -462,7 +493,7 @@ export function Referrals() {
 
             // Status check
             const statusStr = (m.status || '').toUpperCase().trim();
-            if (statusStr === 'INACTIVE' || statusStr === 'EXPIRED' || statusStr === 'SUSPENDED') {
+            if (statusStr === 'INACTIVE' || statusStr === 'EXPIRED' || statusStr === 'SUSPENDED' || statusStr === 'DELETED' || String(m.membership_status || m.membershipStatus || '').toUpperCase().trim() === 'DELETED') {
               return false;
             }
 
@@ -472,18 +503,12 @@ export function Referrals() {
               return false;
             }
 
-            // Subscription end date check
+            // Subscription end date check (IST)
             const endDateStr = m.subscription_end || m.subscription_end_date || m.subscriptionEndDate;
             if (endDateStr && subStatusStr !== 'ACTIVE') {
-              try {
-                const endDate = new Date(endDateStr);
-                const today = new Date();
-                today.setHours(0, 0, 0, 0);
-                if (!isNaN(endDate.getTime()) && endDate < today) {
-                  return false;
-                }
-              } catch (e) {
-                // Ignore parse errors
+              const parsedEnd = parseDateToYYYYMMDD(endDateStr);
+              if (parsedEnd.ymd && parsedEnd.ymd < getTodayISTYMD()) {
+                return false;
               }
             }
 
@@ -614,20 +639,18 @@ export function Referrals() {
         }
       }
 
-      // 4. Start Date Filter
+      // 4. Start Date Filter (IST)
       if (masterStartDate) {
-        const refStartDate = new Date(ref.createdAt);
-        const sDate = new Date(masterStartDate);
-        sDate.setHours(0, 0, 0, 0);
-        if (!isNaN(refStartDate.getTime()) && refStartDate < sDate) return false;
+        const refStartDate = parseSafeDate(ref.createdAt);
+        const { start: sDate } = getISTDayBounds(masterStartDate);
+        if (refStartDate && refStartDate < sDate) return false;
       }
 
-      // 5. End Date Filter
+      // 5. End Date Filter (IST)
       if (masterEndDate) {
-        const refEndDate = new Date(ref.createdAt);
-        const eDate = new Date(masterEndDate);
-        eDate.setHours(23, 59, 59, 999);
-        if (!isNaN(refEndDate.getTime()) && refEndDate > eDate) return false;
+        const refEndDate = parseSafeDate(ref.createdAt);
+        const { end: eDate } = getISTDayBounds(masterEndDate);
+        if (refEndDate && refEndDate > eDate) return false;
       }
 
       return true;
@@ -665,7 +688,7 @@ export function Referrals() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile) return;
+    if (!profile || isSubmittingRef.current) return;
 
     const requiredFields = [
       { id: 'toUserId', value: formData.toUserId, name: 'Member' },
@@ -695,6 +718,7 @@ export function Referrals() {
       }
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     setErrorMessage(null);
 
@@ -766,6 +790,10 @@ export function Referrals() {
         throw new Error("Master Admins cannot receive referrals.");
       }
 
+      if (idsMatch(sender_id, receiver_id)) {
+        throw new Error("You cannot send a referral to yourself.");
+      }
+
       const contact_name = formData.contactName ? formData.contactName.trim() : null;
       const contact_phone = normalizedPhone ? normalizedPhone.trim() : null;
       const business_requirement = formData.requirement ? formData.requirement.trim() : null;
@@ -773,6 +801,24 @@ export function Referrals() {
       if (!contact_name) throw new Error("Missing contact_name (Customer Name)");
       if (!contact_phone) throw new Error("Missing contact_phone (Mobile Number)");
       if (!business_requirement) throw new Error("Missing business_requirement (Requirement)");
+
+      // Duplicate referral prevention check
+      const { data: existingRefs } = await supabase
+        .from('referrals')
+        .select('id, sender_id, from_user_id, receiver_id, to_user_id, contact_name, customer_name, contact_phone, customer_mobile, business_requirement, requirement, status, notes')
+        .or(`sender_id.eq.${sender_id},from_user_id.eq.${sender_id}`);
+
+      const duplicate = findDuplicateReferral(existingRefs || [], {
+        senderId: String(sender_id),
+        receiverId: String(receiver_id),
+        contactName: contact_name,
+        contactPhone: contact_phone,
+        requirement: business_requirement,
+      });
+
+      if (duplicate) {
+        throw new Error('This exact referral has already been passed to this member.');
+      }
 
       // STEP 5 - Referral insert
       const newReferral = {
@@ -828,7 +874,9 @@ export function Referrals() {
       triggerSuccessToast("Referral submitted successfully.");
       setTimeout(() => setSuccessMessage(null), 4000);
 
+      invalidateDocsCache('referrals');
       await fetchReferrals();
+      window.dispatchEvent(new CustomEvent('referrals-updated'));
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
     } catch (error: any) {
       console.error("Referral submission error:", error);
@@ -837,6 +885,7 @@ export function Referrals() {
       showError(fullErrorMsg);
       scrollToError();
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -845,8 +894,8 @@ export function Referrals() {
     e.preventDefault();
     if (!profile || !selectedReferral || isSubmitting) return;
 
-    if (!thankYouData.businessValue) {
-      const msg = "Please enter the business value.";
+    if (!thankYouData.businessValue || Number(thankYouData.businessValue) <= 0) {
+      const msg = "Please enter a valid business value greater than 0.";
       setErrorMessage(msg);
       showError(msg);
       scrollToError();
@@ -947,6 +996,11 @@ export function Referrals() {
       setIsThankYouModalOpen(false);
       setThankYouData({ businessValue: '', notes: '' });
       setSelectedReferral(null);
+      invalidateDocsCache('thank_you_slips');
+      invalidateDocsCache('referrals');
+      window.dispatchEvent(new CustomEvent('slips-updated'));
+      window.dispatchEvent(new CustomEvent('referrals-updated'));
+      window.dispatchEvent(new CustomEvent('dashboard-refresh'));
       await fetchReferrals();
     } catch (error: any) {
       console.error("Error submitting thank you slip:", error);
@@ -997,6 +1051,9 @@ export function Referrals() {
       setIsNotConvertedModalOpen(false);
       setNotConvertedReason('');
       setSelectedReferral(null);
+      invalidateDocsCache('referrals');
+      window.dispatchEvent(new CustomEvent('referrals-updated'));
+      window.dispatchEvent(new CustomEvent('dashboard-refresh'));
       await fetchReferrals();
     } catch (error: any) {
       console.error("Error updating status:", error);
@@ -1032,6 +1089,9 @@ export function Referrals() {
         .eq('id', selectedReferral.id);
 
       if (updateErr) throw updateErr;
+      invalidateDocsCache('referrals');
+      window.dispatchEvent(new CustomEvent('referrals-updated'));
+      window.dispatchEvent(new CustomEvent('dashboard-refresh'));
 
       const referrerId = selectedReferral.sender_id || selectedReferral.fromUserId || selectedReferral.from_user_id;
       if (referrerId) {
@@ -1043,10 +1103,11 @@ export function Referrals() {
           message = `Congratulations! Your referral for ${selectedReferral.contactName || selectedReferral.contact_name || 'your client'} was converted to business.`;
           
           // Notify the recipient as well
-          if (profile.uid) {
+          const myId = profile.uid || profile.id;
+          if (myId) {
             try {
               await notificationService.sendNotification({
-                userId: profile.uid,
+                userId: myId,
                 type: 'REFERRAL',
                 title: 'Business Closed!',
                 message: `Congratulations! You successfully converted the referral for ${selectedReferral.contactName || selectedReferral.contact_name || 'your client'} into business.`,
@@ -1108,6 +1169,92 @@ export function Referrals() {
     }
   };
 
+  const buildReferralsExportPayload = (): ReportExportPayload => {
+    const dataRows = isMasterAdmin ? filteredMasterReferrals : referrals;
+    const activeFilters: { label: string; value: string }[] = [];
+
+    if (isMasterAdmin) {
+      if (masterStartDate) activeFilters.push({ label: 'Start Date', value: masterStartDate });
+      if (masterEndDate) activeFilters.push({ label: 'End Date', value: masterEndDate });
+      if (masterChapterFilter !== 'ALL') {
+        const chapName = chaptersList.find((c) => c.id === masterChapterFilter)?.name || masterChapterFilter;
+        activeFilters.push({ label: 'Chapter', value: chapName });
+      }
+      if (masterMemberFilter !== 'ALL') {
+        const memName = masterAdminMemberList.find((m) => String(m.id || m.uid) === String(masterMemberFilter))?.name || masterMemberFilter;
+        activeFilters.push({ label: 'Member', value: memName });
+      }
+      if (masterStatusFilter !== 'ALL') activeFilters.push({ label: 'Status', value: masterStatusFilter });
+    } else {
+      activeFilters.push({ label: 'Tab', value: filter === 'passed' ? 'Given Referrals' : 'Received Referrals' });
+    }
+
+    const convertedCount = dataRows.filter((r) => {
+      const s = String(r.status || '').toUpperCase();
+      return s === 'COMPLETED' || s === 'CONVERTED' || s === 'CONVERTED TO BUSINESS';
+    }).length;
+    const totalBusinessVal = dataRows.reduce((sum, r) => {
+      const slip = thankYouSlips.find((s) => String(s.referralId || s.referral_id) === String(r.id));
+      return sum + (slip ? resolveSlipAmount(slip, r) : 0);
+    }, 0);
+
+    return {
+      fileName: isMasterAdmin ? 'all_referral_report' : `my_referrals_${filter === 'passed' ? 'given' : 'received'}`,
+      title: isMasterAdmin
+        ? 'All Referral Report'
+        : `My Referrals (${filter === 'passed' ? 'Given' : 'Received'})`,
+      subtitle: isMasterAdmin
+        ? 'Organization-wide Referral Monitoring & Business Conversion Report'
+        : 'Member Business Referral History',
+      generatedBy: profile?.name || 'Member',
+      filters: activeFilters,
+      summary: [
+        { label: 'Total Referrals', value: dataRows.length },
+        { label: 'Converted', value: convertedCount },
+        { label: 'Business Value', value: `₹${totalBusinessVal.toLocaleString('en-IN')}` },
+      ],
+      sections: [
+        {
+          title: isMasterAdmin ? 'Referral Records' : filter === 'passed' ? 'Referrals Given' : 'Referrals Received',
+          columns: [
+            { header: 'Referral ID', key: 'id' },
+            { header: 'Date & Time', key: 'date' },
+            { header: 'Given By', key: 'sender' },
+            { header: 'Sender Category', key: 'senderCategory' },
+            { header: 'Sender Chapter', key: 'senderChapter' },
+            { header: 'Received By', key: 'receiver' },
+            { header: 'Receiver Category', key: 'receiverCategory' },
+            { header: 'Receiver Chapter', key: 'receiverChapter' },
+            { header: 'Client / Contact', key: 'contactName' },
+            { header: 'Contact Phone', key: 'contactPhone' },
+            { header: 'Business Requirement', key: 'requirement' },
+            { header: 'Status', key: 'status' },
+            { header: 'Business Value (INR)', key: 'businessValue', align: 'right' },
+          ],
+          rows: dataRows.map((ref) => {
+            const slip = thankYouSlips.find((s) => String(s.referralId || s.referral_id) === String(ref.id));
+            const val = slip ? resolveSlipAmount(slip, ref) : 0;
+            return {
+              id: String(ref.id || ''),
+              date: formatDateSafely(ref.createdAt) || 'N/A',
+              sender: ref.senderFullName || ref.senderName || 'Member',
+              senderCategory: (ref as any).senderCategory || 'Business Owner',
+              senderChapter: (ref as any).senderChapter || 'N/A',
+              receiver: ref.receiverFullName || ref.receiverName || 'Member',
+              receiverCategory: (ref as any).receiverCategory || 'Business Owner',
+              receiverChapter: (ref as any).receiverChapter || 'N/A',
+              contactName: ref.contactName || 'N/A',
+              contactPhone: ref.contactPhone || 'N/A',
+              requirement: ref.requirement || 'N/A',
+              status: (ref.status || 'Pending').replace(/_/g, ' '),
+              businessValue: val > 0 ? `₹${val.toLocaleString('en-IN')}` : '-',
+            };
+          }),
+        },
+      ],
+    };
+  };
+
   return (
     <div className={cn("space-y-6 mx-auto pb-24 px-4 sm:px-0 py-6 md:py-8", isMasterAdmin ? "max-w-6xl" : "max-w-2xl")}>
       {/* Header */}
@@ -1125,15 +1272,23 @@ export function Referrals() {
             </p>
           </div>
         </div>
-        {!isPending && !isMasterAdmin && (
-          <button
-            onClick={() => setIsModalOpen(true)}
-            className="flex items-center justify-center gap-2 h-11 px-5 bg-primary text-white rounded-[12px] text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10 hover:bg-primary/90 shrink-0"
-          >
-            <Plus size={14} />
-            <span>Pass Referral</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <ReportExportMenu
+            getPayload={buildReferralsExportPayload}
+            label="Export"
+            variant="dark"
+            size="sm"
+          />
+          {!isPending && !isMasterAdmin && (
+            <button
+              onClick={() => setIsModalOpen(true)}
+              className="flex items-center justify-center gap-2 h-11 px-5 bg-primary text-white rounded-[12px] text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10 hover:bg-primary/90 shrink-0"
+            >
+              <Plus size={14} />
+              <span>Pass Referral</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Feedback Messages */}
@@ -2089,22 +2244,22 @@ export function Referrals() {
               </div>
 
               {/* Status Specific Info */}
-              {(selectedReferral.status === 'Completed' || selectedReferral.status === 'COMPLETED') && (
+              {(selectedReferral.status === 'Completed' || selectedReferral.status === 'COMPLETED' || selectedReferral.status === 'CONVERTED' || selectedReferral.status === 'Converted to Business') && (
                 <div className="p-4 bg-emerald-950/20 rounded-[16px] border border-emerald-900/30">
                   <div className="flex items-center gap-2 mb-3">
                     <CheckCircle2 size={18} className="text-emerald-400" />
                     <p className="text-[10px] font-bold text-emerald-400 uppercase tracking-widest">Referral Converted</p>
                   </div>
-                  {thankYouSlips.find(s => s.referralId === selectedReferral.id) && (
+                  {thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id)) && (
                     <div className="space-y-2">
                       <div className="flex justify-between items-center">
                         <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-tight">Amount Generated</span>
-                        <span className="text-sm font-bold text-emerald-400">₹{thankYouSlips.find(s => s.referralId === selectedReferral.id)?.businessValue.toLocaleString()}</span>
+                        <span className="text-sm font-bold text-emerald-400">₹{thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id))?.businessValue.toLocaleString()}</span>
                       </div>
-                      {thankYouSlips.find(s => s.referralId === selectedReferral.id)?.notes && (
+                      {thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id))?.notes && (
                         <div>
                           <p className="text-[10px] font-bold text-emerald-400 uppercase tracking-tight mb-1">Thank You Note</p>
-                          <p className="text-xs font-medium text-emerald-400 italic">"{thankYouSlips.find(s => s.referralId === selectedReferral.id)?.notes}"</p>
+                          <p className="text-xs font-medium text-emerald-400 italic">"{thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id))?.notes}"</p>
                         </div>
                       )}
                     </div>
@@ -2124,7 +2279,7 @@ export function Referrals() {
             </div>
 
             {/* Actions for Received Tab */}
-            {filter === 'received' && selectedReferral.status !== 'Completed' && selectedReferral.status !== 'COMPLETED' && selectedReferral.status !== 'Rejected' && selectedReferral.status !== 'NOT_CONVERTED' && (
+            {filter === 'received' && !['Completed', 'COMPLETED', 'CONVERTED', 'Converted to Business', 'Rejected', 'REJECTED', 'NOT_CONVERTED'].includes(String(selectedReferral.status || '')) && (
               <div className="flex gap-3 pt-2">
                 <button
                   onClick={() => {

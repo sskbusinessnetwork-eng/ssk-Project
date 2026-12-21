@@ -16,13 +16,21 @@ import { databaseService } from '../services/databaseService';
 import { notificationService } from '../services/notificationService';
 import { supabase } from '../lib/supabaseClient';
 import { isValid, parseISO } from 'date-fns';
-import { safeFormat as format } from '../utils/dateUtils';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { parseMeetingDateParts } from '../utils/recurringMeetingUtils';
 import { PassReferralModal } from './modals/PassReferralModal';
 import { ScheduleOneToOneModal } from './modals/ScheduleOneToOneModal';
 import { InviteGuestModal } from './modals/InviteGuestModal';
 import { GiveTestimonialModal } from './modals/GiveTestimonialModal';
 import { SubmitThankYouSlipModal } from './modals/SubmitThankYouSlipModal';
+import { deduplicateSlips } from '../utils/deduplicateSlips';
+import {
+  buildCandidateIdSet,
+  computeBusinessSummary,
+  deduplicateReferrals,
+  getReferralParticipantIds,
+  resolveSlipAmount,
+} from '../utils/referralAnalytics';
 
 interface MemberCompanionViewProps {
   profile: UserProfile | null;
@@ -53,6 +61,7 @@ interface MemberCompanionViewProps {
   memberAttendance?: number;
   allSlips?: any[];
   allReferrals?: any[];
+  onOpenBusinessDetails?: (direction: 'all' | 'given' | 'received') => void;
 }
 
 export const MemberCompanionView = React.memo(function MemberCompanionView({
@@ -78,6 +87,7 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
   memberAttendance = 100,
   allSlips = [],
   allReferrals = [],
+  onOpenBusinessDetails,
 }: MemberCompanionViewProps) {
   const navigate = useNavigate();
   const { theme } = useTheme();
@@ -104,98 +114,74 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
     const now = new Date();
     const year = now.getFullYear();
     const month = now.getMonth();
-    
-    const userCandidateIds = [profile?.uid, profile?.id].filter(Boolean).map(String);
 
-    // Filter to only the user's data
-    const userSlips = allSlips.filter(s => {
-      const from = String(s.fromUserId || s.from_user_id || s.submitted_by || '');
-      const to = String(s.toUserId || s.to_user_id || '');
-      return userCandidateIds.includes(from) || userCandidateIds.includes(to);
-    });
-    const userRefs = allReferrals.filter(r => {
-      if (!isNormalReferral(r)) return false;
-      const from = String(r.fromUserId || r.from_user_id || r.sender_id || '');
-      const to = String(r.toUserId || r.to_user_id || r.receiver_id || '');
-      return userCandidateIds.includes(from) || userCandidateIds.includes(to);
-    });
+    const userCandidateSet = buildCandidateIdSet(profile);
+    const dedupedSlips = deduplicateSlips(allSlips || []);
+    const dedupedRefs = deduplicateReferrals(allReferrals || []);
 
-    // Business Analytics Calculations
-    let businessSent = 0;
-    let businessReceived = 0;
-    let thisMonthBusiness = 0;
-    let todayBusiness = 0;
-
-    const todayStr = now.toDateString();
     const referralById = new Map<string, any>();
-    for (let i = 0; i < allReferrals.length; i++) {
-      const r = allReferrals[i];
+    for (let i = 0; i < dedupedRefs.length; i++) {
+      const r = dedupedRefs[i];
       if (r && r.id != null) referralById.set(String(r.id), r);
     }
 
-    userSlips.forEach(s => {
-      const val = Number(s.businessValue || s.business_value || s.transactionValue) || 0;
-      const d = new Date(s.createdAt || s.date);
-      
-      const slipRefId = s.referralId || s.referral_id;
-      const ref = slipRefId ? referralById.get(String(slipRefId)) : undefined;
-      const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id || '');
-      const receiverId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id) : String(s.fromUserId || s.from_user_id || s.submitted_by || '');
-      
-      const userSentBusiness = userCandidateIds.includes(senderId);
-      const userReceivedBusiness = userCandidateIds.includes(receiverId);
-
-      if (userReceivedBusiness) businessReceived += val;
-      if (userSentBusiness) businessSent += val;
-      
-      const isThisMonth = d.getFullYear() === year && d.getMonth() === month;
-      if (isThisMonth && (userSentBusiness || userReceivedBusiness)) {
-        thisMonthBusiness += val;
-      }
-
-      if (d.toDateString() === todayStr && (userSentBusiness || userReceivedBusiness)) {
-        todayBusiness += val;
-      }
+    const userSlips = dedupedSlips.filter((s) => {
+      const from = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
+      const to = String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
+      return userCandidateSet.has(from) || userCandidateSet.has(to);
+    });
+    const userRefs = dedupedRefs.filter((r) => {
+      if (!isNormalReferral(r)) return false;
+      const { senderId, receiverId } = getReferralParticipantIds(r);
+      return userCandidateSet.has(senderId.toLowerCase()) || userCandidateSet.has(receiverId.toLowerCase());
     });
 
-    const businessGenerated = businessSent;
-    const totalBusiness = businessSent + businessReceived;
+    const summary = computeBusinessSummary({
+      slips: dedupedSlips,
+      referrals: dedupedRefs,
+      targetUserIds: userCandidateSet,
+      referenceNow: now,
+    });
 
     const userBusinessStats = {
-      businessSent,
-      businessGenerated,
-      businessReceived,
-      totalBusiness,
-      thisMonthBusiness,
-      todayBusiness
+      businessSent: summary.businessSentTotal,
+      businessGenerated: summary.businessGeneratedTotal,
+      businessReceived: summary.businessReceivedTotal,
+      totalBusiness: summary.totalBusiness,
+      thisMonthBusiness: summary.thisMonthBusiness,
+      todayBusiness: summary.todayBusiness,
     };
 
     // Filter to current month slips for the chart (ONLY user's)
     const monthlySlips = userSlips.filter(s => {
-      const d = new Date(s.createdAt || s.date);
-      return d.getFullYear() === year && d.getMonth() === month;
+      const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+      return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
     });
 
     // Filter to current month referrals for the chart (ONLY user's)
     const monthlyRefs = userRefs.filter(r => {
-      const d = new Date(r.createdAt || r.date);
-      return d.getFullYear() === year && d.getMonth() === month;
+      const d = parseSafeDate(r.createdAt || r.created_at || r.date);
+      return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
     });
 
     const targetDays = [1, 7, 14, 21, 28, 31];
     
     const revenueVals = targetDays.map(day => {
       const itemsUpToDay = monthlySlips.filter(s => {
-        const d = new Date(s.createdAt || s.date);
-        return d.getDate() <= day;
+        const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+        return d ? d.getDate() <= day : false;
       });
-      return itemsUpToDay.reduce((sum, s) => sum + (Number(s.businessValue) || 0), 0);
+      return itemsUpToDay.reduce((sum, s) => {
+        const refId = String(s.referralId || s.referral_id || '').trim();
+        const ref = refId ? referralById.get(refId) : undefined;
+        return sum + resolveSlipAmount(s, ref);
+      }, 0);
     });
 
     const referralVals = targetDays.map(day => {
       const itemsUpToDay = monthlyRefs.filter(r => {
-        const d = new Date(r.createdAt || r.date);
-        return d.getDate() <= day;
+        const d = parseSafeDate(r.createdAt || r.created_at || r.date);
+        return d ? d.getDate() <= day : false;
       });
       return itemsUpToDay.length;
     });
@@ -245,6 +231,7 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
     setSuccessMsg('');
 
     try {
+      const memberId = profile.uid || profile.id;
       const chapterId = (profile as any).chapterId || (profile as any).chapter_id;
       
       let chapterAdminId = null;
@@ -260,23 +247,42 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
         }
       }
 
-      // Insert into subscription_requests
       const endDate = profile.subscriptionEndDate || profile.subscriptionEnd;
-      
-      await supabase.from('subscription_requests').insert({
-        member_id: profile.uid,
-        chapter_id: chapterId,
-        chapter_admin_id: chapterAdminId,
-        current_subscription_end_date: endDate,
-        status: 'PENDING'
-      });
+      try {
+        await supabase.from('subscription_requests').insert({
+          member_id: memberId,
+          chapter_id: chapterId,
+          chapter_admin_id: chapterAdminId,
+          current_subscription_end_date: endDate,
+          status: 'PENDING'
+        });
+      } catch {}
 
-      // Update user flag as well for backward compatibility in UI
-      await databaseService.update('users', profile.uid, {
+      await databaseService.update('users', memberId, {
         renewalRequested: true,
         renewalRequestedAt: new Date().toISOString()
       });
 
+      try {
+        await notificationService.notifyMasterAdmins(
+          'UPGRADE_REQUEST',
+          `${profile.name || 'Member'} requested membership subscription renewal.`
+        );
+        if (chapterAdminId && chapterAdminId !== memberId) {
+          await notificationService.sendNotification({
+            userId: chapterAdminId,
+            type: 'UPGRADE_REQUEST',
+            title: 'Subscription Renewal Request',
+            message: `${profile.name || 'Member'} has requested a subscription renewal.`,
+            relatedUserId: memberId,
+            link: '/subscriptions'
+          });
+        }
+      } catch {}
+
+      if (refreshProfile) {
+        await refreshProfile().catch(() => {});
+      }
       setSuccessMsg('Request Sent');
     } catch (err: any) {
       console.error('Error submitting renewal request:', err);
@@ -613,7 +619,7 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
                       <IconComponent size={16} />
                     </div>
                     <span className="text-[10px] font-semibold text-[#6B7280]">
-                      {act.time ? format(new Date(act.time), 'MMM dd') : 'Just now'}
+                      {act.time ? format(act.time, 'MMM dd') : 'Just now'}
                     </span>
                   </div>
                   <div className="min-w-0">
@@ -757,37 +763,72 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
         </div>
 
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4 pt-4 border-t border-white/5 text-center md:text-left">
-          <div>
+          <button
+            type="button"
+            onClick={() => onOpenBusinessDetails?.('given')}
+            className={cn(
+              "text-center md:text-left rounded-lg p-1.5 -m-1.5 transition-colors",
+              onOpenBusinessDetails ? "cursor-pointer hover:bg-white/[0.04]" : "cursor-default"
+            )}
+          >
             <span className="text-[10px] font-bold text-[#9CA3AF] block mb-0.5">Business Sent</span>
             <div className="text-[15px] font-extrabold text-white leading-tight">
               {userBusinessStats.businessSent >= 100000 ? `₹${(userBusinessStats.businessSent / 100000).toFixed(2)}L` : `₹${Math.round(userBusinessStats.businessSent).toLocaleString('en-IN')}`}
             </div>
-          </div>
-          <div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenBusinessDetails?.('received')}
+            className={cn(
+              "text-center md:text-left rounded-lg p-1.5 -m-1.5 transition-colors",
+              onOpenBusinessDetails ? "cursor-pointer hover:bg-white/[0.04]" : "cursor-default"
+            )}
+          >
             <span className="text-[10px] font-bold text-[#9CA3AF] block mb-0.5">Business Received</span>
             <div className="text-[15px] font-extrabold text-white leading-tight">
               {userBusinessStats.businessReceived >= 100000 ? `₹${(userBusinessStats.businessReceived / 100000).toFixed(2)}L` : `₹${Math.round(userBusinessStats.businessReceived).toLocaleString('en-IN')}`}
             </div>
-          </div>
-          <div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenBusinessDetails?.('all')}
+            className={cn(
+              "text-center md:text-left rounded-lg p-1.5 -m-1.5 transition-colors",
+              onOpenBusinessDetails ? "cursor-pointer hover:bg-white/[0.04]" : "cursor-default"
+            )}
+          >
             <span className="text-[10px] font-bold text-[#9CA3AF] block mb-0.5">Total Business</span>
             <div className="text-[15px] font-extrabold text-white leading-tight">
               {userBusinessStats.totalBusiness >= 100000 ? `₹${(userBusinessStats.totalBusiness / 100000).toFixed(2)}L` : `₹${Math.round(userBusinessStats.totalBusiness).toLocaleString('en-IN')}`}
             </div>
-          </div>
-          <div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenBusinessDetails?.('all')}
+            className={cn(
+              "text-center md:text-left rounded-lg p-1.5 -m-1.5 transition-colors",
+              onOpenBusinessDetails ? "cursor-pointer hover:bg-white/[0.04]" : "cursor-default"
+            )}
+          >
             <span className="text-[10px] font-bold text-[#9CA3AF] block mb-0.5">This Month</span>
             <div className="text-[15px] font-extrabold text-white leading-tight">
               {userBusinessStats.thisMonthBusiness >= 100000 ? `₹${(userBusinessStats.thisMonthBusiness / 100000).toFixed(2)}L` : `₹${Math.round(userBusinessStats.thisMonthBusiness).toLocaleString('en-IN')}`}
             </div>
-          </div>
+          </button>
           {userBusinessStats.todayBusiness > 0 && (
-            <div>
+            <button
+              type="button"
+              onClick={() => onOpenBusinessDetails?.('all')}
+              className={cn(
+                "text-center md:text-left rounded-lg p-1.5 -m-1.5 transition-colors",
+                onOpenBusinessDetails ? "cursor-pointer hover:bg-white/[0.04]" : "cursor-default"
+              )}
+            >
               <span className="text-[10px] font-bold text-[#9CA3AF] block mb-0.5">Today's Business</span>
               <div className="text-[15px] font-extrabold text-white leading-tight">
                 {userBusinessStats.todayBusiness >= 100000 ? `₹${(userBusinessStats.todayBusiness / 100000).toFixed(2)}L` : `₹${Math.round(userBusinessStats.todayBusiness).toLocaleString('en-IN')}`}
               </div>
-            </div>
+            </button>
           )}
         </div>
       </motion.div>
@@ -810,13 +851,10 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
         const isAlreadyRequested = profile?.renewalRequested || false;
 
         const formatRenewBefore = (dateStr: string) => {
-          try {
-            const date = new Date(dateStr);
-            const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-            return `${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()}`;
-          } catch (e) {
-            return dateStr;
-          }
+          const d = parseSafeDate(dateStr);
+          if (!d) return dateStr;
+          const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+          return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
         };
 
         return (

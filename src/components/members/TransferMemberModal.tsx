@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Modal } from '../Modal';
 import { UserProfile } from '../../types';
 import { Building2, ArrowRight } from 'lucide-react';
@@ -24,7 +24,20 @@ export function TransferMemberModal({
   const [selectedChapterId, setSelectedChapterId] = useState<string>('');
   const [step, setStep] = useState<'selection' | 'confirmation'>('selection');
 
-  const selectedMember = members.find(m => (m.uid || m.id) === selectedMemberId);
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedMemberId(preSelectedMember?.uid || preSelectedMember?.id || '');
+      setSelectedChapterId('');
+      setStep('selection');
+    }
+  }, [isOpen, preSelectedMember]);
+
+  const activeMembers = useMemo(
+    () => members.filter((m: any) => !(m.deleted === true || m.deleted === 'true' || m.status === 'DELETED' || m.membershipStatus === 'DELETED')),
+    [members]
+  );
+
+  const selectedMember = activeMembers.find(m => (m.uid || m.id) === selectedMemberId) || members.find(m => (m.uid || m.id) === selectedMemberId);
   const targetChapter = chapters.find(c => c.id === selectedChapterId);
 
   const handleReset = () => {
@@ -51,7 +64,7 @@ export function TransferMemberModal({
                 className="w-full h-11 px-4 bg-[#0F172A] border border-white/10 rounded-lg text-white text-sm outline-none"
               >
                 <option value="">Select a member...</option>
-                {members.map(m => {
+                {activeMembers.map(m => {
                   const cat = m.category || (m as any).business_category || 'No Category';
                   return (
                     <option key={m.uid || m.id} value={m.uid || m.id}>

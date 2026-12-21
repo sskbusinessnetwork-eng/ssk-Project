@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {  collection, query, onSnapshot, getDocs, doc, getDoc  } from '../lib/database';
 import { db } from '../lib/database';
 import { Testimonial, UserProfile } from '../types';
@@ -6,12 +6,17 @@ import { isValid } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
 import { Star } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
+import { getCleanFullName } from '../utils/authUtils';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
 
 export function TestimonialReports() {
   const [testimonials, setTestimonials] = useState<Testimonial[]>([]);
   const [loading, setLoading] = useState(true);
   const [members, setMembers] = useState<Record<string, UserProfile>>({});
   const { profile } = useAuth();
+  const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
+  const userChapterId = String(profile?.chapter_id || (profile as any)?.chapterId || '').trim();
 
   useEffect(() => {
     // Fetch members for lookup
@@ -19,8 +24,14 @@ export function TestimonialReports() {
       const membersQuery = query(collection(db, 'users'));
       const snapshot = await getDocs(membersQuery);
       const membersMap: Record<string, UserProfile> = {};
-      snapshot.forEach(doc => {
-        membersMap[doc.id] = doc.data() as UserProfile;
+      snapshot.forEach(docSnap => {
+        const u = docSnap.data() as UserProfile;
+        if ((u as any).deleted === true || (u as any).deleted === 'true' || String((u as any).status || '').toUpperCase() === 'DELETED') {
+          return;
+        }
+        membersMap[docSnap.id] = u;
+        if (u.uid) membersMap[String(u.uid)] = u;
+        if ((u as any).id) membersMap[String((u as any).id)] = u;
       });
       setMembers(membersMap);
     };
@@ -29,9 +40,9 @@ export function TestimonialReports() {
 
     const testimonialsQuery = query(collection(db, 'testimonials'));
     const unsubscribe = onSnapshot(testimonialsQuery, (snapshot) => {
-      const ts = (snapshot?.docs || []).map(doc => ({
-        id: doc.id,
-        ...doc.data()
+      const ts = (snapshot?.docs || []).map(docSnap => ({
+        id: docSnap.id,
+        ...docSnap.data()
       } as Testimonial));
       setTestimonials(ts);
       setLoading(false);
@@ -40,15 +51,79 @@ export function TestimonialReports() {
     return () => unsubscribe();
   }, []);
 
+  const scopedTestimonials = useMemo(() => {
+    if (isMasterAdmin || !userChapterId) return testimonials;
+    return testimonials.filter((t: any) => {
+      const tChap = String(t.chapter_id || t.chapterId || '').trim();
+      if (tChap) return tChap === userChapterId;
+      const authId = String(t.authorMemberId || t.author_id || '');
+      const recId = String(t.receiverMemberId || t.receiver_id || '');
+      return String(members[authId]?.chapter_id || '') === userChapterId ||
+        String(members[recId]?.chapter_id || '') === userChapterId;
+    });
+  }, [testimonials, isMasterAdmin, userChapterId, members]);
+
   if (loading) {
     return <div className="p-8 text-center text-neutral-500">Loading reports...</div>;
   }
 
+  const buildTestimonialsExportPayload = (): ReportExportPayload => ({
+    title: 'Testimonials Report',
+    subtitle: isMasterAdmin ? 'All Chapters Testimonials' : 'Chapter Testimonials Summary',
+    fileName: 'testimonials_report',
+    generatedBy: profile?.name || 'Admin',
+    orientation: 'landscape',
+    summary: [{ label: 'Total Testimonials', value: scopedTestimonials.length }],
+    sections: [
+      {
+        title: 'Testimonials',
+        columns: [
+          { key: 'id', header: 'Testimonial ID' },
+          { key: 'date', header: 'Date' },
+          { key: 'givenBy', header: 'Given By' },
+          { key: 'receivedBy', header: 'Received By' },
+          { key: 'chapter', header: 'Chapter' },
+          { key: 'rating', header: 'Rating', align: 'center' },
+          { key: 'status', header: 'Status', align: 'center' },
+          { key: 'testimonial', header: 'Testimonial' },
+        ],
+        rows: scopedTestimonials.map((t: any) => {
+          const authId = String(t.authorMemberId || t.author_id || t.sender_id || '');
+          const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || '');
+          const author = getCleanFullName(members[authId]?.name) || 'Unknown';
+          const receiver = getCleanFullName(members[recId]?.name) || 'Unknown';
+          const chapter = members[recId]?.chapterName || members[authId]?.chapterName || 'N/A';
+          return {
+            id: t.id || '',
+            date: format(t.createdAt || t.created_at, 'dd MMM yyyy'),
+            givenBy: author,
+            receivedBy: receiver,
+            chapter,
+            rating: Number(t.rating || 5),
+            status: t.status || 'PENDING',
+            testimonial: t.testimonial || '',
+          };
+        }),
+        emptyMessage: 'No testimonials found.',
+      },
+    ],
+  });
+
   return (
     <div className="space-y-6">
       <div className="bg-white p-6 rounded-[24px] shadow-sm border border-neutral-200">
-        <h2 className="text-xl font-bold text-neutral-900 mb-2">Testimonials Report</h2>
-        <p className="text-sm text-neutral-500 mb-6">Read-only view of all testimonials across chapters.</p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+          <div>
+            <h2 className="text-xl font-bold text-neutral-900 mb-1">Testimonials Report</h2>
+            <p className="text-sm text-neutral-500">Read-only view of all testimonials across chapters.</p>
+          </div>
+          <ReportExportMenu
+            getPayload={buildTestimonialsExportPayload}
+            variant="light"
+            label="Export Report"
+            size="md"
+          />
+        </div>
         
         <div className="overflow-x-auto custom-scrollbar">
           <table className="w-full text-left border-collapse min-w-[1000px]">
@@ -65,16 +140,18 @@ export function TestimonialReports() {
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-200">
-              {testimonials.map(t => {
-                const author = members[t.authorMemberId]?.name || 'Unknown';
-                const receiver = members[t.receiverMemberId]?.name || 'Unknown';
-                const chapter = members[t.receiverMemberId]?.chapterName || 'N/A';
+              {scopedTestimonials.map((t: any) => {
+                const authId = String(t.authorMemberId || t.author_id || t.sender_id || '');
+                const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || '');
+                const author = getCleanFullName(members[authId]?.name) || 'Unknown';
+                const receiver = getCleanFullName(members[recId]?.name) || 'Unknown';
+                const chapter = members[recId]?.chapterName || members[authId]?.chapterName || 'N/A';
                 
                 return (
                   <tr key={t.id} className="hover:bg-neutral-50/50 transition-colors">
                     <td className="p-4 text-xs font-mono text-neutral-500 truncate max-w-[100px]">{t.id}</td>
                     <td className="p-4 text-sm text-neutral-900 whitespace-nowrap">
-                      {format(t.createdAt, 'dd MMM yyyy')}
+                      {format(t.createdAt || t.created_at, 'dd MMM yyyy')}
                     </td>
                     <td className="p-4 text-sm font-medium text-neutral-900">{author}</td>
                     <td className="p-4 text-sm font-medium text-neutral-900">{receiver}</td>
@@ -100,7 +177,7 @@ export function TestimonialReports() {
                   </tr>
                 );
               })}
-              {testimonials.length === 0 && (
+              {scopedTestimonials.length === 0 && (
                 <tr>
                   <td colSpan={8} className="p-8 text-center text-neutral-500">
                     No testimonials found.

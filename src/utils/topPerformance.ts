@@ -2,6 +2,7 @@ import { databaseService } from '../services/databaseService';
 import { supabase } from '../lib/supabaseClient';
 import { UserProfile } from '../types';
 import { calculateMemberGrowthScoreData } from './growthScore';
+import { isExcludedAdminMember, assignCompetitionRanks } from './adminExclusion';
 
 export interface TopPerformanceSettings {
   showOnLandingPage: boolean;
@@ -161,18 +162,20 @@ export async function fetchTopPerformingMembers(customSettings?: TopPerformanceS
     return [];
   }
 
-  const [users, referrals, oneToOnes, meetings, guestInvitations] = await Promise.all([
+  const [users, referrals, oneToOnes, meetings, guestInvitations, allSlips, testimonials] = await Promise.all([
     databaseService.list<UserProfile>('users'),
     databaseService.list<any>('referrals'),
     databaseService.list<any>('one_to_one_meetings'),
     databaseService.list<any>('meetings'),
     databaseService.list<any>('guest_invitations'),
+    databaseService.list<any>('thank_you_slips'),
+    databaseService.list<any>('testimonials'),
   ]);
 
   const eligibleUsers = users.filter((u: any) => {
     if (!u) return false;
-    const role = (u.role || u.position || '').toUpperCase();
-    if (role === 'MASTER_ADMIN') return false;
+    if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED') return false;
+    if (isExcludedAdminMember(u)) return false;
     const name = u.name || `${u.firstName || ''} ${u.lastName || ''}`.trim();
     if (!name || name.toLowerCase() === 'admin' || name.toLowerCase() === 'master admin') return false;
     return true;
@@ -193,6 +196,8 @@ export async function fetchTopPerformingMembers(customSettings?: TopPerformanceS
       oneToOnes,
       meetings,
       guestInvitations,
+      allSlips,
+      testimonials,
     });
 
     const displayName = member.name || `${member.firstName || ''} ${member.lastName || ''}`.trim() || 'Member';
@@ -219,9 +224,14 @@ export async function fetchTopPerformingMembers(customSettings?: TopPerformanceS
     return a.name.localeCompare(b.name);
   });
 
-  const top10 = scored.slice(0, 10).map((item, index) => ({
+  const rankedAll = assignCompetitionRanks(
+    scored,
+    (item) => `${item.growthScore}:${item.totalEarned}`
+  );
+
+  const top10 = rankedAll.slice(0, 10).map((item) => ({
     uid: item.uid,
-    rank: index + 1,
+    rank: item.rank,
     name: item.name,
     profilePhoto: item.profilePhoto,
     businessName: item.businessName,

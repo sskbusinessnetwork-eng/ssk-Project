@@ -17,6 +17,7 @@ import {
 } from '../OfflineReferralMemberSelect';
 import { getCleanFullName, getDisplayPosition } from '../../utils/authUtils';
 import { getDirectorySnapshot, withTimeout } from '../../utils/directoryCache';
+import { isExcludedAdminMember } from '../../utils/adminExclusion';
 
 interface GiveTestimonialModalProps {
   isOpen: boolean;
@@ -75,10 +76,12 @@ export function GiveTestimonialModal({
       if (isMountedRef.current && usersData) {
         const mapped = usersData
           .filter((u: any) => {
+            if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED' || String(u.membership_status || u.membershipStatus || '').toUpperCase() === 'DELETED') {
+              return false;
+            }
             const uId = u.id || u.uid;
             const isCurrentUser = String(uId).trim().toLowerCase() === String(currentUserId).trim().toLowerCase();
-            const isMaster = u.role === 'MASTER_ADMIN';
-            return !isCurrentUser && !isMaster;
+            return !isCurrentUser && !isExcludedAdminMember(u, snapshot.chapters);
           })
           .map((u: any) => {
             const rawPhoto = u.profile_photo || u.photo_url || u.photoURL || '';
@@ -206,21 +209,11 @@ export function GiveTestimonialModal({
         updatedAt: new Date().toISOString()
       };
 
-      const { error: insertErr } = await withTimeout<any>(
-        supabase
-          .from('testimonials')
-          .insert([testimonialPayload]),
+      await withTimeout<any>(
+        databaseService.create('testimonials', testimonialPayload),
         12_000,
         'Submitting testimonial'
       );
-
-      if (insertErr) {
-        try {
-          await databaseService.create('testimonials', testimonialPayload);
-        } catch (dbErr: any) {
-          throw insertErr;
-        }
-      }
 
       // Send notification
       try {

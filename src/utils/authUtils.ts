@@ -101,7 +101,7 @@ export const ensureUserChapterId = async (userRecord: any): Promise<any> => {
       const { data: chapter } = await supabase
         .from('chapters')
         .select('id')
-        .or(`president.eq.${userId},vice_president.eq.${userId},treasurer.eq.${userId},chapter_admin.eq.${userId}`)
+        .or(`president_id.eq.${userId},vice_president_id.eq.${userId},treasurer_id.eq.${userId},chapter_admin_id.eq.${userId}`)
         .limit(1);
       if (chapter && chapter.length > 0) {
         assignedChapterId = chapter[0].id;

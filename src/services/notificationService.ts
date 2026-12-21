@@ -2,7 +2,9 @@ import { databaseService } from './databaseService';
 import type { UserRole, Notification } from '../types';
 import { where, doc, updateDoc, deleteDoc, db } from '../lib/database';
 import { supabase } from '../lib/supabaseClient';
-import { parseDateToYYYYMMDD } from '../utils/memberStatus';
+import { parseDateToYYYYMMDD, getTodayISTYMD, diffDaysBetweenYMD } from '../utils/memberStatus';
+import { getISTDateString } from '../utils/growthScore';
+import { getMeetingTimestampInIST } from '../utils/recurringMeetingUtils';
 import { SSK_OFFICIAL_LOGO } from '../constants/brand';
 import { fetchWithTimeout, withTimeout } from '../utils/directoryCache';
 
@@ -769,7 +771,7 @@ export const notificationService = {
     if (!userId) return [];
 
     const items: TaskChecklistItem[] = [];
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getTodayISTYMD();
 
     try {
       const uidStr = String(userId).trim();
@@ -792,9 +794,9 @@ export const notificationService = {
             ? supabase.from('chapters').select('id, chapter_name, next_meeting_date, meeting_date, meeting_venue').eq('id', userProfile.chapter_id)
             : Promise.resolve({ data: null }),
           supabase
-            .from('guest_registrations')
-            .select('admin_id, user_id, meeting_date')
-            .or(`admin_id.eq.${uidStr},user_id.eq.${uidStr}`)
+            .from('guest_invitations')
+            .select('invited_by, invited_by_user_id, created_by, meeting_date')
+            .or(`invited_by.eq.${uidStr},invited_by_user_id.eq.${uidStr},created_by.eq.${uidStr}`)
         ]),
         10_000,
         'Task checklist query'
@@ -860,7 +862,7 @@ export const notificationService = {
         // 4. Referral Received Today
         const refsReceivedToday = rawReferrals.filter(r => {
           const isReceiver = String(r.to_user_id || r.receiver_id) === String(userId);
-          const rDate = (r.created_at || '').split('T')[0];
+          const rDate = r.created_at ? getISTDateString(r.created_at) : '';
           return isReceiver && rDate === todayStr;
         });
 
@@ -892,20 +894,17 @@ export const notificationService = {
       }
 
       // 6. Subscription Renewal Check
-      const { endDate, endDateStr } = getSubscriptionDates(userProfile);
-      if (endDate) {
-        const diffMs = endDate.getTime() - new Date().getTime();
-        const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-        if (diffDays <= 30) {
-          items.push({
-            id: 'task-subscription-renewal',
-            title: diffDays <= 0 ? `Subscription Expired!` : `Subscription Renewal (${diffDays} days left)`,
-            type: 'subscription',
-            link: '/subscriptions',
-            statusText: diffDays <= 0 ? 'Your subscription has expired. Please renew now.' : `Expiring on ${endDateStr}`,
-            urgent: diffDays <= 7
-          });
-        }
+      const { endDateStr } = getSubscriptionDates(userProfile);
+      const diffDays = endDateStr ? diffDaysBetweenYMD(todayStr, endDateStr) : null;
+      if (diffDays !== null && diffDays <= 30) {
+        items.push({
+          id: 'task-subscription-renewal',
+          title: diffDays < 0 ? `Subscription Expired!` : diffDays === 0 ? `Subscription Expires Today!` : `Subscription Renewal (${diffDays} days left)`,
+          type: 'subscription',
+          link: '/subscriptions',
+          statusText: diffDays < 0 ? 'Your subscription has expired. Please renew now.' : `Expiring on ${endDateStr}`,
+          urgent: diffDays <= 7
+        });
       }
 
       // 7. Complete Profile Check
@@ -928,9 +927,10 @@ export const notificationService = {
       // 8. Pending Guest Meetings / Invitations Today
       if (rawGuests) {
         const guestsToday = (rawGuests as any[]).filter(g => {
-          const isHost = String(g.admin_id) === String(userId) || String(g.user_id) === String(userId);
+          const hostId = String(g.invited_by_user_id || g.invited_by || g.created_by || g.admin_id || g.user_id || '');
           const gDate = g.meeting_date || g.meetingDate;
-          return isHost && gDate === todayStr;
+          const gYmd = gDate ? parseDateToYYYYMMDD(gDate).ymd || getISTDateString(gDate) : '';
+          return hostId === uidStr && gYmd === todayStr;
         });
 
         if (guestsToday.length > 0) {
@@ -966,7 +966,7 @@ export const notificationService = {
     (this as any)._activeReminderRuns.add(userId);
 
     const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+    const todayStr = getTodayISTYMD(now);
 
     try {
       // 1. Daily Task Reminder at 8:00 AM (or once daily)
@@ -1004,12 +1004,10 @@ export const notificationService = {
           const timeVal = m.time || m.scheduled_time || '10:00:00';
           if (!dateVal) continue;
 
-          let meetingDateTime = new Date(`${dateVal}T${timeVal}`);
-          if (isNaN(meetingDateTime.getTime())) {
-            meetingDateTime = new Date(dateVal);
-          }
+          const meetingTs = getMeetingTimestampInIST(dateVal, timeVal) || (parseDateToYYYYMMDD(dateVal).date?.getTime() ?? 0);
+          if (!meetingTs) continue;
 
-          const diffMs = meetingDateTime.getTime() - now.getTime();
+          const diffMs = meetingTs - now.getTime();
           const diffMinutes = Math.floor(diffMs / (1000 * 60));
 
           // 1 Day Before (between 23 and 25 hours)
@@ -1079,11 +1077,9 @@ export const notificationService = {
       }
 
       // 3. Subscription Expire Warning
-      const { endDate } = getSubscriptionDates(userProfile);
-      if (endDate) {
-        const diffMs = endDate.getTime() - now.getTime();
-        const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-
+      const { endDateStr: subEndStr } = getSubscriptionDates(userProfile);
+      const diffDays = subEndStr ? diffDaysBetweenYMD(todayStr, subEndStr) : null;
+      if (diffDays !== null) {
         if ([30, 15, 7, 3, 1, 0].includes(diffDays)) {
           const key = `notif_sub_remind_${diffDays}d_${userId}_${todayStr}`;
           if (!localStorage.getItem(key)) {

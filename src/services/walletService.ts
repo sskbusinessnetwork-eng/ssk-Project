@@ -3,6 +3,11 @@ import { WalletPaymentType, WalletSummary, WalletTransaction, WalletTransactionT
 import { canManageWallet, getCleanFullName, getDisplayPosition } from '../utils/authUtils';
 import { fetchWithTimeout } from '../utils/directoryCache';
 
+function getWalletISTDateYMD(input: Date = new Date()): string {
+  const ist = new Date(input.getTime() + 19_800_000);
+  return ist.toISOString().split('T')[0];
+}
+
 function normalizeTransaction(raw: any, fallbackMemberId: string): WalletTransaction | null {
   if (!raw || typeof raw !== 'object') return null;
   const amount = Number(raw.amount);
@@ -15,7 +20,7 @@ function normalizeTransaction(raw: any, fallbackMemberId: string): WalletTransac
   const paymentType: WalletPaymentType =
     rawPay === 'CASH' ? 'CASH' : rawPay === 'WALLET' ? 'WALLET' : 'UPI';
 
-  const dateStr = raw.date || (raw.createdAt ? String(raw.createdAt).split('T')[0] : new Date().toISOString().split('T')[0]);
+  const dateStr = raw.date || (raw.createdAt ? String(raw.createdAt).split('T')[0] : getWalletISTDateYMD());
   const createdAtStr = raw.createdAt || raw.created_at || new Date().toISOString();
   const meetingIdVal = raw.meetingId || raw.meeting_id ? String(raw.meetingId || raw.meeting_id) : undefined;
   const isMeetingTx = Boolean(meetingIdVal || rawPay === 'WALLET' || String(raw.description || '').toLowerCase().includes('meeting'));
@@ -132,7 +137,9 @@ export function calculateWalletSummary(memberId: string, rawTransactions: Wallet
     }
   }
 
-  const availableBalance = Math.max(0, totalCredits - totalDebits);
+  totalCredits = Math.round(totalCredits * 100) / 100;
+  totalDebits = Math.round(totalDebits * 100) / 100;
+  const availableBalance = Math.max(0, Math.round((totalCredits - totalDebits) * 100) / 100);
   const depositHistory = transactions.filter(t => t.type === 'CREDIT');
 
   return {
@@ -479,11 +486,11 @@ export const walletService = {
           type: 'DEBIT',
           amount: requiredAmount,
           paymentType: 'WALLET',
-          date: meetingDate || new Date().toISOString().split('T')[0],
+          date: meetingDate || getWalletISTDateYMD(),
           reason: 'Meeting Contribution',
           description: params.meetingTitle ? `${params.meetingTitle}` : '',
           meetingId: cleanMeetingId,
-          meetingDate: meetingDate || new Date().toISOString().split('T')[0],
+          meetingDate: meetingDate || getWalletISTDateYMD(),
           createdBy: callerId,
           createdByName: callerName,
           createdByRole: callerRole,

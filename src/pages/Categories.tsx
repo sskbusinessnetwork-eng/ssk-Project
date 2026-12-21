@@ -6,6 +6,8 @@ import { Category } from '../types';
 import { Modal } from '../components/Modal';
 import { supabase } from '../lib/supabaseClient';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
+import { invalidateDocsCache } from '../lib/database';
+import { invalidateDirectoryCache } from '../utils/directoryCache';
 
 export function Categories() {
   const [categories, setCategories] = useState<Category[]>([]);
@@ -51,13 +53,16 @@ export function Categories() {
     return () => unsubscribeUsers();
   }, []);
 
-  // Compute Total Members assigned to each Category name
+  // Compute Total Members assigned to each Category name (case-insensitive, excluding deleted users)
   const categoryMemberCounts = React.useMemo(() => {
     const counts: Record<string, number> = {};
     users.forEach(user => {
+      if (user?.deleted === true || user?.deleted === 'true' || user?.status === 'DELETED' || user?.membershipStatus === 'DELETED') {
+        return;
+      }
       if (user.category) {
-        const catName = user.category.trim();
-        counts[catName] = (counts[catName] || 0) + 1;
+        const catKey = String(user.category).trim().toLowerCase();
+        counts[catKey] = (counts[catKey] || 0) + 1;
       }
     });
     return counts;
@@ -110,7 +115,7 @@ export function Categories() {
           const { error: updateErr } = await supabase
             .from('users')
             .update({ category: cleanName })
-            .eq('category', oldName);
+            .ilike('category', oldName);
 
           if (updateErr) {
             console.error("Failed to propagate category rename to members:", updateErr);
@@ -118,15 +123,22 @@ export function Categories() {
 
           // Also update any members whose category was stored in packed profile_photo metadata
           const affectedUsers = users.filter(
-            (u: any) => String(u.category || '').trim().toLowerCase() === oldName.toLowerCase()
+            (u: any) =>
+              !(u?.deleted === true || u?.deleted === 'true' || u?.status === 'DELETED') &&
+              String(u.category || '').trim().toLowerCase() === oldName.toLowerCase()
           );
           await Promise.all(
             affectedUsers.map((u: any) =>
               databaseService.update('users', u.uid || u.id, { category: cleanName }).catch(() => null)
             )
           );
+          invalidateDocsCache('users');
         }
 
+        invalidateDocsCache('categories');
+        invalidateDirectoryCache();
+        await fetchCategories();
+        window.dispatchEvent(new Event('dashboard-refresh'));
         setSuccess('Category updated successfully and propagated to members!');
         triggerSuccessToast('Category updated successfully and propagated to members!');
       } else {
@@ -136,6 +148,10 @@ export function Categories() {
           createdAt: nowStr,
           updatedAt: nowStr
         });
+        invalidateDocsCache('categories');
+        invalidateDirectoryCache();
+        await fetchCategories();
+        window.dispatchEvent(new Event('dashboard-refresh'));
         setSuccess('Category created successfully!');
         triggerSuccessToast('Category created successfully!');
       }
@@ -157,7 +173,7 @@ export function Categories() {
 
   const handleDelete = async (cat: Category) => {
     // "Prevent deleting a category that is assigned to one or more members."
-    const assignedCount = categoryMemberCounts[cat.name.trim()] || 0;
+    const assignedCount = categoryMemberCounts[cat.name.trim().toLowerCase()] || 0;
     if (assignedCount > 0) {
       const msg = `Cannot delete category "${cat.name}" because it is currently assigned to ${assignedCount} member(s). Please reassign or remove these members first.`;
       showError(msg);
@@ -174,6 +190,8 @@ export function Categories() {
 
       if (deleteError) throw deleteError;
 
+      invalidateDocsCache('categories');
+      invalidateDirectoryCache();
       setSuccess('Category deleted successfully.');
       triggerSuccessToast('Category deleted successfully.');
       await fetchCategories();
@@ -248,7 +266,7 @@ export function Categories() {
               {filteredCategories.length > 0 ? (
                 filteredCategories.map((cat) => {
                   const status = (cat as any).status || 'Active';
-                  const count = categoryMemberCounts[cat.name.trim()] || 0;
+                  const count = categoryMemberCounts[cat.name.trim().toLowerCase()] || 0;
                   const createdDate = (cat as any).createdAt 
                     ? new Date((cat as any).createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
                     : 'System Default';

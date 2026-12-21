@@ -1,16 +1,19 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { databaseService } from '../services/databaseService';
+import { where, invalidateDocsCache } from '../lib/database';
 import { supabase } from '../lib/supabaseClient';
 import { Search, Filter, Shield, Calendar, CreditCard, ChevronDown, Check, X, Building, AlertTriangle, PhoneCall } from 'lucide-react';
 import { UserProfile, Chapter } from '../types';
-import { differenceInDays, addYears, isValid } from 'date-fns';
-import { safeFormat as format } from '../utils/dateUtils';
+import { addYears, isValid } from 'date-fns';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { Modal } from '../components/Modal';
 import { notificationService } from '../services/notificationService';
-import { isMemberActive, getSubscriptionStatus, getSubscriptionDates } from '../utils/memberStatus';
+import { isMemberActive, getSubscriptionStatus, getSubscriptionDates, getTodayISTYMD, diffDaysBetweenYMD } from '../utils/memberStatus';
 import { subscriptionService } from '../services/subscriptionService';
 import { showError, showSuccess, scrollToError } from '../services/toastService';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
 
 const formatDateForStorage = (dateStr: string) => {
   if (!dateStr) return '';
@@ -110,11 +113,11 @@ export function ManageSubscriptions() {
 
     // Listen to changes
     let constraints: any[] = [];
-    if (profile.role !== 'MASTER_ADMIN') {
-      constraints = [{ type: 'where', field: 'chapter_id', operator: '==', value: profile.chapter_id }];
+    if (profile.role !== 'MASTER_ADMIN' && profile.chapter_id) {
+      constraints = [where('chapter_id', '==', profile.chapter_id)];
     }
-    const unsubUsers = databaseService.subscribe<UserProfile>('users', constraints as any, (data) => {
-      setUsers(data);
+    const unsubUsers = databaseService.subscribe<UserProfile>('users', constraints, () => {
+      fetchUsersAndSubscriptions();
     });
 
     return () => {
@@ -130,19 +133,21 @@ export function ManageSubscriptions() {
     let renewedThisMonth = 0;
     let inactive = 0;
 
-    const now = new Date();
-    const currentMonth = now.getMonth();
-    const currentYear = now.getFullYear();
+    const todayYMD = getTodayISTYMD();
+    const [curYearStr, curMonthStr] = todayYMD.split('-');
+    const currentYear = Number(curYearStr);
+    const currentMonth = Number(curMonthStr) - 1;
 
     users.forEach(u => {
       if (u.role === 'MASTER_ADMIN') return;
+      if (u.deleted === true || (u.deleted as any) === 'true' || u.status === 'DELETED' || u.membershipStatus === 'DELETED') return;
 
       if (isMemberActive(u)) {
         active++;
-        const { endDate } = getSubscriptionDates(u);
-        if (endDate) {
-          const daysLeft = differenceInDays(endDate, now);
-          if (daysLeft >= 0 && daysLeft <= 30) {
+        const { endDateStr } = getSubscriptionDates(u);
+        if (endDateStr) {
+          const daysLeft = diffDaysBetweenYMD(todayYMD, endDateStr);
+          if (daysLeft !== null && daysLeft >= 0 && daysLeft <= 30) {
             expiringSoon++;
           }
         }
@@ -152,8 +157,8 @@ export function ManageSubscriptions() {
       }
 
       if (u.renewedAt || (u as any).renewed_at) {
-        const renewedDate = new Date(u.renewedAt || (u as any).renewed_at);
-        if (renewedDate.getMonth() === currentMonth && renewedDate.getFullYear() === currentYear) {
+        const renewedDate = parseSafeDate(u.renewedAt || (u as any).renewed_at);
+        if (renewedDate && renewedDate.getMonth() === currentMonth && renewedDate.getFullYear() === currentYear) {
           renewedThisMonth++;
         }
       }
@@ -164,8 +169,10 @@ export function ManageSubscriptions() {
 
 
   const filteredUsers = useMemo(() => {
+    const todayYMD = getTodayISTYMD();
     return users.filter(u => {
       if (u.role === 'MASTER_ADMIN') return false;
+      if (u.deleted === true || (u.deleted as any) === 'true' || u.status === 'DELETED' || u.membershipStatus === 'DELETED') return false;
       
       const matchesSearch = u.name?.toLowerCase().includes(search.toLowerCase()) || 
                             u.phone?.includes(search) || 
@@ -179,8 +186,8 @@ export function ManageSubscriptions() {
       if (subStatus === 'Active') {
         const { endDateStr } = getSubscriptionDates(u);
         if (endDateStr) {
-          const daysLeft = differenceInDays(new Date(endDateStr), new Date());
-          if (daysLeft >= 0 && daysLeft <= 30) {
+          const daysLeft = diffDaysBetweenYMD(todayYMD, endDateStr);
+          if (daysLeft !== null && daysLeft >= 0 && daysLeft <= 30) {
             computedStatus = 'Expiring Soon';
           } else {
             computedStatus = 'Active';
@@ -292,6 +299,9 @@ export function ManageSubscriptions() {
         console.warn("Notification error:", notifErr);
       }
       
+      invalidateDocsCache('users');
+      window.dispatchEvent(new Event('members-refresh'));
+      window.dispatchEvent(new Event('dashboard-refresh'));
       setEditModalOpen(false);
       setSelectedUser(null);
       showSuccess('Subscription details updated successfully.');
@@ -312,7 +322,94 @@ export function ManageSubscriptions() {
 
   return (
     <div className="max-w-7xl mx-auto p-4 md:p-8">
-      <h1 className="text-2xl font-bold text-white mb-6">Manage Subscriptions</h1>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+        <h1 className="text-2xl font-bold text-white">Manage Subscriptions</h1>
+        <ReportExportMenu
+          label="Export Subscriptions"
+          variant="dark"
+          size="sm"
+          getPayload={(): ReportExportPayload => {
+            const todayYMD = getTodayISTYMD();
+            const activeFilters: { label: string; value: string }[] = [];
+            if (search.trim()) activeFilters.push({ label: 'Search', value: search.trim() });
+            if (chapterFilter) {
+              const chapName = chapters.find((c) => c.id === chapterFilter)?.chapter_name || chapterFilter;
+              activeFilters.push({ label: 'Chapter', value: chapName });
+            }
+            if (positionFilter) activeFilters.push({ label: 'Position', value: positionFilter });
+            if (statusFilter) activeFilters.push({ label: 'Status', value: statusFilter });
+
+            return {
+              fileName: 'subscriptions_report',
+              title: 'Membership Subscriptions Report',
+              subtitle: 'Member Subscription Status, Validity & Renewals',
+              generatedBy: profile?.name || 'Admin',
+              filters: activeFilters,
+              summary: [
+                { label: 'Active', value: stats.active },
+                { label: 'Expired', value: stats.expired },
+                { label: 'Expiring Soon', value: stats.expiringSoon },
+                { label: 'Renewed This Month', value: stats.renewedThisMonth },
+                { label: 'Exported Records', value: filteredUsers.length },
+              ],
+              sections: [
+                {
+                  title: 'Member Subscriptions',
+                  columns: [
+                    { header: 'Member Name', key: 'name' },
+                    { header: 'Email', key: 'email' },
+                    { header: 'Phone', key: 'phone' },
+                    { header: 'Chapter', key: 'chapter' },
+                    { header: 'Position', key: 'position' },
+                    { header: 'Start Date', key: 'startDate' },
+                    { header: 'End Date', key: 'endDate' },
+                    { header: 'Days Remaining', key: 'daysLeft' },
+                    { header: 'Status', key: 'status' },
+                    { header: 'Default Password', key: 'defaultPwd' },
+                    { header: 'Last Renewal', key: 'lastRenewal' },
+                  ],
+                  rows: filteredUsers.map((user) => {
+                    const { startDate, endDate, endDateStr } = getSubscriptionDates(user);
+                    const daysLeft = endDateStr ? diffDaysBetweenYMD(todayYMD, endDateStr) : null;
+                    const subStatus = getSubscriptionStatus(user);
+                    const statusLabel =
+                      subStatus === 'Active'
+                        ? daysLeft !== null && daysLeft <= 30
+                          ? 'Expiring Soon'
+                          : 'Active'
+                        : subStatus === 'Pending'
+                        ? 'Pending'
+                        : 'Expired';
+                    const userChapterId = String(user.chapter_id || (user as any).chapterId || '').trim();
+                    const chap = chapters.find((c) => c.id === userChapterId);
+                    return {
+                      name: user.name || 'Member',
+                      email: user.email || '-',
+                      phone: user.phone || '-',
+                      chapter: user.chapterName || chap?.chapter_name || 'N/A',
+                      position: user.position?.replace('_', ' ') || user.role || 'Member',
+                      startDate: startDate ? format(startDate, 'MMM d, yyyy') : 'N/A',
+                      endDate: endDate ? format(endDate, 'MMM d, yyyy') : 'N/A',
+                      daysLeft:
+                        endDateStr && daysLeft !== null
+                          ? daysLeft >= 0
+                            ? `${daysLeft} days left`
+                            : 'Expired'
+                          : 'N/A',
+                      status: statusLabel,
+                      defaultPwd: (user as any).must_change_password ? 'Not Changed' : 'Changed',
+                      lastRenewal:
+                        user.renewedAt || (user as any).renewed_at
+                          ? format(user.renewedAt || (user as any).renewed_at, 'MMM d, yyyy')
+                          : 'N/A',
+                    };
+                  }),
+                },
+              ],
+            };
+          }}
+        />
+      </div>
       
       {/* Dashboard Overview */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-8">
@@ -410,27 +507,22 @@ export function ManageSubscriptions() {
           <tbody className="divide-y divide-white/5">
             {filteredUsers.length === 0 ? (
               <tr>
-                <td colSpan={8} className="p-8 text-center text-neutral-400 font-medium">No members found</td>
+                <td colSpan={11} className="p-8 text-center text-neutral-400 font-medium">No members found</td>
               </tr>
             ) : (
               filteredUsers.map(user => {
                 const { endDateStr } = getSubscriptionDates(user);
                 const subEndStr = endDateStr;
-                let daysLeft = 0;
+                const todayYMD = getTodayISTYMD();
+                let daysLeft: number | null = endDateStr ? diffDaysBetweenYMD(todayYMD, endDateStr) : null;
                 let statusColor = "text-emerald-400";
                 let statusLabel = "Active";
                 
                 const subStatus = getSubscriptionStatus(user);
                 if (subStatus === 'Active') {
-                  if (endDateStr) {
-                    daysLeft = differenceInDays(new Date(endDateStr), new Date());
-                    if (daysLeft <= 30) {
-                      statusColor = "text-amber-400";
-                      statusLabel = "Expiring Soon";
-                    } else {
-                      statusColor = "text-emerald-400";
-                      statusLabel = "Active";
-                    }
+                  if (daysLeft !== null && daysLeft <= 30) {
+                    statusColor = "text-amber-400";
+                    statusLabel = "Expiring Soon";
                   } else {
                     statusColor = "text-emerald-400";
                     statusLabel = "Active";
@@ -445,9 +537,10 @@ export function ManageSubscriptions() {
                 
                 const userChapterId = String(user.chapter_id || (user as any).chapterId || '').trim();
                 const chap = chapters.find(c => c.id === userChapterId);
+                const userRowId = user.uid || user.id;
 
                 return (
-                  <tr key={user.uid} className="hover:bg-white/[0.02]">
+                  <tr key={userRowId} className="hover:bg-white/[0.02]">
                     <td className="px-4 py-3">
                       <div className="font-semibold text-white">{user.name}</div>
                       <div className="text-xs text-neutral-400">{user.email}</div>
@@ -485,9 +578,11 @@ export function ManageSubscriptions() {
                         })()
                       }
                       </div>
-                      {subEndStr && daysLeft >= 0 && (
-                        <div className="text-xs text-neutral-500">{daysLeft} days left</div>
-                      )}
+                    </td>
+                    <td className="px-4 py-3 text-sm text-neutral-300">
+                      {subEndStr && daysLeft !== null
+                        ? (daysLeft >= 0 ? `${daysLeft} days left` : 'Expired')
+                        : 'N/A'}
                     </td>
                     <td className="px-4 py-3">
                       <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-black/20 ${statusColor}`}>
@@ -502,7 +597,7 @@ export function ManageSubscriptions() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-sm text-neutral-300">
-                      {user.renewedAt || (user as any).renewed_at ? format(new Date(user.renewedAt || (user as any).renewed_at as string), 'MMM d, yyyy') : 'N/A'}
+                      {user.renewedAt || (user as any).renewed_at ? format(user.renewedAt || (user as any).renewed_at, 'MMM d, yyyy') : 'N/A'}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <button 

@@ -1,0 +1,669 @@
+import { isNormalReferral, isOfflineReferral } from '../types';
+import { parseSafeDate } from './dateUtils';
+import { deduplicateSlips } from './deduplicateSlips';
+import { getISTDayBounds } from './growthScore';
+
+export interface BusinessTransactionRow {
+  id: string;
+  slipId: string;
+  referralId: string;
+  displayReferralId: string;
+  date: string;
+  rawDate: Date | null;
+  givenById: string;
+  givenByName: string;
+  receivedById: string;
+  receivedByName: string;
+  customerName: string;
+  businessDescription: string;
+  businessValue: number;
+  thankYouSlipAmount: number;
+  status: string;
+  notes: string;
+  chapterId: string;
+  isOffline: boolean;
+  directionForUser?: 'given' | 'received' | 'both' | 'other';
+}
+
+export interface BusinessSummary {
+  businessSentTotal: number;
+  businessGeneratedTotal: number;
+  businessReceivedTotal: number;
+  totalBusiness: number;
+  thisMonthBusiness: number;
+  todayBusiness: number;
+  businessSentCount: number;
+  businessReceivedCount: number;
+  thankYouSlipsSentCount: number;
+  thankYouSlipsReceivedCount: number;
+}
+
+export function normalizeId(val: any): string {
+  if (val === null || val === undefined) return '';
+  const str = String(val).trim();
+  if (!str || str === 'null' || str === 'undefined') return '';
+  return str.toLowerCase();
+}
+
+export function getCandidateUserIds(user: any): string[] {
+  if (!user) return [];
+  const raw = [
+    user.id,
+    user.uid,
+    user.user_id,
+    user.userId,
+    user.member_id,
+    user.memberId,
+  ];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (item === null || item === undefined) continue;
+    const str = String(item).trim();
+    if (!str || str === 'null' || str === 'undefined') continue;
+    const key = str.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(str);
+    }
+  }
+  return result;
+}
+
+export function buildCandidateIdSet(user: any): Set<string> {
+  return new Set(getCandidateUserIds(user).map((id) => id.toLowerCase()));
+}
+
+export function idsMatch(idA: any, idB: any): boolean {
+  const a = normalizeId(idA);
+  const b = normalizeId(idB);
+  return Boolean(a && b && a === b);
+}
+
+/**
+ * Resolves the authoritative referral sender (Given By) and receiver (Received By) IDs.
+ */
+export function getReferralParticipantIds(ref: any): { senderId: string; receiverId: string } {
+  if (!ref) return { senderId: '', receiverId: '' };
+  const senderId = String(ref.sender_id || ref.from_user_id || ref.fromUserId || '').trim();
+  const receiverId = String(ref.receiver_id || ref.to_user_id || ref.toUserId || '').trim();
+  return { senderId, receiverId };
+}
+
+/**
+ * Resolves Thank You Slip creator (submitted by / business receiver) and recipient (credited to / referral giver).
+ * Note DB semantics:
+ * - slip.from_user_id / slip.sender_id / slip.submitted_by = member submitting the Thank You Slip (Received the referral & business)
+ * - slip.to_user_id / slip.receiver_id = member receiving the Thank You Slip (Gave the referral / generated the business)
+ */
+export function getSlipParticipantIds(
+  slip: any,
+  linkedReferral?: any
+): {
+  slipSenderId: string;
+  slipReceiverId: string;
+  businessGivenById: string;
+  businessReceivedById: string;
+} {
+  const slipSenderId = String(
+    slip?.from_user_id || slip?.fromUserId || slip?.submitted_by || slip?.sender_id || ''
+  ).trim();
+  const slipReceiverId = String(
+    slip?.to_user_id || slip?.toUserId || slip?.receiver_id || ''
+  ).trim();
+
+  if (linkedReferral) {
+    const refParts = getReferralParticipantIds(linkedReferral);
+    return {
+      slipSenderId,
+      slipReceiverId,
+      businessGivenById: refParts.senderId || slipReceiverId,
+      businessReceivedById: refParts.receiverId || slipSenderId,
+    };
+  }
+
+  return {
+    slipSenderId,
+    slipReceiverId,
+    businessGivenById: slipReceiverId,
+    businessReceivedById: slipSenderId,
+  };
+}
+
+/**
+ * Single source of truth for Thank You Slip / Referral business monetary value.
+ */
+export function resolveSlipAmount(slip: any, linkedReferral?: any): number {
+  if (!slip) return 0;
+  const refAmount = Number(linkedReferral?.business_amount || linkedReferral?.businessAmount || 0);
+  if (Number.isFinite(refAmount) && refAmount > 0) {
+    return refAmount;
+  }
+  const slipAmount = Number(
+    slip.businessValue ??
+      slip.business_value ??
+      slip.amount ??
+      slip.transactionValue ??
+      slip.transaction_value ??
+      0
+  );
+  return Number.isFinite(slipAmount) ? slipAmount : 0;
+}
+
+/**
+ * Deduplicates referral lists while preserving distinct referrals:
+ * 1. Exact ID duplicates are collapsed (latest updated_at wins).
+ * 2. Near-identical duplicate submissions (same sender, same receiver, same normalized phone/contact_name,
+ *    same requirement) are collapsed so historical duplicate DB rows do not inflate referral metrics.
+ */
+export function deduplicateReferrals<T extends Record<string, any>>(referrals: T[]): T[] {
+  if (!referrals || !Array.isArray(referrals)) return [];
+
+  const byId = new Map<string, T>();
+  for (const r of referrals) {
+    if (!r) continue;
+    const id = String(r.id || '').trim();
+    if (!id) continue;
+    const existing = byId.get(id);
+    if (!existing) {
+      byId.set(id, r);
+    } else {
+      const existingTime = parseSafeDate(existing.updated_at || existing.updatedAt || existing.created_at || existing.createdAt)?.getTime() || 0;
+      const currentTime = parseSafeDate(r.updated_at || r.updatedAt || r.created_at || r.createdAt)?.getTime() || 0;
+      if (currentTime >= existingTime) {
+        byId.set(id, r);
+      }
+    }
+  }
+
+  const STATUS_PRIORITY: Record<string, number> = {
+    COMPLETED: 5,
+    CONVERTED: 4,
+    CLOSED: 4,
+    CONTACTED: 3,
+    IN_PROGRESS: 2,
+    NEW: 1,
+    PENDING: 1,
+    NOT_CONVERTED: 2,
+    REJECTED: 2,
+  };
+
+  const byFingerprint = new Map<string, T>();
+  const passthrough: T[] = [];
+
+  for (const r of byId.values()) {
+    // Never merge offline marker referrals by fingerprint
+    if (isOfflineReferral(r)) {
+      passthrough.push(r);
+      continue;
+    }
+    const { senderId, receiverId } = getReferralParticipantIds(r);
+    const phoneDigits = String(r.contact_phone || r.contactPhone || r.customer_mobile || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const contactName = String(r.contact_name || r.contactName || r.customer_name || '')
+      .trim()
+      .toLowerCase();
+    const req = String(r.business_requirement || r.requirement || '')
+      .trim()
+      .toLowerCase();
+
+    if (!senderId || !receiverId || (!phoneDigits && !contactName)) {
+      passthrough.push(r);
+      continue;
+    }
+
+    const fingerprint = `${senderId.toLowerCase()}|${receiverId.toLowerCase()}|${phoneDigits || contactName}|${req}`;
+    const existing = byFingerprint.get(fingerprint);
+    if (!existing) {
+      byFingerprint.set(fingerprint, r);
+    } else {
+      const existingStatus = String(existing.status || '').toUpperCase().replace(/[^A-Z_]/g, '_');
+      const currentStatus = String(r.status || '').toUpperCase().replace(/[^A-Z_]/g, '_');
+      const existingPrio = STATUS_PRIORITY[existingStatus] || 0;
+      const currentPrio = STATUS_PRIORITY[currentStatus] || 0;
+
+      if (currentPrio > existingPrio) {
+        byFingerprint.set(fingerprint, r);
+      } else if (currentPrio === existingPrio) {
+        const existingTime = parseSafeDate(existing.created_at || existing.createdAt)?.getTime() || 0;
+        const currentTime = parseSafeDate(r.created_at || r.createdAt)?.getTime() || 0;
+        // Keep earliest created record on tie
+        if (currentTime > 0 && (existingTime === 0 || currentTime < existingTime)) {
+          byFingerprint.set(fingerprint, r);
+        }
+      }
+    }
+  }
+
+  return [...byFingerprint.values(), ...passthrough].sort((a, b) => {
+    const tA = parseSafeDate(a.created_at || a.createdAt || 0)?.getTime() || 0;
+    const tB = parseSafeDate(b.created_at || b.createdAt || 0)?.getTime() || 0;
+    return tB - tA;
+  });
+}
+
+export function buildUsersLookupMap(users: any[]): Map<string, any> {
+  const map = new Map<string, any>();
+  if (!Array.isArray(users)) return map;
+  for (const u of users) {
+    if (!u) continue;
+    const keys = [u.id, u.uid, u.user_id, u.userId, u.member_id, u.memberId];
+    for (const k of keys) {
+      if (k !== null && k !== undefined && String(k).trim()) {
+        map.set(String(k).trim().toLowerCase(), u);
+      }
+    }
+  }
+  return map;
+}
+
+const INVALID_NAME_VALUES = new Set([
+  'member',
+  'this member',
+  'unknown member',
+  'unknown',
+  'partner',
+  'a partner',
+  'user',
+  'n/a',
+  'na',
+  'null',
+  'undefined',
+  '[object object]',
+]);
+
+export function resolveUserDisplayName(
+  userId: string | number | null | undefined,
+  usersMap: Map<string, any>,
+  candidateName?: string | null,
+  fallback = 'Network Member'
+): string {
+  const idStr = userId !== null && userId !== undefined ? String(userId).trim() : '';
+  if (idStr) {
+    const u = usersMap.get(idStr.toLowerCase());
+    if (u) {
+      const name = String(u.name || u.displayName || u.full_name || '').trim();
+      if (name && !INVALID_NAME_VALUES.has(name.toLowerCase())) {
+        return name;
+      }
+    }
+  }
+  if (candidateName && typeof candidateName === 'string') {
+    const clean = candidateName.trim();
+    if (clean && !INVALID_NAME_VALUES.has(clean.toLowerCase())) {
+      return clean;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Formats a short, readable reference for Referral IDs while preserving full ID for lookup.
+ */
+export function formatReferralReference(referralId: string): string {
+  const clean = String(referralId || '').trim();
+  if (!clean || clean === 'null' || clean === 'undefined') return 'N/A';
+  if (clean.startsWith('offline_')) {
+    return `OFF-${clean.slice(-6).toUpperCase()}`;
+  }
+  if (clean.length > 12 && clean.includes('-')) {
+    return `REF-${clean.slice(0, 8).toUpperCase()}`;
+  }
+  return clean;
+}
+
+/**
+ * Computes consistent business totals from deduplicated Thank You Slips and Referrals.
+ */
+export function computeBusinessSummary(params: {
+  slips: any[];
+  referrals: any[];
+  targetUserIds?: Set<string> | string[];
+  chapterUserIds?: Set<string> | string[];
+  referenceNow?: Date;
+}): BusinessSummary {
+  const dedupedSlips = deduplicateSlips(params.slips || []);
+  const dedupedRefs = deduplicateReferrals(params.referrals || []);
+
+  const referralById = new Map<string, any>();
+  for (const r of dedupedRefs) {
+    if (r?.id != null) referralById.set(String(r.id), r);
+  }
+
+  const targetSet =
+    params.targetUserIds instanceof Set
+      ? new Set(Array.from(params.targetUserIds).map((id) => id.toLowerCase()))
+      : Array.isArray(params.targetUserIds)
+      ? new Set(params.targetUserIds.map((id) => String(id).toLowerCase()))
+      : null;
+
+  const chapterSet =
+    params.chapterUserIds instanceof Set
+      ? new Set(Array.from(params.chapterUserIds).map((id) => id.toLowerCase()))
+      : Array.isArray(params.chapterUserIds)
+      ? new Set(params.chapterUserIds.map((id) => String(id).toLowerCase()))
+      : null;
+
+  const scopeSet = targetSet || chapterSet;
+
+  const now = params.referenceNow || new Date();
+  const { start: todayStart, end: todayEnd } = getISTDayBounds(now);
+  const istNowParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(now);
+  const currentISTYear = istNowParts.find((p) => p.type === 'year')?.value;
+  const currentISTMonth = istNowParts.find((p) => p.type === 'month')?.value;
+
+  let businessSentTotal = 0;
+  let businessReceivedTotal = 0;
+  let thisMonthBusiness = 0;
+  let todayBusiness = 0;
+  let businessSentCount = 0;
+  let businessReceivedCount = 0;
+  let thankYouSlipsSentCount = 0;
+  let thankYouSlipsReceivedCount = 0;
+
+  for (const s of dedupedSlips) {
+    const refId = String(s.referralId || s.referral_id || '').trim();
+    const linkedRef = refId ? referralById.get(refId) : undefined;
+    const val = resolveSlipAmount(s, linkedRef);
+
+    const { slipSenderId, slipReceiverId, businessGivenById, businessReceivedById } =
+      getSlipParticipantIds(s, linkedRef);
+
+    const givenByLower = businessGivenById.toLowerCase();
+    const receivedByLower = businessReceivedById.toLowerCase();
+    const slipSenderLower = slipSenderId.toLowerCase();
+    const slipReceiverLower = slipReceiverId.toLowerCase();
+
+    const isSentMatch = scopeSet ? scopeSet.has(givenByLower) : true;
+    const isReceivedMatch = scopeSet ? scopeSet.has(receivedByLower) : true;
+
+    if (scopeSet ? scopeSet.has(slipSenderLower) : true) {
+      thankYouSlipsSentCount++;
+    }
+    if (scopeSet ? scopeSet.has(slipReceiverLower) : true) {
+      thankYouSlipsReceivedCount++;
+    }
+
+    if (isSentMatch) {
+      businessSentTotal += val;
+      businessSentCount++;
+    }
+    if (isReceivedMatch) {
+      businessReceivedTotal += val;
+      businessReceivedCount++;
+    }
+
+    if (isSentMatch || isReceivedMatch) {
+      const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+      if (d) {
+        const dParts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Kolkata',
+          year: 'numeric',
+          month: '2-digit',
+        }).formatToParts(d);
+        const dYear = dParts.find((p) => p.type === 'year')?.value;
+        const dMonth = dParts.find((p) => p.type === 'month')?.value;
+        if (dYear === currentISTYear && dMonth === currentISTMonth) {
+          thisMonthBusiness += val;
+        }
+        if (d >= todayStart && d <= todayEnd) {
+          todayBusiness += val;
+        }
+      }
+    }
+  }
+
+  return {
+    businessSentTotal,
+    businessGeneratedTotal: businessSentTotal,
+    businessReceivedTotal,
+    totalBusiness: targetSet ? businessSentTotal + businessReceivedTotal : businessSentTotal,
+    thisMonthBusiness,
+    todayBusiness,
+    businessSentCount,
+    businessReceivedCount,
+    thankYouSlipsSentCount,
+    thankYouSlipsReceivedCount,
+  };
+}
+
+export interface BuildTransactionsOptions {
+  slips: any[];
+  referrals: any[];
+  users: any[];
+  viewerProfile?: any;
+  scopedUserIds?: string[] | Set<string>;
+  scopedChapterId?: string;
+}
+
+/**
+ * Builds deduplicated, role-authorized 9-column Business Value Transaction rows.
+ * Authorization Rules:
+ * - MASTER_ADMIN: Can view all transactions (or filtered by scopedUserIds / scopedChapterId).
+ * - CHAPTER_ADMIN / Chapter Leaders viewing chapter report: Scoped to their own chapter's members.
+ * - MEMBER (or Personal Analytics scope): Strictly limited to transactions where user is Given By OR Received By.
+ */
+export function buildBusinessTransactions(options: BuildTransactionsOptions): BusinessTransactionRow[] {
+  const { slips, referrals, users, viewerProfile, scopedUserIds, scopedChapterId } = options;
+
+  const dedupedSlips = deduplicateSlips(slips || []);
+  const dedupedRefs = deduplicateReferrals(referrals || []);
+  const usersMap = buildUsersLookupMap(users || []);
+
+  const referralById = new Map<string, any>();
+  for (const r of dedupedRefs) {
+    if (r?.id != null) referralById.set(String(r.id), r);
+  }
+
+  const viewerRole = String(viewerProfile?.role || '').trim().toUpperCase();
+  const isMasterAdmin = viewerRole === 'MASTER_ADMIN';
+  const viewerCandidateSet = buildCandidateIdSet(viewerProfile);
+
+  const explicitScopeSet =
+    scopedUserIds instanceof Set
+      ? new Set(Array.from(scopedUserIds).map((id) => id.toLowerCase()))
+      : Array.isArray(scopedUserIds) && scopedUserIds.length > 0
+      ? new Set(scopedUserIds.map((id) => String(id).toLowerCase()))
+      : null;
+
+  const effectiveChapterId = String(
+    scopedChapterId || (!isMasterAdmin ? viewerProfile?.chapter_id || viewerProfile?.chapterId || '' : '')
+  )
+    .trim()
+    .toLowerCase();
+
+  const chapterUserIdSet = new Set<string>();
+  if (effectiveChapterId) {
+    for (const u of users || []) {
+      const uChap = String(u.chapter_id || u.chapterId || '').trim().toLowerCase();
+      if (uChap && uChap === effectiveChapterId) {
+        if (u.id) chapterUserIdSet.add(String(u.id).trim().toLowerCase());
+        if (u.uid) chapterUserIdSet.add(String(u.uid).trim().toLowerCase());
+      }
+    }
+  }
+
+  const rows: BusinessTransactionRow[] = [];
+
+  for (const s of dedupedSlips) {
+    const slipId = String(s.id || '');
+    const referralId = String(s.referralId || s.referral_id || '').trim();
+    const linkedRef = referralId ? referralById.get(referralId) : undefined;
+
+    const { businessGivenById, businessReceivedById } = getSlipParticipantIds(s, linkedRef);
+    const givenByLower = businessGivenById.toLowerCase();
+    const receivedByLower = businessReceivedById.toLowerCase();
+
+    const slipChapId = String(
+      s.chapter_id || s.chapterId || linkedRef?.chapter_id || linkedRef?.chapterId || ''
+    )
+      .trim()
+      .toLowerCase();
+
+    // Authorization & Scope filtering
+    if (explicitScopeSet) {
+      if (!explicitScopeSet.has(givenByLower) && !explicitScopeSet.has(receivedByLower)) {
+        continue;
+      }
+    } else if (!isMasterAdmin) {
+      if (scopedChapterId && effectiveChapterId) {
+        const inChapter =
+          (slipChapId && slipChapId === effectiveChapterId) ||
+          chapterUserIdSet.has(givenByLower) ||
+          chapterUserIdSet.has(receivedByLower);
+        if (!inChapter) continue;
+      } else {
+        // Strict personal ownership check for member views
+        if (!viewerCandidateSet.has(givenByLower) && !viewerCandidateSet.has(receivedByLower)) {
+          continue;
+        }
+      }
+    } else if (effectiveChapterId) {
+      const inChapter =
+        (slipChapId && slipChapId === effectiveChapterId) ||
+        chapterUserIdSet.has(givenByLower) ||
+        chapterUserIdSet.has(receivedByLower);
+      if (!inChapter) continue;
+    }
+
+    const givenByName = resolveUserDisplayName(
+      businessGivenById,
+      usersMap,
+      linkedRef?.senderName || linkedRef?.sender_name || s.toUserName || s.receiver_name,
+      'Member'
+    );
+    const receivedByName = resolveUserDisplayName(
+      businessReceivedById,
+      usersMap,
+      linkedRef?.receiverName || linkedRef?.receiver_name || s.fromUserName || s.sender_name,
+      'Member'
+    );
+
+    const customerName = String(
+      s.customer_name ||
+        s.customerName ||
+        s.contact_name ||
+        linkedRef?.contact_name ||
+        linkedRef?.contactName ||
+        linkedRef?.customer_name ||
+        'Client'
+    ).trim();
+
+    const offlineFlag =
+      isOfflineReferral(linkedRef) ||
+      s.referral_source === 'offline' ||
+      s.referralSource === 'offline' ||
+      String(s.business_requirement || s.businessRequirement || '').trim().toLowerCase() ===
+        'offline referral' ||
+      referralId.startsWith('offline_');
+
+    const businessDescription = String(
+      s.business_requirement ||
+        s.businessRequirement ||
+        s.requirement ||
+        linkedRef?.business_requirement ||
+        linkedRef?.requirement ||
+        s.notes ||
+        s.thank_you_message ||
+        (offlineFlag ? 'Offline Referral Business' : 'Referred Business')
+    ).trim();
+
+    const thankYouSlipAmount = Number(
+      s.business_value ?? s.businessValue ?? s.amount ?? s.transactionValue ?? 0
+    );
+    const businessValue = resolveSlipAmount(s, linkedRef);
+
+    const status = String(
+      linkedRef?.status || (offlineFlag ? 'Offline Completed' : 'Completed')
+    ).trim();
+
+    const createdStr = String(s.created_at || s.createdAt || s.date || '');
+    const rawDate = parseSafeDate(createdStr);
+
+    const compareSet = explicitScopeSet || viewerCandidateSet;
+    const isGiven = compareSet.has(givenByLower);
+    const isReceived = compareSet.has(receivedByLower);
+    let directionForUser: BusinessTransactionRow['directionForUser'] = 'other';
+    if (isGiven && isReceived) directionForUser = 'both';
+    else if (isGiven) directionForUser = 'given';
+    else if (isReceived) directionForUser = 'received';
+
+    rows.push({
+      id: slipId || `${referralId}-${createdStr}`,
+      slipId,
+      referralId: referralId || 'N/A',
+      displayReferralId: formatReferralReference(referralId),
+      date: createdStr,
+      rawDate,
+      givenById: businessGivenById,
+      givenByName,
+      receivedById: businessReceivedById,
+      receivedByName,
+      customerName: customerName || 'Client',
+      businessDescription: businessDescription || '-',
+      businessValue,
+      thankYouSlipAmount: Number.isFinite(thankYouSlipAmount) ? thankYouSlipAmount : businessValue,
+      status,
+      notes: String(s.notes || s.thank_you_message || '').trim(),
+      chapterId: slipChapId,
+      isOffline: offlineFlag,
+      directionForUser,
+    });
+  }
+
+  return rows.sort((a, b) => {
+    const tA = a.rawDate?.getTime() || 0;
+    const tB = b.rawDate?.getTime() || 0;
+    return tB - tA;
+  });
+}
+
+/**
+ * Helper to check if a referral list already contains a duplicate normal referral.
+ */
+export function findDuplicateReferral(
+  existingReferrals: any[],
+  params: {
+    senderId: string;
+    receiverId: string;
+    contactName: string;
+    contactPhone: string;
+    requirement: string;
+  }
+): any | undefined {
+  const sId = normalizeId(params.senderId);
+  const rId = normalizeId(params.receiverId);
+  const targetPhone = String(params.contactPhone || '').replace(/\D/g, '').slice(-10);
+  const targetName = String(params.contactName || '').trim().toLowerCase();
+  const targetReq = String(params.requirement || '').trim().toLowerCase();
+
+  return (existingReferrals || []).find((r) => {
+    if (!r || !isNormalReferral(r)) return false;
+    const st = String(r.status || '').toUpperCase().trim();
+    if (st === 'REJECTED' || st === 'CANCELLED') return false;
+
+    const { senderId, receiverId } = getReferralParticipantIds(r);
+    if (normalizeId(senderId) !== sId || normalizeId(receiverId) !== rId) return false;
+
+    const existingPhone = String(r.contact_phone || r.contactPhone || r.customer_mobile || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const existingName = String(r.contact_name || r.contactName || r.customer_name || '')
+      .trim()
+      .toLowerCase();
+    const existingReq = String(r.business_requirement || r.requirement || '')
+      .trim()
+      .toLowerCase();
+
+    const phoneMatch = Boolean(targetPhone && existingPhone && targetPhone === existingPhone);
+    const nameMatch = Boolean(targetName && existingName && targetName === existingName);
+    const reqMatch = Boolean(targetReq && existingReq && targetReq === existingReq);
+
+    return (phoneMatch && reqMatch) || (phoneMatch && nameMatch && reqMatch);
+  });
+}

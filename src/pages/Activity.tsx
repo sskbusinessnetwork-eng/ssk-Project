@@ -33,17 +33,30 @@ import { useAuth } from '../hooks/useAuth';
 import { supabase } from '../lib/supabaseClient';
 import { databaseService } from '../services/databaseService';
 import { notificationService } from '../services/notificationService';
-import { Referral, ThankYouSlip, UserProfile, isOfflineReferral } from '../types';
+import { Referral, ThankYouSlip, UserProfile, isOfflineReferral, isNormalReferral } from '../types';
 import { Modal } from '../components/Modal';
 import { PassReferralModal } from '../components/modals/PassReferralModal';
 import { SubmitThankYouSlipModal } from '../components/modals/SubmitThankYouSlipModal';
 import { GiveTestimonialModal } from '../components/modals/GiveTestimonialModal';
 import { ScheduleOneToOneModal } from '../components/modals/ScheduleOneToOneModal';
+import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
 import { extractMemberExtraData, resolveMemberCategory } from '../components/OfflineReferralMemberSelect';
-import { safeFormat as format } from '../utils/dateUtils';
+import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
+import { getISTDayBounds } from '../utils/growthScore';
+import { deduplicateSlips } from '../utils/deduplicateSlips';
+import {
+  buildBusinessTransactions,
+  deduplicateReferrals,
+  getCandidateUserIds,
+  normalizeId,
+  resolveSlipAmount,
+} from '../utils/referralAnalytics';
+import { invalidateDocsCache } from '../lib/database';
 import { cn } from '../lib/utils';
 import { showError, showSuccess } from '../services/toastService';
 import { getDirectorySnapshot, withTimeout } from '../utils/directoryCache';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
 
 /**
  * Line-style Referral Icon (Notepad with spiral binding & curved referral arrow)
@@ -180,6 +193,14 @@ export function Activity() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { profile } = useAuth();
   const currentUserId = String(profile?.uid || profile?.id || '');
+  const userCandidateIds = useMemo(
+    () => getCandidateUserIds(profile),
+    [profile]
+  );
+  const userCandidateIdSet = useMemo(
+    () => new Set(userCandidateIds.map((id) => id.toLowerCase())),
+    [userCandidateIds]
+  );
 
   // Tab State: 'given' | 'received' | 'all'
   const [activeTab, setActiveTab] = useState<'given' | 'received' | 'all'>('given');
@@ -188,6 +209,7 @@ export function Activity() {
   const [referrals, setReferrals] = useState<Referral[]>([]);
   const [thankYouSlips, setThankYouSlips] = useState<ThankYouSlip[]>([]);
   const [testimonials, setTestimonials] = useState<any[]>([]);
+  const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [usersMap, setUsersMap] = useState<Record<string, UserProfile>>({});
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -199,6 +221,7 @@ export function Activity() {
   const [isSubmitSlipOpen, setIsSubmitSlipOpen] = useState(false);
   const [isGiveTestimonialOpen, setIsGiveTestimonialOpen] = useState(false);
   const [isScheduleOneToOneOpen, setIsScheduleOneToOneOpen] = useState(false);
+  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
   const [prefilledReferralId, setPrefilledReferralId] = useState<string | undefined>(undefined);
   const [selectedReferralForDetails, setSelectedReferralForDetails] = useState<Referral | null>(null);
   const [selectedSlipForDetails, setSelectedSlipForDetails] = useState<ThankYouSlip | null>(null);
@@ -250,10 +273,17 @@ export function Activity() {
     try {
       const { users: data } = await getDirectorySnapshot({ forceRefresh });
       if (data && data.length > 0) {
+        setUsersList(data);
         const map: Record<string, UserProfile> = {};
         data.forEach((u: any) => {
-          const uid = String(u.uid || u.id || '');
-          if (uid) map[uid] = u;
+          const keys = [u.uid, u.id, u.user_id, u.member_id].filter(Boolean);
+          keys.forEach((k) => {
+            const s = String(k).trim();
+            if (s) {
+              map[s] = u;
+              map[s.toLowerCase()] = u;
+            }
+          });
         });
         setUsersMap(map);
       }
@@ -265,7 +295,7 @@ export function Activity() {
   // Fetch all Referrals, Thank You Slips, and Testimonials in parallel with timeout protection
   const fetchActivities = useCallback(async (silent = false) => {
     const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
-    if (!currentUserId && !isMasterAdmin) {
+    if (userCandidateIds.length === 0 && !isMasterAdmin) {
       if (!silent) setLoading(false);
       return;
     }
@@ -292,10 +322,19 @@ export function Activity() {
         .select('*')
         .order('created_at', { ascending: false });
 
-      if (!isMasterAdmin && currentUserId) {
-        refQuery = refQuery.or(`sender_id.eq.${currentUserId},from_user_id.eq.${currentUserId},receiver_id.eq.${currentUserId},to_user_id.eq.${currentUserId}`);
-        slipQuery = slipQuery.or(`from_user_id.eq.${currentUserId},sender_id.eq.${currentUserId},submitted_by.eq.${currentUserId},to_user_id.eq.${currentUserId},receiver_id.eq.${currentUserId}`);
-        testQuery = testQuery.or(`author_id.eq.${currentUserId},receiver_id.eq.${currentUserId}`);
+      if (!isMasterAdmin && userCandidateIds.length > 0) {
+        const refOr = userCandidateIds
+          .flatMap((id) => [`sender_id.eq.${id}`, `from_user_id.eq.${id}`, `receiver_id.eq.${id}`, `to_user_id.eq.${id}`])
+          .join(',');
+        const slipOr = userCandidateIds
+          .flatMap((id) => [`from_user_id.eq.${id}`, `sender_id.eq.${id}`, `submitted_by.eq.${id}`, `to_user_id.eq.${id}`, `receiver_id.eq.${id}`])
+          .join(',');
+        const testOr = userCandidateIds
+          .flatMap((id) => [`author_id.eq.${id}`, `receiver_id.eq.${id}`])
+          .join(',');
+        refQuery = refQuery.or(refOr);
+        slipQuery = slipQuery.or(slipOr);
+        testQuery = testQuery.or(testOr);
       }
 
       const [refResult, slipResult, testResult] = await withTimeout(
@@ -323,13 +362,14 @@ export function Activity() {
             return resolveMemberCategory(u, extra);
           };
           return {
+            ...r,
             id: String(r.id),
-            fromUserId: String(r.sender_id || r.from_user_id || ''),
-            toUserId: String(r.receiver_id || r.to_user_id || ''),
-            senderName: r.sender?.full_name || r.sender?.name || r.sender_name || 'Member',
-            receiverName: r.receiver?.full_name || r.receiver?.name || r.receiver_name || 'Member',
-            senderFullName: r.sender?.full_name || r.sender?.name || r.sender_name,
-            receiverFullName: r.receiver?.full_name || r.receiver?.name || r.receiver_name,
+            fromUserId: String(r.sender_id || r.from_user_id || '').trim(),
+            toUserId: String(r.receiver_id || r.to_user_id || '').trim(),
+            senderName: r.sender?.name || r.sender?.full_name || r.sender_name || 'Member',
+            receiverName: r.receiver?.name || r.receiver?.full_name || r.receiver_name || 'Member',
+            senderFullName: r.sender?.name || r.sender?.full_name || r.sender_name,
+            receiverFullName: r.receiver?.name || r.receiver?.full_name || r.receiver_name,
             senderRole: getSpecificRole(r.sender),
             receiverRole: getSpecificRole(r.receiver),
             senderCategory: getCat(r.sender),
@@ -337,7 +377,7 @@ export function Activity() {
             senderPhoto: r.sender?.photo_url || r.sender?.photoURL,
             receiverPhoto: r.receiver?.photo_url || r.receiver?.photoURL,
             contactName: r.contact_name || r.customer_name || 'Client',
-            contactPhone: r.contact_phone || r.phone || '',
+            contactPhone: r.contact_phone || r.customer_mobile || r.phone || '',
             requirement: r.business_requirement || r.requirement || '',
             notes: r.notes || '',
             status: r.status || 'New',
@@ -346,24 +386,27 @@ export function Activity() {
           };
         });
       } else {
-        // Fallback simple fetch
         let fallbackRefQuery = supabase
           .from('referrals')
           .select('*')
           .order('created_at', { ascending: false });
-        if (!isMasterAdmin && currentUserId) {
-          fallbackRefQuery = fallbackRefQuery.or(`sender_id.eq.${currentUserId},from_user_id.eq.${currentUserId},receiver_id.eq.${currentUserId},to_user_id.eq.${currentUserId}`);
+        if (!isMasterAdmin && userCandidateIds.length > 0) {
+          const refOr = userCandidateIds
+            .flatMap((id) => [`sender_id.eq.${id}`, `from_user_id.eq.${id}`, `receiver_id.eq.${id}`, `to_user_id.eq.${id}`])
+            .join(',');
+          fallbackRefQuery = fallbackRefQuery.or(refOr);
         }
         const { data: fallbackRefs } = await withTimeout<any>(fallbackRefQuery, 10_000, 'Loading referrals fallback');
         if (fallbackRefs) {
           loadedRefs = fallbackRefs.map((r: any) => ({
+            ...r,
             id: String(r.id),
-            fromUserId: String(r.sender_id || r.from_user_id || ''),
-            toUserId: String(r.receiver_id || r.to_user_id || ''),
+            fromUserId: String(r.sender_id || r.from_user_id || '').trim(),
+            toUserId: String(r.receiver_id || r.to_user_id || '').trim(),
             senderName: r.sender_name || 'Member',
             receiverName: r.receiver_name || 'Member',
-            contactName: r.contact_name || 'Client',
-            contactPhone: r.contact_phone || '',
+            contactName: r.contact_name || r.customer_name || 'Client',
+            contactPhone: r.contact_phone || r.customer_mobile || '',
             requirement: r.business_requirement || r.requirement || '',
             notes: r.notes || '',
             status: r.status || 'New',
@@ -372,20 +415,22 @@ export function Activity() {
           }));
         }
       }
-      setReferrals(loadedRefs);
+      setReferrals(deduplicateReferrals(loadedRefs));
 
       if (slipResult.data) {
-        setThankYouSlips(slipResult.data.map((s: any) => ({
+        const mappedSlips = slipResult.data.map((s: any) => ({
+          ...s,
           id: String(s.id),
           referralId: String(s.referral_id || s.referralId || ''),
-          fromUserId: String(s.from_user_id || s.fromUserId || s.submitted_by || ''),
-          toUserId: String(s.to_user_id || s.toUserId || ''),
-          customerName: s.customer_name || s.customerName || '',
-          businessValue: Number(s.business_value || s.businessValue || s.amount || 0),
-          notes: s.notes || '',
+          fromUserId: String(s.from_user_id || s.fromUserId || s.submitted_by || s.sender_id || '').trim(),
+          toUserId: String(s.to_user_id || s.toUserId || s.receiver_id || '').trim(),
+          customerName: s.customer_name || s.customerName || s.contact_name || '',
+          businessValue: Number(s.business_value ?? s.businessValue ?? s.amount ?? 0),
+          notes: s.notes || s.thank_you_message || '',
           createdAt: s.created_at || s.createdAt || new Date().toISOString(),
           businessRequirement: s.business_requirement || s.requirement || ''
-        })));
+        }));
+        setThankYouSlips(deduplicateSlips(mappedSlips));
       }
 
       let rawTestimonials: any[] = testResult.data || [];
@@ -411,7 +456,7 @@ export function Activity() {
           t.created_by ||
           t.userId ||
           ''
-        ),
+        ).trim(),
         toUserId: String(
           t.receiver_id ||
           t.to_user_id ||
@@ -422,7 +467,7 @@ export function Activity() {
           t.recipient_uid ||
           t.member_id ||
           ''
-        ),
+        ).trim(),
         senderName: t.sender_name || t.giver_name || t.fromUserName || t.author_name || t.authorName || t.author || '',
         receiverName: t.receiver_name || t.recipient_name || t.toUserName || t.recipientName || t.recipient || '',
         senderCategory: t.sender_category || t.giver_category || '',
@@ -443,7 +488,7 @@ export function Activity() {
     } finally {
       setLoading(false);
     }
-  }, [currentUserId, profile?.role]);
+  }, [userCandidateIds, profile?.role]);
 
   useEffect(() => {
     fetchUsers();
@@ -476,7 +521,8 @@ export function Activity() {
   // Helper: Resolve Member Name
   const getMemberName = useCallback((userId: string, defaultName?: string) => {
     if (!userId) return defaultName || 'Member';
-    const u = usersMap[userId];
+    const key = String(userId).trim();
+    const u = usersMap[key] || usersMap[key.toLowerCase()];
     if (u) {
       return u.name || (u as any).full_name || defaultName || 'Member';
     }
@@ -489,24 +535,24 @@ export function Activity() {
     for (const [uid, u] of Object.entries(usersMap)) {
       const extra = extractMemberExtraData((u as any).profile_photo || (u as any).photo_url || (u as any).photoURL || '');
       cache[uid] = resolveMemberCategory(u, extra);
+      cache[uid.toLowerCase()] = cache[uid];
     }
     return cache;
   }, [usersMap]);
 
   // Helper: Resolve Member Category
   const getMemberCategory = useCallback((userId: string, fallbackCategory?: string) => {
-    if (userId && userCategoryMap[userId]) {
-      const cat = userCategoryMap[userId];
-      if (cat && cat !== 'Business Owner') return cat;
-      if (fallbackCategory) return fallbackCategory;
-      return cat;
-    }
-    return fallbackCategory || 'Business Owner';
+    const key = String(userId || '').trim();
+    const cat = key ? (userCategoryMap[key] || userCategoryMap[key.toLowerCase()]) : '';
+    if (cat && cat !== 'Business Owner') return cat;
+    if (fallbackCategory) return fallbackCategory;
+    return cat || 'Business Owner';
   }, [userCategoryMap]);
 
   // Helper: Resolve Specific Leadership Role (only Chapter Admin, President, Vice President, Treasurer)
   const getMemberSpecificRole = useCallback((userId: string, fallbackRole?: string) => {
-    const u: any = userId ? usersMap[userId] : null;
+    const key = String(userId || '').trim();
+    const u: any = key ? (usersMap[key] || usersMap[key.toLowerCase()]) : null;
     const rawPos = String(u?.position || u?.chapter_position || fallbackRole || '').trim().toLowerCase().replace(/[_-]+/g, ' ');
     const rawRole = String(u?.role || fallbackRole || '').trim().toUpperCase();
     if (rawRole === 'PRESIDENT' || rawPos === 'president') return 'President';
@@ -519,83 +565,122 @@ export function Activity() {
   // Format Date cleanly: "September 08 2026"
   const formatActivityDate = (dateStr: string) => {
     try {
-      const d = new Date(dateStr);
-      if (isNaN(d.getTime())) return dateStr;
+      const d = parseSafeDate(dateStr);
+      if (!d) return dateStr;
       return format(d, 'MMMM dd yyyy');
     } catch {
       return dateStr;
     }
   };
 
-  // Combine and Unify Referrals & Thank You Slips
+  const referralByIdMap = useMemo(() => {
+    const map = new Map<string, Referral>();
+    referrals.forEach((r) => {
+      if (r?.id) map.set(String(r.id), r);
+    });
+    return map;
+  }, [referrals]);
+
+  const slipByReferralIdMap = useMemo(() => {
+    const map = new Map<string, ThankYouSlip>();
+    thankYouSlips.forEach((s) => {
+      const rId = String(s.referralId || (s as any).referral_id || '').trim();
+      if (rId) map.set(rId, s);
+    });
+    return map;
+  }, [thankYouSlips]);
+
+  // Combine and Unify Referrals, Thank You Slips, and Testimonials
   const allActivities: UnifiedActivityItem[] = useMemo(() => {
     const items: UnifiedActivityItem[] = [];
 
-    // 1. Process Referrals
-    referrals.forEach(ref => {
-      // Exclude offline placeholder referrals that are strictly internal markers
-      if (ref.isOffline && !ref.contactName) return;
+    // 1. Process Normal Referrals (exclude Offline marker referrals)
+    referrals.forEach((ref) => {
+      if (!isNormalReferral(ref)) return;
 
       const senderName = getMemberName(ref.fromUserId, ref.senderFullName || ref.senderName);
       const receiverName = getMemberName(ref.toUserId, ref.receiverFullName || ref.receiverName);
       const targetUserId = activeTab === 'given' ? ref.toUserId : ref.fromUserId;
       const targetFallbackCat = activeTab === 'given' ? ref.receiverCategory : ref.senderCategory;
+      const linkedSlip = slipByReferralIdMap.get(String(ref.id));
+      const linkedAmount = linkedSlip ? resolveSlipAmount(linkedSlip, ref) : undefined;
 
       items.push({
         id: `ref-${ref.id}`,
         type: 'referral',
         date: ref.createdAt,
         formattedDate: formatActivityDate(ref.createdAt),
-        rawDate: new Date(ref.createdAt),
+        rawDate: parseSafeDate(ref.createdAt) || new Date(0),
         fromUserId: ref.fromUserId,
         toUserId: ref.toUserId,
         senderName,
         receiverName,
-        // In GIVEN tab: Person is the Receiver (who you passed to)
-        // In RECEIVED tab: Person is the Sender (who passed to you)
-        personName: activeTab === 'given' ? receiverName : senderName,
-        personCategory: getMemberCategory(targetUserId, targetFallbackCat),
+        personName:
+          activeTab === 'all'
+            ? `${senderName} → ${receiverName}`
+            : activeTab === 'given'
+            ? receiverName
+            : senderName,
+        personCategory:
+          activeTab === 'all'
+            ? `${ref.contactName || 'Client'}`
+            : getMemberCategory(targetUserId, targetFallbackCat),
+        amount: linkedAmount,
         status: ref.status,
         requirement: ref.requirement,
         notes: ref.notes,
         contactName: ref.contactName,
         contactPhone: ref.contactPhone,
+        referralId: ref.id,
         rawData: ref
       });
     });
 
-    // 2. Process Thank You Slips
-    thankYouSlips.forEach(slip => {
-      const senderName = getMemberName(slip.fromUserId);
-      const receiverName = getMemberName(slip.toUserId);
+    // 2. Process Thank You Slips (deduplicated)
+    thankYouSlips.forEach((slip) => {
+      const linkedRef = slip.referralId ? referralByIdMap.get(String(slip.referralId)) : undefined;
+      const senderName = getMemberName(slip.fromUserId, (slip as any).senderName);
+      const receiverName = getMemberName(slip.toUserId, (slip as any).receiverName);
       const targetUserId = activeTab === 'given' ? slip.toUserId : slip.fromUserId;
+      const resolvedAmt = resolveSlipAmount(slip, linkedRef);
 
       items.push({
         id: `slip-${slip.id}`,
         type: 'thank_you_slip',
         date: slip.createdAt,
         formattedDate: formatActivityDate(slip.createdAt),
-        rawDate: new Date(slip.createdAt),
+        rawDate: parseSafeDate(slip.createdAt) || new Date(0),
         fromUserId: slip.fromUserId,
         toUserId: slip.toUserId,
         senderName,
         receiverName,
-        personName: activeTab === 'given' ? receiverName : senderName,
+        personName:
+          activeTab === 'all'
+            ? `${senderName} → ${receiverName}`
+            : activeTab === 'given'
+            ? receiverName
+            : senderName,
         personCategory: getMemberCategory(targetUserId),
-        amount: slip.businessValue,
-        requirement: slip.businessRequirement,
+        amount: resolvedAmt,
+        requirement: slip.businessRequirement || linkedRef?.requirement || '',
+        contactName: slip.customerName || linkedRef?.contactName || '',
         notes: slip.notes,
         referralId: slip.referralId,
-        rawData: slip
+        rawData: {
+          ...slip,
+          businessValue: resolvedAmt,
+          customerName: slip.customerName || linkedRef?.contactName || '',
+          businessRequirement: slip.businessRequirement || linkedRef?.requirement || '',
+        }
       });
     });
 
-    // 3. Process Testimonials (both sent and received by the member, sorted most recent first)
-    testimonials.forEach(t => {
+    // 3. Process Testimonials (strictly separated into Sent for Given and Received for Received)
+    testimonials.forEach((t) => {
       const senderName = getMemberName(t.fromUserId, t.senderName);
       const receiverName = getMemberName(t.toUserId, t.receiverName);
-      const isSender = String(t.fromUserId) === currentUserId;
-      const isReceiver = String(t.toUserId) === currentUserId;
+      const isSender = userCandidateIdSet.has(normalizeId(t.fromUserId));
+      const isReceiver = userCandidateIdSet.has(normalizeId(t.toUserId));
       const formattedTestimonialDate = formatActivityDate(t.createdAt);
 
       if (isSender) {
@@ -605,7 +690,7 @@ export function Activity() {
           activityLabel: 'Testimonial Sent',
           date: t.createdAt,
           formattedDate: formattedTestimonialDate,
-          rawDate: new Date(t.createdAt),
+          rawDate: parseSafeDate(t.createdAt) || new Date(0),
           fromUserId: t.fromUserId,
           toUserId: t.toUserId,
           senderName,
@@ -626,7 +711,7 @@ export function Activity() {
           activityLabel: 'Testimonial Received',
           date: t.createdAt,
           formattedDate: formattedTestimonialDate,
-          rawDate: new Date(t.createdAt),
+          rawDate: parseSafeDate(t.createdAt) || new Date(0),
           fromUserId: t.fromUserId,
           toUserId: t.toUserId,
           senderName,
@@ -647,7 +732,7 @@ export function Activity() {
           activityLabel: 'Testimonial Sent',
           date: t.createdAt,
           formattedDate: formattedTestimonialDate,
-          rawDate: new Date(t.createdAt),
+          rawDate: parseSafeDate(t.createdAt) || new Date(0),
           fromUserId: t.fromUserId,
           toUserId: t.toUserId,
           senderName,
@@ -662,29 +747,35 @@ export function Activity() {
       }
     });
 
-    // Sort chronologically descending (newest first)
     return items.sort((a, b) => b.rawDate.getTime() - a.rawDate.getTime());
-  }, [referrals, thankYouSlips, testimonials, getMemberName, getMemberCategory, activeTab, currentUserId, profile?.role]);
+  }, [referrals, thankYouSlips, testimonials, referralByIdMap, slipByReferralIdMap, getMemberName, getMemberCategory, activeTab, userCandidateIdSet, profile?.role]);
 
   // Filter items by tab (Given vs Received), search query, type, and date range
   const filteredActivities = useMemo(() => {
-    return allActivities.filter(item => {
-      const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
-
-      // 1. Tab Filtering
-      // For testimonials, show both Testimonials sent by the member and Testimonials received by the member in the Activity Feed
+    const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
+    return allActivities.filter((item) => {
+      // 1. Strict Tab Filtering (Given vs Received)
       if (item.type === 'testimonial') {
-        const isMemberTestimonial =
-          String(item.fromUserId) === currentUserId || String(item.toUserId) === currentUserId;
-        if (!isMemberTestimonial && !(isMasterAdmin && activeTab === 'all')) return false;
+        if (activeTab === 'given') {
+          if (item.activityLabel !== 'Testimonial Sent' && !userCandidateIdSet.has(normalizeId(item.fromUserId))) {
+            return false;
+          }
+          if (!userCandidateIdSet.has(normalizeId(item.fromUserId))) return false;
+        } else if (activeTab === 'received') {
+          if (item.activityLabel !== 'Testimonial Received' && !userCandidateIdSet.has(normalizeId(item.toUserId))) {
+            return false;
+          }
+          if (!userCandidateIdSet.has(normalizeId(item.toUserId))) return false;
+        } else if (!isMasterAdmin) {
+          const isMemberTestimonial =
+            userCandidateIdSet.has(normalizeId(item.fromUserId)) ||
+            userCandidateIdSet.has(normalizeId(item.toUserId));
+          if (!isMemberTestimonial) return false;
+        }
       } else if (activeTab === 'given') {
-        const isGiven = String(item.fromUserId) === currentUserId;
-        if (!isGiven && !isMasterAdmin) return false;
-        if (!isGiven && isMasterAdmin && activeTab !== 'all') return false;
+        if (!userCandidateIdSet.has(normalizeId(item.fromUserId))) return false;
       } else if (activeTab === 'received') {
-        const isReceived = String(item.toUserId) === currentUserId;
-        if (!isReceived && !isMasterAdmin) return false;
-        if (!isReceived && isMasterAdmin && activeTab !== 'all') return false;
+        if (!userCandidateIdSet.has(normalizeId(item.toUserId))) return false;
       }
 
       // 2. Type Filtering (All, Referrals, Thank You Slips, Testimonials)
@@ -709,21 +800,29 @@ export function Activity() {
         }
       }
 
-      // 4. Date Range
+      // 4. Date Range (IST bounds)
       if (startDate) {
-        const start = new Date(startDate);
-        start.setHours(0, 0, 0, 0);
+        const { start } = getISTDayBounds(startDate);
         if (item.rawDate < start) return false;
       }
       if (endDate) {
-        const end = new Date(endDate);
-        end.setHours(23, 59, 59, 999);
+        const { end } = getISTDayBounds(endDate);
         if (item.rawDate > end) return false;
       }
 
       return true;
     });
-  }, [allActivities, activeTab, currentUserId, profile?.role, filterType, deferredSearchQuery, startDate, endDate]);
+  }, [allActivities, activeTab, userCandidateIdSet, profile?.role, filterType, deferredSearchQuery, startDate, endDate]);
+
+  // Authorized 9-column Business Value Transaction Details rows for the logged-in user
+  const authorizedBusinessTransactions = useMemo(() => {
+    return buildBusinessTransactions({
+      slips: thankYouSlips,
+      referrals,
+      users: usersList.length > 0 ? usersList : Object.values(usersMap),
+      viewerProfile: profile,
+    });
+  }, [thankYouSlips, referrals, usersList, usersMap, profile]);
 
   // Aggregate stats for the current tab
   const stats = useMemo(() => {
@@ -771,6 +870,9 @@ export function Activity() {
 
       showSuccess(`Referral status updated to ${statusVal}`);
       setSelectedReferralForDetails(prev => prev ? { ...prev, status: statusVal as any } : null);
+      invalidateDocsCache('referrals');
+      window.dispatchEvent(new CustomEvent('referrals-updated'));
+      window.dispatchEvent(new CustomEvent('dashboard-refresh'));
       fetchActivities();
     } catch (err: any) {
       showError(err.message || 'Failed to update status');
@@ -800,15 +902,83 @@ export function Activity() {
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setIsHelpOpen(true)}
-            className="p-1.5 text-neutral-400 hover:text-[#E53935] transition-colors rounded-lg"
-            title="Activity Feed Information"
-            aria-label="Help and instructions"
-          >
-            <HelpCircle size={20} className="text-[#E53935]/80 hover:text-[#E53935]" />
-          </button>
+          <div className="flex items-center gap-2">
+            <ReportExportMenu
+              label="Export"
+              variant="dark"
+              size="sm"
+              getPayload={(): ReportExportPayload => {
+                const activeFilters: { label: string; value: string }[] = [
+                  { label: 'Direction', value: activeTab.toUpperCase() },
+                  { label: 'Activity Type', value: filterType.toUpperCase() },
+                ];
+                if (startDate) activeFilters.push({ label: 'From', value: startDate });
+                if (endDate) activeFilters.push({ label: 'To', value: endDate });
+                if (deferredSearchQuery.trim()) activeFilters.push({ label: 'Search', value: deferredSearchQuery.trim() });
+
+                return {
+                  fileName: `activity_feed_${activeTab}_${filterType}`,
+                  title: 'Activity Feed Report',
+                  subtitle: 'Referrals, Thank You Slips & Testimonials Activity History',
+                  generatedBy: profile?.name || 'Member',
+                  filters: activeFilters,
+                  summary: [
+                    { label: 'Total Activities', value: stats.total },
+                    { label: 'Referrals', value: stats.refCount },
+                    { label: 'Thank You Slips', value: stats.slipCount },
+                    { label: 'Business Value', value: `₹${stats.totalAmount.toLocaleString('en-IN')}` },
+                  ],
+                  sections: [
+                    {
+                      title: 'Activity Records',
+                      columns: [
+                        { header: 'Date', key: 'date' },
+                        { header: 'Activity Type', key: 'type' },
+                        { header: 'Given By', key: 'sender' },
+                        { header: 'Received By', key: 'receiver' },
+                        { header: 'Client / Contact', key: 'contactName' },
+                        { header: 'Category', key: 'category' },
+                        { header: 'Amount (INR)', key: 'amount', align: 'right' },
+                        { header: 'Status', key: 'status' },
+                        { header: 'Notes / Details', key: 'notes' },
+                      ],
+                      rows: filteredActivities.map((item) => ({
+                        date: item.formattedDate || item.date,
+                        type:
+                          item.activityLabel ||
+                          (item.type === 'referral'
+                            ? 'Referral'
+                            : item.type === 'thank_you_slip'
+                            ? 'Thank You Slip'
+                            : 'Testimonial'),
+                        sender: item.senderName,
+                        receiver: item.receiverName,
+                        contactName: item.contactName || '-',
+                        category: item.personCategory || '-',
+                        amount: item.amount && item.amount > 0 ? `₹${Number(item.amount).toLocaleString('en-IN')}` : '-',
+                        status: item.status || '-',
+                        notes:
+                          item.testimonialContent ||
+                          item.requirement ||
+                          item.notes ||
+                          '-',
+                      })),
+                    },
+                  ],
+                };
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={() => setIsHelpOpen(true)}
+              className="p-1.5 text-neutral-400 hover:text-[#E53935] transition-colors rounded-lg"
+              title="Activity Feed Information"
+              aria-label="Help and instructions"
+            >
+              <HelpCircle size={20} className="text-[#E53935]/80 hover:text-[#E53935]" />
+            </button>
+          </div>
         </div>
 
         {/* 2. Tabs Bar: [ GIVEN ] [ RECEIVED ] + [ Filter Icon ] */}
@@ -928,14 +1098,22 @@ export function Activity() {
             <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Referrals</span>
             <span className="text-base font-black text-[#E53935]">{stats.refCount}</span>
           </div>
-          <div className="bg-[#111827] border border-white/5 rounded-xl p-2.5 text-center">
-            <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Business Value</span>
+          <button
+            type="button"
+            onClick={() => setIsBusinessDetailsOpen(true)}
+            className="bg-[#111827] border border-white/5 hover:border-emerald-500/40 rounded-xl p-2.5 text-center transition-all cursor-pointer active:scale-95 group"
+            title="View complete Business Value transaction details"
+          >
+            <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest flex items-center justify-center gap-1">
+              Business Value
+              <ChevronRight size={11} className="text-emerald-400/70 group-hover:translate-x-0.5 transition-transform" />
+            </span>
             <span className="text-base font-black text-emerald-400">
               ₹{stats.totalAmount >= 100000 
                 ? `${(stats.totalAmount / 100000).toFixed(1)}L` 
                 : stats.totalAmount.toLocaleString('en-IN')}
             </span>
-          </div>
+          </button>
         </div>
 
         {/* 3. Continuous Activity Feed List */}
@@ -1253,7 +1431,7 @@ export function Activity() {
             </div>
 
             {/* If Current User is the Receiver: Status Changer & Thank You Slip CTA */}
-            {String(selectedReferralForDetails.toUserId) === currentUserId && (
+            {userCandidateIdSet.has(normalizeId(selectedReferralForDetails.toUserId)) && (
               <div className="p-3.5 bg-[#151C2E] rounded-xl border border-white/10 space-y-3">
                 <span className="text-[11px] font-bold text-white uppercase tracking-wider block">Update Status</span>
                 <div className="flex gap-2">
@@ -1690,6 +1868,16 @@ export function Activity() {
           setIsScheduleOneToOneOpen(false);
           fetchActivities();
         }}
+      />
+
+      {/* 14. Business Value Transaction Details Table Modal */}
+      <BusinessValueDetailsModal
+        isOpen={isBusinessDetailsOpen}
+        onClose={() => setIsBusinessDetailsOpen(false)}
+        title="Business Value — Transaction Details"
+        transactions={authorizedBusinessTransactions}
+        initialDirection="all"
+        loading={loading}
       />
     </div>
   );

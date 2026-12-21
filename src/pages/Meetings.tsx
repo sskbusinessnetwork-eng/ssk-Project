@@ -24,7 +24,11 @@ import {
   ExternalLink,
   PhoneCall,
   Settings2,
-  Wallet
+  Wallet,
+  QrCode,
+  X,
+  Check,
+  Search
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { Avatar } from '../components/Avatar';
@@ -39,8 +43,13 @@ import { startOfWeek, endOfWeek, isSameDay, addDays, addWeeks, addMonths, setDat
 import { safeFormat as format } from '../utils/dateUtils';
 import { cn } from '../lib/utils';
 import { Modal } from '../components/Modal';
+import { ReportExportMenu } from '../components/ReportExportMenu';
+import { ReportExportPayload } from '../utils/reportExport';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { parseTimeTo24h, formatTime12h, parseTo12hParts } from '../utils/timeUtils';
+import { getTodayISTYMD } from '../utils/memberStatus';
+import { extractCleanPhotoUrl, extractMemberExtraData } from '../components/OfflineReferralMemberSelect';
+import { isExcludedAdminMember, resolveMemberCompanyAndCategory } from '../utils/adminExclusion';
 import {
   TIMEZONE_IST,
   getISTNow,
@@ -54,8 +63,20 @@ import {
   isMeetingPending,
   isMeetingUpcomingInIST,
   isSameMeetingDate,
-  formatMeetingDateDisplay
+  formatMeetingDateDisplay,
+  getMeetingExactDateTime
 } from '../utils/recurringMeetingUtils';
+import {
+  MEETING_UPI_QR_IMAGE_URL,
+  MeetingUpiPaymentRecord,
+  isUpiPaymentOption,
+  mapSavedPaymentToDropdownOption,
+  resolveUpdatePaymentAmount,
+  createUpiPaymentRecord,
+  upsertUpiPaymentRecord,
+  buildSingleMemberUpiPersistencePayload
+} from '../utils/meetingUpiPayment';
+import { filterMeetingMembers } from '../utils/meetingMemberSearch';
 
 export {
   isMeetingCompleted,
@@ -65,17 +86,9 @@ export {
   isMeetingPending,
   isMeetingUpcomingInIST,
   isSameMeetingDate,
-  formatMeetingDateDisplay
+  formatMeetingDateDisplay,
+  getMeetingExactDateTime
 };
-
-export function getMeetingExactDateTime(meeting: Meeting): Date {
-  if (!meeting || !meeting.date) return new Date();
-  const parts = parseMeetingDateParts(meeting.date, meeting.time || '07:30');
-  if (parts) {
-    return new Date(parts.timestampMs);
-  }
-  return new Date();
-}
 
 export function getAttendanceDisplay(status?: string) {
   if (!status || status.trim() === '' || status.toUpperCase() === 'PENDING' || status.toUpperCase() === 'NOT MARKED') {
@@ -115,27 +128,37 @@ const getAttendanceStatusColor = (status: string) => {
 interface ModalMemberAttendanceRowProps {
   mId: string;
   memberName: string;
+  companyName: string;
+  businessCategory: string;
   roleLabel: string;
   availableBalance: number;
   existingDebitAmount: number;
   attendanceVal: string;
   memberPayOption: string;
   configuredMeetingAmt: number;
+  upiPaymentRecord?: MeetingUpiPaymentRecord | null;
+  isHighlighted?: boolean;
   onAttendanceChange: (mId: string, newStatus: string) => void;
   onPaymentChange: (mId: string, option: string, availableBalance: number, existingDebitAmount: number) => void;
+  onOpenUpiQr?: (mId: string) => void;
 }
 
 const ModalMemberAttendanceRow = React.memo(function ModalMemberAttendanceRow({
   mId,
   memberName,
+  companyName,
+  businessCategory,
   roleLabel,
   availableBalance,
   existingDebitAmount,
   attendanceVal,
   memberPayOption,
   configuredMeetingAmt,
+  upiPaymentRecord,
+  isHighlighted,
   onAttendanceChange,
   onPaymentChange,
+  onOpenUpiQr,
 }: ModalMemberAttendanceRowProps) {
   const isAttended = attendanceVal === 'Present' || attendanceVal === 'Substitute' || attendanceVal === 'Late';
   const effectiveWalletAvailable = availableBalance + existingDebitAmount;
@@ -146,7 +169,15 @@ const ModalMemberAttendanceRow = React.memo(function ModalMemberAttendanceRow({
     effectiveWalletAvailable < configuredMeetingAmt;
 
   return (
-    <div className="flex flex-col p-4 sm:p-5 gap-3 hover:bg-[#151C2E] transition-colors group">
+    <div
+      data-member-row-id={mId}
+      className={cn(
+        "flex flex-col p-4 sm:p-5 gap-3 transition-colors group",
+        isHighlighted
+          ? "bg-emerald-500/[0.06] ring-1 ring-inset ring-emerald-500/40"
+          : "hover:bg-[#151C2E]"
+      )}
+    >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -158,11 +189,17 @@ const ModalMemberAttendanceRow = React.memo(function ModalMemberAttendanceRow({
               ₹{availableBalance.toLocaleString('en-IN')}
             </span>
           </div>
-          {roleLabel && (
-            <p className="text-[10px] sm:text-[11px] text-neutral-400 font-semibold mt-0.5 truncate uppercase tracking-wider">
-              {roleLabel}
-            </p>
-          )}
+          <div className="flex items-center gap-2 flex-wrap text-[11px] text-neutral-300 font-medium mt-0.5">
+            {roleLabel && (
+              <>
+                <span className="text-primary font-bold uppercase tracking-wider">{roleLabel}</span>
+                <span>&bull;</span>
+              </>
+            )}
+            <span className="text-white font-semibold">Company: {companyName && companyName !== 'Not Available' ? companyName : 'Not Available'}</span>
+            <span>&bull;</span>
+            <span className="text-neutral-400">Category: {businessCategory && businessCategory !== 'Not Available' ? businessCategory : 'Not Available'}</span>
+          </div>
         </div>
         <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 sm:gap-3 w-full sm:w-auto">
           <select
@@ -206,15 +243,37 @@ const ModalMemberAttendanceRow = React.memo(function ModalMemberAttendanceRow({
                 >
                   <option value="" className="bg-[#111827] text-neutral-400">Select Payment *</option>
                   <option value="Not Paid" className="bg-[#111827] text-white">Not Paid</option>
-                  <option value="Paid UPI" className="bg-[#111827] text-white">Paid UPI</option>
+                  <option value="Paid UPI" className="bg-[#111827] text-white">Paid via UPI</option>
                   <option value="Paid Cash" className="bg-[#111827] text-white">Paid Cash</option>
                   <option value="Wallet" className="bg-[#111827] text-white">Wallet (₹{availableBalance})</option>
                 </select>
+                {isUpiPaymentOption(memberPayOption) && onOpenUpiQr && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenUpiQr(mId)}
+                    title="Open UPI QR Code Popup"
+                    className="p-1.5 sm:p-2 rounded-lg bg-blue-500/10 hover:bg-blue-500/20 text-blue-400 border border-blue-500/30 transition-colors cursor-pointer shrink-0"
+                  >
+                    <QrCode size={14} />
+                  </button>
+                )}
               </div>
             </>
           )}
         </div>
       </div>
+      {isAttended && isUpiPaymentOption(memberPayOption) && upiPaymentRecord && (
+        <div className="px-3 py-1.5 rounded-lg bg-blue-500/10 border border-blue-500/20 text-blue-300 text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5">
+            <CheckCircle2 size={12} className="text-emerald-400 shrink-0" />
+            <span>
+              UPI Confirmed &bull; ₹{Number(upiPaymentRecord.amount || configuredMeetingAmt).toLocaleString('en-IN')}
+              {upiPaymentRecord.paymentDate ? ` • ${upiPaymentRecord.paymentDate}` : ''}
+              {upiPaymentRecord.transactionReference ? ` • Ref: ${upiPaymentRecord.transactionReference}` : ''}
+            </span>
+          </span>
+        </div>
+      )}
       {isWalletInsufficient && (
         <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/20 text-red-400 text-xs font-bold flex items-center gap-2">
           <AlertCircle size={14} className="shrink-0" />
@@ -519,6 +578,19 @@ export function Meetings() {
   const [guestInviters, setGuestInviters] = useState<Record<string, any>>({});
   const [upcomingPage, setUpcomingPage] = useState(1);
   const [upcomingPerPage, setUpcomingPerPage] = useState(10);
+  const [upiQrModal, setUpiQrModal] = useState<{
+    isOpen: boolean;
+    memberId: string;
+    memberName: string;
+    transactionReference: string;
+  } | null>(null);
+  const [upiQrError, setUpiQrError] = useState<string | null>(null);
+  const [upiQrImageLoaded, setUpiQrImageLoaded] = useState<boolean>(false);
+  const [upiQrImageError, setUpiQrImageError] = useState<boolean>(false);
+  const [isConfirmingUpiPayment, setIsConfirmingUpiPayment] = useState<boolean>(false);
+  const [memberSearchQuery, setMemberSearchQuery] = useState<string>('');
+  const [selectedSearchMemberId, setSelectedSearchMemberId] = useState<string | null>(null);
+  const [isMemberSearchResultsOpen, setIsMemberSearchResultsOpen] = useState<boolean>(false);
 
   const [defaultSetupData, setDefaultSetupData] = useState({
     adminId: '',
@@ -842,28 +914,34 @@ export function Meetings() {
         const { data: uData } = await supabase.from('users').select('*');
         if (uData) {
           const uMap: Record<string, UserProfile> = {};
-          const uList: UserProfile[] = uData.map((row: any) => {
-            const prof: UserProfile = {
-              uid: row.id,
-              id: row.id,
-              name: row.name || row.displayName || row.full_name || 'Member',
-              email: row.email,
-              phone: row.phone,
-              businessName: row.businessName || row.business_name || '',
-              chapterName: row.chapter_name || row.chapter || '',
-              category: row.category || row.business_category || row.businessCategory || '',
-              role: row.role,
-              position: row.position || '',
-              membershipStatus: row.status || row.membershipStatus || 'ACTIVE',
-              createdAt: row.created_at,
-              photoURL: row.profile_photo,
-              chapter_id: row.chapter_id,
-              adminId: row.admin_id || row.adminId || row.created_by,
-              status: row.status || 'ACTIVE'
-            };
-            uMap[row.id] = prof;
-            return prof;
-          });
+          const uList: UserProfile[] = uData
+            .filter((row: any) => !(row.deleted === true || row.deleted === 'true' || row.status === 'DELETED' || row.membership_status === 'DELETED'))
+            .map((row: any) => {
+              const rawPhoto = row.profile_photo || row.photo_url || row.photoURL || '';
+              const extra = extractMemberExtraData(rawPhoto);
+              const cleanPhoto = extractCleanPhotoUrl(rawPhoto);
+              const prof: UserProfile = {
+                uid: row.id,
+                id: row.id,
+                name: row.name || row.displayName || row.full_name || 'Member',
+                email: row.email,
+                phone: row.phone,
+                businessName: row.businessName || row.business_name || extra.businessName || extra.business_name || '',
+                chapterName: row.chapter_name || row.chapter || '',
+                category: row.category || row.business_category || row.businessCategory || extra.category || extra.business_category || '',
+                role: row.role,
+                position: row.position || extra.position || '',
+                membershipStatus: row.status || row.membershipStatus || 'ACTIVE',
+                createdAt: row.created_at,
+                photoURL: cleanPhoto,
+                chapter_id: row.chapter_id,
+                adminId: row.admin_id || row.adminId || row.created_by,
+                status: row.status || 'ACTIVE'
+              };
+              if (row.id) uMap[row.id] = prof;
+              if (row.uid && row.uid !== row.id) uMap[row.uid] = prof;
+              return prof;
+            });
           setUsersMap(uMap);
           setAllUsers(uList);
         }
@@ -942,7 +1020,8 @@ export function Meetings() {
       isAmountDetailsOpen ||
       isMeetingDetailsModalOpen ||
       isAttendanceReportOpen ||
-      isReadOnlyModalOpen;
+      isReadOnlyModalOpen ||
+      Boolean(upiQrModal?.isOpen);
   }, [
     isUpdateModalOpen,
     isScheduleModalOpen,
@@ -954,21 +1033,20 @@ export function Meetings() {
     isAmountDetailsOpen,
     isMeetingDetailsModalOpen,
     isAttendanceReportOpen,
-    isReadOnlyModalOpen
+    isReadOnlyModalOpen,
+    upiQrModal?.isOpen
   ]);
 
   useEffect(() => {
     if (isUpdateModalOpen && selectedMeeting) {
       let isCancelled = false;
       const getPositionRank = (u: any) => {
-        const role = String(u.role || '').toUpperCase();
         const pos = String(u.position || u.chapter_position || '').toLowerCase();
-        if (role === 'CHAPTER_ADMIN' || pos === 'chapter_admin' || pos === 'chapter admin') return 1;
-        if (pos === 'president') return 2;
-        if (pos.includes('vice')) return 3;
-        if (pos === 'secretary') return 4;
-        if (pos === 'treasurer') return 5;
-        return 6;
+        if (pos === 'president') return 1;
+        if (pos.includes('vice')) return 2;
+        if (pos === 'secretary') return 3;
+        if (pos === 'treasurer') return 4;
+        return 5;
       };
 
       const fetchModalData = async () => {
@@ -978,11 +1056,13 @@ export function Meetings() {
             (selectedMeeting as any).chapterId || 
             (selectedMeeting.adminId ? usersMap[selectedMeeting.adminId]?.chapter_id : null) || 
             (profile?.chapter_id);
+          const allChaptersList = Object.values(chaptersMap);
 
           // Immediately pre-seed modal checklist from already-loaded allUsers so UI responds with zero delay
           if (meetingChapId && allUsers.length > 0) {
             const preSeeded = allUsers
-              .filter((u: any) => u.role !== 'MASTER_ADMIN' && String(u.chapter_id || '') === String(meetingChapId))
+              .filter((u: any) => !(u.deleted === true || u.deleted === 'true' || u.status === 'DELETED' || u.membershipStatus === 'DELETED'))
+              .filter((u: any) => !isExcludedAdminMember(u, allChaptersList) && String(u.chapter_id || '') === String(meetingChapId))
               .sort((a, b) => {
                 const rankA = getPositionRank(a);
                 const rankB = getPositionRank(b);
@@ -994,13 +1074,10 @@ export function Meetings() {
             }
           }
 
-          // Run chapter members, optional admin fallback, and meeting guests concurrently
-          const [cUsersRes, adminUserRes, guestsRes] = await Promise.all([
+          // Run chapter members and meeting guests concurrently
+          const [cUsersRes, guestsRes] = await Promise.all([
             meetingChapId
               ? supabase.from('users').select('*').eq('chapter_id', meetingChapId)
-              : Promise.resolve({ data: null }),
-            meetingChapId && selectedMeeting.adminId
-              ? supabase.from('users').select('*').eq('id', selectedMeeting.adminId).maybeSingle()
               : Promise.resolve({ data: null }),
             supabase.from('guest_invitations').select('*').eq('meeting_id', selectedMeeting.id)
           ]);
@@ -1008,35 +1085,44 @@ export function Meetings() {
           if (isCancelled) return;
 
           if (meetingChapId) {
-            let fetchedList: any[] = cUsersRes?.data ? [...cUsersRes.data] : [];
-            const adminUser = adminUserRes?.data;
-            if (adminUser && !fetchedList.some((u: any) => (u.id || u.uid) === (adminUser.id || adminUser.uid))) {
-              fetchedList.push(adminUser);
-            }
+            const fetchedList: any[] = cUsersRes?.data ? [...cUsersRes.data] : [];
 
             let chapterMembersList: UserProfile[] = [];
             if (fetchedList.length > 0) {
               chapterMembersList = fetchedList
-                .filter((u: any) => u.role !== 'MASTER_ADMIN')
+                .filter((u: any) => !(u.deleted === true || u.deleted === 'true' || u.status === 'DELETED' || u.membership_status === 'DELETED' || u.membershipStatus === 'DELETED'))
+                .filter((u: any) => !isExcludedAdminMember(u, allChaptersList))
                 .filter((u: any) => {
                   const st = String(u.status || u.membership_status || u.membershipStatus || 'ACTIVE').toUpperCase();
                   return st === 'ACTIVE' || st === 'APPROVED' || !u.status;
                 })
-                .map((u: any) => ({
-                  ...u,
-                  uid: u.uid || u.id,
-                  id: u.id || u.uid,
-                  name: getCleanFullName(u.name || u.displayName),
-                  displayName: getCleanFullName(u.name || u.displayName),
-                  position: u.position || u.chapter_position || '',
-                  chapter_position: u.chapter_position || u.position || '',
-                  role: u.role,
-                  chapter_id: u.chapter_id,
-                  businessName: u.business_name || u.businessName || '',
-                  photoURL: u.profile_photo || u.photoURL
-                }));
+                .map((u: any) => {
+                  const rawPhoto = u.profile_photo || u.photoURL || u.photo_url || '';
+                  const extra = extractMemberExtraData(rawPhoto);
+                  const cleanPhoto = extractCleanPhotoUrl(rawPhoto);
+                  const { companyName, businessCategory } = resolveMemberCompanyAndCategory(u);
+                  return {
+                    ...u,
+                    uid: u.uid || u.id,
+                    id: u.id || u.uid,
+                    name: getCleanFullName(u.name || u.displayName),
+                    displayName: getCleanFullName(u.name || u.displayName),
+                    position: u.position || u.chapter_position || extra.position || '',
+                    chapter_position: u.chapter_position || u.position || extra.position || '',
+                    role: u.role,
+                    chapter_id: u.chapter_id,
+                    businessName: companyName !== 'Not Available' ? companyName : '',
+                    category: businessCategory !== 'Not Available' ? businessCategory : '',
+                    phone: u.phone || u.mobile || u.phone_number || u.phoneNumber || u.whatsappNumber || extra.phone || extra.mobile || extra.whatsappNumber || '',
+                    whatsappNumber: u.whatsappNumber || u.whatsapp_number || extra.whatsappNumber || '',
+                    memberId: u.memberId || u.member_id || extra.memberId || '',
+                    photoURL: cleanPhoto
+                  };
+                });
             } else {
-              chapterMembersList = allUsers.filter(u => u.role !== 'MASTER_ADMIN' && u.chapter_id === meetingChapId);
+              chapterMembersList = allUsers.filter(
+                u => !isExcludedAdminMember(u, allChaptersList) && String(u.chapter_id || '') === String(meetingChapId)
+              );
             }
 
             chapterMembersList.sort((a, b) => {
@@ -1797,11 +1883,12 @@ export function Meetings() {
     setSuccess(null);
     try {
       const meetingChapId = selectedMeeting.chapter_id || (selectedMeeting as any).chapterId || (selectedMeeting.adminId ? usersMap[selectedMeeting.adminId]?.chapter_id : null) || profile?.chapter_id;
-      const meetingMembers = modalChapterMembers.length > 0 ? modalChapterMembers : members.filter(m => {
-        if (m.role === 'MASTER_ADMIN') return false;
+      const allChaptersList = Object.values(chaptersMap);
+      const rawMeetingMembers = modalChapterMembers.length > 0 ? modalChapterMembers : members.filter(m => {
         const mChap = m.chapter_id || (m as any)?.chapterId;
         return Boolean(mChap && meetingChapId && String(mChap).trim() === String(meetingChapId).trim());
       });
+      const meetingMembers = rawMeetingMembers.filter(m => !isExcludedAdminMember(m, allChaptersList));
       
       const cleanAttendance: Record<string, string> = {};
       let hasPendingMembers = false;
@@ -1917,9 +2004,9 @@ export function Meetings() {
 
         if (isAttended) {
           const pOption = tempPaymentOptions[mId] || '';
-          if (pOption.startsWith('Paid') || pOption === 'Wallet') {
+          if (pOption.startsWith('Paid') || pOption === 'Wallet' || isUpiPaymentOption(pOption)) {
             finalPaymentStatus[mId] = 'PAID';
-            if (pOption === 'Paid UPI') finalPaymentMethods[mId] = 'UPI';
+            if (isUpiPaymentOption(pOption)) finalPaymentMethods[mId] = 'UPI';
             else if (pOption === 'Paid Cash') finalPaymentMethods[mId] = 'CASH';
             else if (pOption === 'Wallet') finalPaymentMethods[mId] = 'WALLET';
             else finalPaymentMethods[mId] = 'UPI';
@@ -1949,9 +2036,9 @@ export function Meetings() {
             finalAmountCollected[guest.id] = gAmt;
             if (gAmt > 0) {
               const gOption = tempPaymentOptions[guest.id] || '';
-              if (gOption.startsWith('Paid') || gOption === 'Wallet') {
+              if (gOption.startsWith('Paid') || gOption === 'Wallet' || isUpiPaymentOption(gOption)) {
                 finalPaymentStatus[guest.id] = 'PAID';
-                if (gOption === 'Paid UPI') finalPaymentMethods[guest.id] = 'UPI';
+                if (isUpiPaymentOption(gOption)) finalPaymentMethods[guest.id] = 'UPI';
                 else if (gOption === 'Paid Cash') finalPaymentMethods[guest.id] = 'CASH';
                 else if (gOption === 'Wallet') finalPaymentMethods[guest.id] = 'WALLET';
                 else finalPaymentMethods[guest.id] = 'UPI';
@@ -1962,6 +2049,23 @@ export function Meetings() {
           }
         }
       }
+
+      const existingUpiRecords: Record<string, MeetingUpiPaymentRecord> = {
+        ...(((selectedMeeting.memberNotes || (selectedMeeting as any).member_notes || {}).__upiPaymentRecords as Record<string, MeetingUpiPaymentRecord>) || {}),
+        ...(((tempMemberNotes as any)?.__upiPaymentRecords as Record<string, MeetingUpiPaymentRecord>) || {})
+      };
+      const syncedUpiRecords: Record<string, MeetingUpiPaymentRecord> = {};
+      Object.entries(existingUpiRecords).forEach(([recMemberId, rec]) => {
+        if (!rec) return;
+        const mStatus = finalPaymentStatus[recMemberId];
+        const mMethod = finalPaymentMethods[recMemberId];
+        if (mStatus === 'PAID' && mMethod === 'UPI') {
+          syncedUpiRecords[recMemberId] = {
+            ...rec,
+            amount: finalAmountCollected[recMemberId] ?? rec.amount
+          };
+        }
+      });
 
       const updatedMemberNotes = {
         ...(tempMemberNotes || {}),
@@ -1978,7 +2082,8 @@ export function Meetings() {
         __meetingAmount: configuredMeetingAmt,
         __paymentStatus: finalPaymentStatus,
         __paymentMethods: finalPaymentMethods,
-        __amountCollected: finalAmountCollected
+        __amountCollected: finalAmountCollected,
+        __upiPaymentRecords: syncedUpiRecords
       };
 
       const targetMeetingId = selectedMeeting.id;
@@ -1989,7 +2094,7 @@ export function Meetings() {
       // Validate and process automatic Wallet deductions / reversals before completing meeting save
       const walletSyncResult = await walletService.validateAndSyncMeetingWalletPayments({
         meetingId: targetMeetingId,
-        meetingDate: effectiveDate || new Date().toISOString().split('T')[0],
+        meetingDate: effectiveDate || getTodayISTYMD(),
         meetingTitle: selectedMeeting.title || selectedMeeting.topic || `${getChapterName(selectedMeeting)} Meeting`,
         chapterMembers: meetingMembers,
         attendanceMap: cleanAttendance || {},
@@ -2540,18 +2645,18 @@ export function Meetings() {
     const meetingChapId = selectedMeeting?.chapter_id || (selectedMeeting?.adminId ? usersMap[selectedMeeting.adminId]?.chapter_id : null) || profile?.chapter_id;
     const getPositionRank = (u: any) => {
       const label = getMemberPositionLabel(u);
-      if (label === 'CHAPTER ADMIN') return 1;
-      if (label === 'PRESIDENT') return 2;
-      if (label === 'VICE PRESIDENT') return 3;
-      if (label === 'TREASURER') return 4;
-      return 5;
+      if (label === 'PRESIDENT') return 1;
+      if (label === 'VICE PRESIDENT') return 2;
+      if (label === 'TREASURER') return 3;
+      return 4;
     };
-    const baseMembers = modalChapterMembers.length > 0
+    const allChaptersList = Object.values(chaptersMap);
+    const baseMembers = (modalChapterMembers.length > 0
       ? modalChapterMembers
-      : members.filter(m => {
-          if (m.role === 'MASTER_ADMIN') return false;
-          return Boolean(m.chapter_id && meetingChapId && String(m.chapter_id).trim() === String(meetingChapId).trim());
-        });
+      : members.filter(m =>
+          Boolean(m.chapter_id && meetingChapId && String(m.chapter_id).trim() === String(meetingChapId).trim())
+        )
+    ).filter(m => !isExcludedAdminMember(m, allChaptersList));
 
     const sorted = [...baseMembers].sort((a, b) => {
       const rankA = getPositionRank(a);
@@ -2563,6 +2668,26 @@ export function Meetings() {
     return sorted.map((member) => {
       const mId = String(member.id || member.uid || '');
       const roleLabel = getMemberPositionLabel(member);
+      const rawExtra = extractMemberExtraData((member as any).profile_photo || member.photoURL || '');
+      const mobileNumber = String(
+        member.phone ||
+        (member as any).mobile ||
+        (member as any).phone_number ||
+        (member as any).phoneNumber ||
+        member.whatsappNumber ||
+        (member as any).whatsapp_number ||
+        rawExtra.phone ||
+        rawExtra.mobile ||
+        rawExtra.whatsappNumber ||
+        ''
+      ).trim();
+      const memberCode = String(
+        member.memberId ||
+        (member as any).member_id ||
+        rawExtra.memberId ||
+        ''
+      ).trim();
+      const { companyName, businessCategory } = resolveMemberCompanyAndCategory(member);
       const walletSummary = walletService.getMemberWalletSummary(member);
       const existingMeetingDebit = selectedMeeting?.id
         ? walletSummary.transactions.find(
@@ -2572,12 +2697,32 @@ export function Meetings() {
       return {
         mId,
         memberName: member.name || member.displayName || 'Unknown Member',
+        companyName,
+        businessCategory,
+        mobileNumber,
+        memberCode,
         roleLabel,
         availableBalance: walletSummary.availableBalance,
         existingDebitAmount: existingMeetingDebit ? Number(existingMeetingDebit.amount) || 0 : 0,
       };
     });
   }, [isUpdateModalOpen, selectedMeeting, modalChapterMembers, members, usersMap, chaptersMap, profile?.chapter_id]);
+
+  const searchMatchedModalMembers = useMemo(
+    () => filterMeetingMembers(preparedModalMembers, memberSearchQuery),
+    [preparedModalMembers, memberSearchQuery]
+  );
+
+  const displayedModalMembers = useMemo(() => {
+    if (selectedSearchMemberId) {
+      const matched = preparedModalMembers.filter(m => m.mId === selectedSearchMemberId);
+      if (matched.length > 0) return matched;
+    }
+    if (memberSearchQuery.trim()) {
+      return searchMatchedModalMembers;
+    }
+    return preparedModalMembers;
+  }, [preparedModalMembers, searchMatchedModalMembers, selectedSearchMemberId, memberSearchQuery]);
 
   const modalPaymentSummary = useMemo(() => {
     const rawNotes: any = selectedMeeting?.memberNotes || (selectedMeeting as any)?.member_notes || {};
@@ -2621,7 +2766,7 @@ export function Meetings() {
       const isAttended = ['PRESENT', 'YES', 'SUBSTITUTE', 'LATE'].includes(att);
       const payOpt = String(tempPaymentOptions[mId] ?? tempPaymentOptions[lowerId] ?? '').trim();
 
-      if (isAttended && (payOpt.startsWith('Paid') || payOpt === 'Wallet')) {
+      if (isAttended && (payOpt.startsWith('Paid') || payOpt === 'Wallet' || isUpiPaymentOption(payOpt))) {
         const rawMemberAmt = Number(tempAmount[mId] ?? tempAmount[lowerId] ?? 0) || 0;
         const memberAmt =
           tempMeetingAmount !== '' && tempMeetingAmount !== undefined
@@ -2630,7 +2775,7 @@ export function Meetings() {
               ? rawMemberAmt
               : configuredAmt;
 
-        if (payOpt === 'Paid UPI') {
+        if (isUpiPaymentOption(payOpt)) {
           totalUpiPayment += memberAmt;
         } else if (payOpt === 'Paid Cash') {
           totalCashPayment += memberAmt;
@@ -2671,12 +2816,219 @@ export function Meetings() {
     };
   }, [selectedMeeting, tempMeetingAmount, meetingGuests, modalChapterMembers, tempAttendance, tempPaymentOptions, tempAmount, tempGuestAttendance]);
 
+  const activeUpiQrAmount = useMemo(() => {
+    if (!upiQrModal) return configuredModalMeetingAmt;
+    return resolveUpdatePaymentAmount(configuredModalMeetingAmt, tempAmount[upiQrModal.memberId]);
+  }, [upiQrModal, configuredModalMeetingAmt, tempAmount]);
+
+  const openUpiQrModalForMember = useCallback((mId: string) => {
+    const matchedMember =
+      preparedModalMembers.find(r => r.mId === mId) ||
+      modalChapterMembers.find(m => String(m.id || m.uid) === mId);
+    const resolvedName =
+      (matchedMember as any)?.memberName ||
+      getCleanFullName((matchedMember as any)?.name || (matchedMember as any)?.displayName) ||
+      'Member';
+    const existingRecords: Record<string, MeetingUpiPaymentRecord> = {
+      ...(((selectedMeeting?.memberNotes || (selectedMeeting as any)?.member_notes || {}).__upiPaymentRecords as Record<string, MeetingUpiPaymentRecord>) || {}),
+      ...(((tempMemberNotes as any)?.__upiPaymentRecords as Record<string, MeetingUpiPaymentRecord>) || {})
+    };
+    const existingRef = existingRecords[mId]?.transactionReference || '';
+
+    setUpiQrError(null);
+    setUpiQrImageError(false);
+    setUpiQrImageLoaded(false);
+    setUpiQrModal({
+      isOpen: true,
+      memberId: mId,
+      memberName: resolvedName,
+      transactionReference: existingRef
+    });
+  }, [preparedModalMembers, modalChapterMembers, selectedMeeting, tempMemberNotes]);
+
+  const handleCloseUpiQrModal = useCallback(() => {
+    if (isConfirmingUpiPayment) return;
+    setUpiQrModal(null);
+    setUpiQrError(null);
+  }, [isConfirmingUpiPayment]);
+
+  useEffect(() => {
+    if (!upiQrModal?.isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleCloseUpiQrModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [upiQrModal?.isOpen, handleCloseUpiQrModal]);
+
+  const handleConfirmUpiPayment = useCallback(async () => {
+    if (!upiQrModal?.isOpen || !selectedMeeting) return;
+    if (isConfirmingUpiPayment) return;
+
+    if (!canUserUpdateMeeting(selectedMeeting)) {
+      const authErr = 'Only Chapter Admin or Position Holders can confirm meeting payments.';
+      setUpiQrError(authErr);
+      showError(authErr);
+      return;
+    }
+
+    const { memberId, memberName, transactionReference } = upiQrModal;
+    const confirmedAmount = resolveUpdatePaymentAmount(configuredModalMeetingAmt, tempAmount[memberId]);
+    const existingUpiRecords: Record<string, MeetingUpiPaymentRecord> = {
+      ...(((selectedMeeting.memberNotes || (selectedMeeting as any).member_notes || {}).__upiPaymentRecords as Record<string, MeetingUpiPaymentRecord>) || {}),
+      ...(((tempMemberNotes as any)?.__upiPaymentRecords as Record<string, MeetingUpiPaymentRecord>) || {})
+    };
+
+    const newRecord = createUpiPaymentRecord({
+      meetingId: selectedMeeting.id,
+      memberId,
+      memberName,
+      amount: confirmedAmount,
+      paymentDate: getTodayISTYMD(),
+      transactionReference,
+      confirmedBy: profile?.uid || profile?.id || '',
+      confirmedByName: profile?.name || profile?.displayName || 'Chapter Admin'
+    });
+
+    const upsertRes = upsertUpiPaymentRecord(existingUpiRecords, newRecord);
+    if (!upsertRes.ok) {
+      const dupErr = upsertRes.error || 'Duplicate UPI payment record detected.';
+      setUpiQrError(dupErr);
+      showError(dupErr);
+      return;
+    }
+
+    setIsConfirmingUpiPayment(true);
+    setUpiQrError(null);
+
+    try {
+      const currentAtt = tempAttendance[memberId] && tempAttendance[memberId] !== 'Pending'
+        ? tempAttendance[memberId]
+        : 'Present';
+      const persistencePayload = buildSingleMemberUpiPersistencePayload({
+        meeting: selectedMeeting,
+        memberId,
+        attendanceStatus: currentAtt,
+        record: newRecord,
+        mergedUpiRecords: upsertRes.records,
+        configuredMeetingAmount: configuredModalMeetingAmt
+      });
+
+      let apiRejected = false;
+      let apiSuccess = false;
+      try {
+        const callerId = profile?.uid || profile?.id;
+        const apiRes = await fetchWithTimeout('/api/meetings/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            meetingId: selectedMeeting.id,
+            callerId,
+            meetingAmount: persistencePayload.meetingAmount,
+            attendance: persistencePayload.attendance,
+            amountCollected: persistencePayload.amountCollected,
+            paymentStatus: persistencePayload.paymentStatus,
+            paymentMethods: persistencePayload.paymentMethods,
+            memberNotes: persistencePayload.memberNotes
+          })
+        }, 8_000);
+
+        const text = await apiRes.text();
+        let resData: any = null;
+        try {
+          resData = text ? JSON.parse(text) : null;
+        } catch {
+          resData = null;
+        }
+
+        if (apiRes.ok && resData?.success) {
+          apiSuccess = true;
+        } else if (apiRes.status === 403 || apiRes.status === 409 || apiRes.status === 400) {
+          apiRejected = true;
+          const serverMsg = resData?.message || resData?.error || 'Payment confirmation failed.';
+          setUpiQrError(serverMsg);
+          showError(serverMsg);
+          return;
+        }
+      } catch (apiErr) {
+        console.warn('UPI payment API confirm notice:', apiErr);
+      }
+
+      if (!apiRejected && !apiSuccess) {
+        await databaseService.update('meetings', selectedMeeting.id, {
+          updated_at: new Date().toISOString(),
+          attendance: persistencePayload.attendance,
+          amount_collected: persistencePayload.amountCollected,
+          amountCollected: persistencePayload.amountCollected,
+          payment_status: persistencePayload.paymentStatus,
+          paymentStatus: persistencePayload.paymentStatus,
+          payment_methods: persistencePayload.paymentMethods,
+          paymentMethods: persistencePayload.paymentMethods,
+          meeting_amount: persistencePayload.meetingAmount,
+          meetingAmount: persistencePayload.meetingAmount,
+          member_notes: persistencePayload.memberNotes
+        });
+      }
+
+      setTempPaymentOptions(prev => ({ ...prev, [memberId]: 'Paid UPI' }));
+      setTempAmount(prev => ({ ...prev, [memberId]: confirmedAmount }));
+      setTempMemberNotes(prev => ({
+        ...prev,
+        ...persistencePayload.memberNotes
+      }));
+      setSelectedMeeting(prev => prev && String(prev.id) === String(selectedMeeting.id) ? {
+        ...prev,
+        attendance: persistencePayload.attendance,
+        paymentStatus: persistencePayload.paymentStatus,
+        paymentMethods: persistencePayload.paymentMethods,
+        amountCollected: persistencePayload.amountCollected,
+        meetingAmount: persistencePayload.meetingAmount,
+        memberNotes: persistencePayload.memberNotes
+      } : prev);
+      setMeetings(prev => prev.map(m => String(m.id) === String(selectedMeeting.id) ? {
+        ...m,
+        attendance: persistencePayload.attendance,
+        paymentStatus: persistencePayload.paymentStatus,
+        paymentMethods: persistencePayload.paymentMethods,
+        amountCollected: persistencePayload.amountCollected,
+        meetingAmount: persistencePayload.meetingAmount,
+        memberNotes: persistencePayload.memberNotes
+      } : m));
+
+      setError(null);
+      setUpiQrModal(null);
+      triggerSuccessToast(
+        upsertRes.isDuplicateSameRecord
+          ? `UPI payment details updated for ${memberName}.`
+          : `UPI payment confirmed for ${memberName}!`
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to confirm UPI payment. Please try again.';
+      setUpiQrError(msg);
+      showError(msg);
+    } finally {
+      setIsConfirmingUpiPayment(false);
+    }
+  }, [
+    upiQrModal,
+    selectedMeeting,
+    isConfirmingUpiPayment,
+    configuredModalMeetingAmt,
+    tempAmount,
+    tempMemberNotes,
+    tempAttendance,
+    profile,
+    canUserUpdateMeeting
+  ]);
+
   const handleModalMemberAttendanceChange = useCallback((mId: string, newStatus: string) => {
     setTempAttendance(prev => ({ ...prev, [mId]: newStatus as any }));
     if (newStatus === 'Present' || newStatus === 'Substitute' || newStatus === 'Late') {
       setTempPaymentOptions(prevOpts => {
         const opt = prevOpts[mId] || '';
-        if (opt && (opt.startsWith('Paid') || opt === 'Wallet')) {
+        if (opt && (opt.startsWith('Paid') || opt === 'Wallet' || isUpiPaymentOption(opt))) {
           setTempAmount(prev => ({ ...prev, [mId]: configuredModalMeetingAmt }));
         } else {
           setTempAmount(prev => ({ ...prev, [mId]: 0 }));
@@ -2700,8 +3052,15 @@ export function Meetings() {
     availableBalance: number,
     existingDebitAmount: number
   ) => {
+    if (isUpiPaymentOption(option)) {
+      // Do NOT mark payment as Paid just because Paid via UPI was selected.
+      // Open QR popup and require explicit Confirm Payment workflow.
+      openUpiQrModalForMember(mId);
+      return;
+    }
+
     setTempPaymentOptions(prev => ({ ...prev, [mId]: option }));
-    if (option === 'Paid UPI' || option === 'Paid Cash' || option === 'Wallet') {
+    if (option === 'Paid Cash' || option === 'Wallet') {
       setTempAmount(prev => ({
         ...prev,
         [mId]: configuredModalMeetingAmt > 0 ? configuredModalMeetingAmt : (Number(prev[mId]) || 0)
@@ -2721,7 +3080,7 @@ export function Meetings() {
     } else {
       setError(null);
     }
-  }, [configuredModalMeetingAmt]);
+  }, [configuredModalMeetingAmt, openUpiQrModalForMember]);
 
   const getSavedMeetingPaymentTotals = (meeting: Meeting | null | undefined) => {
     if (!meeting) return { totalUpi: 0, totalCash: 0, totalWallet: 0, totalCollected: 0 };
@@ -2807,6 +3166,9 @@ export function Meetings() {
   };
 
   const handleOpenUpdateMeetingModal = (meeting: Meeting) => {
+    setMemberSearchQuery('');
+    setSelectedSearchMemberId(null);
+    setIsMemberSearchResultsOpen(false);
     setSelectedMeeting(meeting);
     const normalizedAttendance: Record<string, any> = {};
     if (meeting.attendance) {
@@ -2884,7 +3246,10 @@ export function Meetings() {
       if (uid.startsWith('_')) return;
       if (uid.includes('-') && uid !== uid.toLowerCase() && allUids.has(uid.toLowerCase())) return;
       
-      initPaymentOptions[uid] = '';
+      const rawPStatus = savedPaymentStatus[uid] ?? savedPaymentStatus[uid.toLowerCase()];
+      const rawPMethod = savedPaymentMethods[uid] ?? savedPaymentMethods[uid.toLowerCase()];
+      const rawAtt = normalizedAttendance[uid] ?? normalizedAttendance[uid.toLowerCase()];
+      initPaymentOptions[uid] = mapSavedPaymentToDropdownOption(rawPStatus, rawPMethod, rawAtt);
 
       if (Number(cleanAmountMap[uid]) > 0) {
         initAmount[uid] = Number(cleanAmountMap[uid]);
@@ -2928,8 +3293,19 @@ export function Meetings() {
 
   const renderMeetingSummary = (meeting: Meeting, guests: any[]) => {
     const meetingChapId = meeting.chapter_id || (meeting as any).chapterId || (meeting.adminId ? usersMap[meeting.adminId]?.chapter_id : null);
-    const chapMembers = allUsers.filter(u => u.role !== 'MASTER_ADMIN' && meetingChapId && u.chapter_id === meetingChapId);
-    const totalMembers = chapMembers.length || Object.keys(meeting.attendance || {}).length;
+    const allChaptersList = Object.values(chaptersMap);
+    const excludedAdminIdSet = new Set<string>(
+      allUsers
+        .filter(u => isExcludedAdminMember(u, allChaptersList))
+        .flatMap(u => [u.id, u.uid].filter(Boolean).map(id => String(id)))
+    );
+    const chapMembers = allUsers.filter(
+      u => !isExcludedAdminMember(u, allChaptersList) && meetingChapId && String(u.chapter_id || '') === String(meetingChapId)
+    );
+    const nonAdminAttendanceEntries = Object.entries(meeting.attendance || {}).filter(
+      ([id]) => !excludedAdminIdSet.has(String(id))
+    );
+    const totalMembers = chapMembers.length || nonAdminAttendanceEntries.length;
     
     let presentCount = 0;
     let absentCount = 0;
@@ -2937,7 +3313,8 @@ export function Meetings() {
     let medicalCount = 0;
     
     chapMembers.forEach(m => {
-      const st = (meeting.attendance?.[m.uid] || '').toUpperCase();
+      const rawAtt = (m.id ? meeting.attendance?.[m.id] : undefined) ?? (m.uid ? meeting.attendance?.[m.uid] : undefined) ?? '';
+      const st = String(rawAtt).toUpperCase();
       if (st === 'PRESENT' || st === 'YES') {
         presentCount++;
       } else if (st === 'SUBSTITUTE') {
@@ -2952,8 +3329,8 @@ export function Meetings() {
       }
     });
     
-    if (chapMembers.length === 0 && meeting.attendance) {
-       Object.values(meeting.attendance).forEach(st => {
+    if (chapMembers.length === 0 && nonAdminAttendanceEntries.length > 0) {
+       nonAdminAttendanceEntries.forEach(([, st]) => {
           const uSt = String(st).toUpperCase();
           if (uSt === 'PRESENT' || uSt === 'YES') presentCount++;
           else if (uSt === 'SUBSTITUTE') { substituteCount++; presentCount++; }
@@ -3030,6 +3407,143 @@ export function Meetings() {
     );
   };
 
+  const buildMeetingsExportPayload = (): ReportExportPayload => {
+    const allChaptersList = Object.values(chaptersMap);
+    const excludedAdminIdSet = new Set<string>(
+      allUsers
+        .filter(u => isExcludedAdminMember(u, allChaptersList))
+        .flatMap(u => [u.id, u.uid].filter(Boolean).map(id => String(id)))
+    );
+    const scopedMeetings = isMasterAdmin && !selectedAdminId ? meetings : filteredMeetings;
+    return {
+      title: 'Meetings & Attendance Report',
+      subtitle: 'Chapter schedule and meeting attendance roster',
+      fileName: 'meetings_attendance_report',
+      generatedBy: profile?.name || profile?.displayName || 'Member',
+      orientation: 'landscape',
+      summary: [
+        { label: 'Total Meetings', value: scopedMeetings.length },
+        { label: 'Upcoming / Pending', value: upcomingTableMeetings.length },
+        { label: 'Completed', value: completedMeetings.length }
+      ],
+      sections: [
+        {
+          title: 'Meeting Schedule & Attendance',
+          columns: [
+            { key: 'title', header: 'Meeting Title' },
+            { key: 'date', header: 'Date' },
+            { key: 'time', header: 'Time' },
+            { key: 'location', header: 'Location' },
+            { key: 'status', header: 'Status', align: 'center' },
+            { key: 'attendees', header: 'Attendees Count', align: 'center' }
+          ],
+          rows: scopedMeetings.map(m => {
+            const validAttendeeCount = Object.keys(m.attendance || {}).filter(
+              id => !excludedAdminIdSet.has(String(id))
+            ).length;
+            return {
+              title: m.title || m.topic || 'Chapter Meeting',
+              date: m.date || '',
+              time: m.time || '',
+              location: m.location || '',
+              status: isMeetingDone(m) ? 'Completed' : m.isCancelled ? 'Cancelled' : isMeetingPending(m) ? 'Pending' : 'Upcoming',
+              attendees: validAttendeeCount
+            };
+          }),
+          emptyMessage: 'No meetings found.'
+        }
+      ]
+    };
+  };
+
+  const buildAttendanceReportExportPayload = (): ReportExportPayload => {
+    if (!reportMeeting) return { title: 'Attendance Report', sections: [] };
+    const meetingChapId = reportMeeting.chapter_id || (reportMeeting as any).chapterId || (reportMeeting.adminId ? usersMap[reportMeeting.adminId]?.chapter_id : null);
+    const allChaptersList = Object.values(chaptersMap);
+    const members = allUsers.filter(
+      u => !isExcludedAdminMember(u, allChaptersList) && meetingChapId && String(u.chapter_id || '') === String(meetingChapId)
+    );
+    
+    const chapterName = getChapterName(reportMeeting);
+    const meetingDate = reportMeeting.date ? formatMeetingDateDisplay(reportMeeting.date, reportMeeting.time, 'full') : 'N/A';
+
+    const memberRows = members.map(m => {
+      const rawStatus = (m.id ? reportMeeting.attendance?.[m.id] : undefined) ?? (m.uid ? reportMeeting.attendance?.[m.uid] : undefined);
+      const displayStatus = getAttendanceDisplay(rawStatus);
+      const fee = (m.id ? reportMeeting.amountCollected?.[m.id] : undefined) ?? (m.uid ? reportMeeting.amountCollected?.[m.uid] : undefined) ?? 0;
+      const { companyName, businessCategory } = resolveMemberCompanyAndCategory(m);
+      const roleLabel = getMemberPositionLabel(m) || 'Member';
+
+      return {
+        memberName: m.name || m.displayName || 'Unnamed Member',
+        companyName,
+        businessCategory,
+        chapterName,
+        meetingDate,
+        role: roleLabel,
+        attendanceStatus: displayStatus.label,
+        amountCollected: `₹${Number(fee).toLocaleString()}`
+      };
+    });
+
+    const guestRows = (reportGuests || []).map(g => ({
+      memberName: g.guest_name || g.name || 'Guest',
+      companyName: g.company_name || g.companyName || 'Not Available',
+      businessCategory: g.business_category || g.category || 'Not Available',
+      chapterName,
+      meetingDate,
+      role: 'Guest',
+      attendanceStatus: g.attendance_status || g.status || 'Pending',
+      amountCollected: `₹${Number(g.amount || 0).toLocaleString()}`
+    }));
+
+    return {
+      title: 'Meeting Attendance Report',
+      subtitle: `${chapterName} • Date: ${meetingDate}`,
+      fileName: `attendance_report_${reportMeeting.date || 'meeting'}`,
+      generatedBy: profile?.name || profile?.displayName || 'Admin',
+      orientation: 'landscape',
+      summary: [
+        { label: 'Chapter', value: chapterName },
+        { label: 'Meeting Date', value: meetingDate },
+        { label: 'Total Members', value: members.length },
+        { label: 'Total Guests', value: (reportGuests || []).length }
+      ],
+      sections: [
+        {
+          title: 'Member Attendance Roster',
+          columns: [
+            { key: 'memberName', header: 'Member Name' },
+            { key: 'companyName', header: 'Company Name' },
+            { key: 'businessCategory', header: 'Business Category' },
+            { key: 'chapterName', header: 'Chapter Name' },
+            { key: 'meetingDate', header: 'Meeting Date' },
+            { key: 'role', header: 'Role' },
+            { key: 'attendanceStatus', header: 'Attendance Status', align: 'center' as const },
+            { key: 'amountCollected', header: 'Amount Collected', align: 'right' as const }
+          ],
+          rows: memberRows,
+          emptyMessage: 'No member records found for this chapter.'
+        },
+        ...(guestRows.length > 0 ? [{
+          title: `Guest Attendees (${guestRows.length})`,
+          columns: [
+            { key: 'memberName', header: 'Guest Name' },
+            { key: 'companyName', header: 'Company Name' },
+            { key: 'businessCategory', header: 'Business Category' },
+            { key: 'chapterName', header: 'Chapter Name' },
+            { key: 'meetingDate', header: 'Meeting Date' },
+            { key: 'role', header: 'Role' },
+            { key: 'attendanceStatus', header: 'Attendance Status', align: 'center' as const },
+            { key: 'amountCollected', header: 'Amount Collected', align: 'right' as const }
+          ],
+          rows: guestRows,
+          emptyMessage: 'No guest records found.'
+        }] : [])
+      ]
+    };
+  };
+
   return (
     <div className="space-y-8 max-w-7xl mx-auto px-4 sm:px-6 lg:px-6 py-6 md:py-8">
       <header className="flex flex-col md:flex-row md:items-center justify-between gap-6 border-b border-white/5 pb-6">
@@ -3066,37 +3580,40 @@ export function Meetings() {
           </div>
         )}
 
-        {isChapterAdmin && (
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full md:w-auto">
-            <button
-              onClick={handleOpenDefaultSetupModal}
-              className="flex items-center justify-center gap-2 h-11 px-5 bg-[#151C2E] text-white border border-white/5 rounded-[12px] text-xs font-bold uppercase tracking-wider hover:bg-[#1C2538] transition-all active:scale-95 shadow-sm cursor-pointer"
-            >
-              <Settings size={14} />
-              <span>Default Setup</span>
-            </button>
-            <button
-              onClick={async () => {
-                const targetChapterId = isMasterAdmin ? selectedAdminId : profile?.chapter_id;
-                const venue = await fetchChapterMeetingVenue(targetChapterId);
-                const defaultAmtStr = defaultSetupData.meetingAmount !== '' && defaultSetupData.meetingAmount !== undefined && defaultSetupData.meetingAmount !== null
-                  ? String(defaultSetupData.meetingAmount)
-                  : '';
-                setScheduleData(prev => ({ 
-                  ...prev, 
-                  adminId: targetChapterId || profile?.chapter_id || '',
-                  location: venue,
-                  meetingAmount: defaultAmtStr
-                }));
-                setIsScheduleModalOpen(true);
-              }}
-              className="flex items-center justify-center gap-2 h-11 px-5 bg-primary text-white rounded-[12px] text-xs font-bold uppercase tracking-wider hover:bg-primary/90 transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10"
-            >
-              <Calendar size={14} />
-              <span>Schedule Meeting</span>
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
+          <ReportExportMenu getPayload={buildMeetingsExportPayload} variant="dark" />
+          {isChapterAdmin && (
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full md:w-auto">
+              <button
+                onClick={handleOpenDefaultSetupModal}
+                className="flex items-center justify-center gap-2 h-11 px-5 bg-[#151C2E] text-white border border-white/5 rounded-[12px] text-xs font-bold uppercase tracking-wider hover:bg-[#1C2538] transition-all active:scale-95 shadow-sm cursor-pointer"
+              >
+                <Settings size={14} />
+                <span>Default Setup</span>
+              </button>
+              <button
+                onClick={async () => {
+                  const targetChapterId = isMasterAdmin ? selectedAdminId : profile?.chapter_id;
+                  const venue = await fetchChapterMeetingVenue(targetChapterId);
+                  const defaultAmtStr = defaultSetupData.meetingAmount !== '' && defaultSetupData.meetingAmount !== undefined && defaultSetupData.meetingAmount !== null
+                    ? String(defaultSetupData.meetingAmount)
+                    : '';
+                  setScheduleData(prev => ({ 
+                    ...prev, 
+                    adminId: targetChapterId || profile?.chapter_id || '',
+                    location: venue,
+                    meetingAmount: defaultAmtStr
+                  }));
+                  setIsScheduleModalOpen(true);
+                }}
+                className="flex items-center justify-center gap-2 h-11 px-5 bg-primary text-white rounded-[12px] text-xs font-bold uppercase tracking-wider hover:bg-primary/90 transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10"
+              >
+                <Calendar size={14} />
+                <span>Schedule Meeting</span>
+              </button>
+            </div>
+          )}
+        </div>
       </header>
 
       {fetchError && (
@@ -3649,9 +4166,19 @@ export function Meetings() {
               {success}
             </div>
           )}
-          <div className="p-4 bg-emerald-500/10 rounded-[16px] border border-emerald-500/20">
-            <p className="text-xs font-bold text-emerald-400 uppercase tracking-wider">Meeting Update</p>
-            <p className="text-sm font-bold text-white">Update meeting details, attendance, and amounts</p>
+          <div className="p-4 bg-emerald-500/10 rounded-[16px] border border-emerald-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold text-emerald-400 uppercase tracking-wider">Meeting Update</p>
+              <p className="text-sm font-bold text-white">Update meeting details, attendance, and amounts</p>
+            </div>
+            <div className="flex items-center gap-2 text-xs font-bold">
+              <span className="px-3 py-1.5 rounded-lg bg-[#111827] border border-white/5 text-neutral-300">
+                Total Members: <strong className="text-white">{preparedModalMembers.length}</strong>
+              </span>
+              <span className="px-3 py-1.5 rounded-lg bg-[#111827] border border-white/5 text-neutral-300">
+                Total Guests: <strong className="text-white">{meetingGuests.length}</strong>
+              </span>
+            </div>
           </div>
 
           <div className="bg-[#111827] rounded-[16px] border border-white/5 overflow-hidden p-4 space-y-4">
@@ -3817,30 +4344,163 @@ export function Meetings() {
           
           {/* Members Section */}
           <div className="bg-[#111827] rounded-[16px] border border-white/5 overflow-hidden">
-            <div className="p-4 border-b border-white/5 bg-[#151C2E]">
-              <h3 className="text-sm font-bold text-white">Members</h3>
+            <div className="p-4 border-b border-white/5 bg-[#151C2E] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-white">Members</h3>
+                {(memberSearchQuery.trim() !== '' || selectedSearchMemberId) && (
+                  <span className="text-[11px] font-semibold text-neutral-400">
+                    Showing {displayedModalMembers.length} of {preparedModalMembers.length}
+                  </span>
+                )}
+              </div>
+
+              {/* Member Search Box */}
+              <div className="relative">
+                <Search
+                  size={15}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={memberSearchQuery}
+                  onFocus={() => {
+                    if (memberSearchQuery.trim()) {
+                      setIsMemberSearchResultsOpen(true);
+                    }
+                  }}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setMemberSearchQuery(nextVal);
+                    setSelectedSearchMemberId(null);
+                    setIsMemberSearchResultsOpen(nextVal.trim().length > 0);
+                  }}
+                  placeholder="Search member by name or mobile number..."
+                  aria-label="Search member by name or mobile number"
+                  className="w-full pl-9 pr-9 py-2.5 rounded-xl border border-white/10 bg-[#111827] text-white text-xs sm:text-sm placeholder-neutral-400 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 outline-none transition-all"
+                />
+                {(memberSearchQuery || selectedSearchMemberId) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMemberSearchQuery('');
+                      setSelectedSearchMemberId(null);
+                      setIsMemberSearchResultsOpen(false);
+                    }}
+                    aria-label="Clear member search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+
+                {/* Instant Search Results Dropdown */}
+                {isMemberSearchResultsOpen && memberSearchQuery.trim() !== '' && (
+                  <div className="mt-2 rounded-xl border border-white/10 bg-[#0D1322] shadow-xl divide-y divide-white/5 max-h-56 overflow-y-auto custom-scrollbar">
+                    {searchMatchedModalMembers.length === 0 ? (
+                      <div className="px-4 py-3 text-xs text-neutral-400 font-medium text-center">
+                        No members found
+                      </div>
+                    ) : (
+                      searchMatchedModalMembers.map((match) => {
+                        const attVal = tempAttendance[match.mId] || 'Pending';
+                        return (
+                          <button
+                            key={match.mId}
+                            type="button"
+                            onClick={() => {
+                              setSelectedSearchMemberId(match.mId);
+                              setMemberSearchQuery(match.memberName);
+                              setIsMemberSearchResultsOpen(false);
+                            }}
+                            className="w-full px-3.5 py-2.5 text-left hover:bg-[#151C2E] transition-colors flex items-center justify-between gap-3 cursor-pointer"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs sm:text-sm font-bold text-white truncate">
+                                  {match.memberName}
+                                </span>
+                                {match.memberCode && (
+                                  <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px] font-semibold text-neutral-300">
+                                    {match.memberCode}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-neutral-400 mt-0.5 truncate">
+                                {match.mobileNumber ? match.mobileNumber : 'Mobile not available'}
+                                {match.roleLabel ? ` • ${match.roleLabel}` : ''}
+                              </p>
+                            </div>
+                            <span
+                              className={cn(
+                                "px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider border shrink-0",
+                                getAttendanceStatusColor(attVal)
+                              )}
+                            >
+                              {attVal}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {selectedSearchMemberId && (
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-300">
+                  <span className="font-semibold truncate">
+                    Selected member loaded below for editing
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMemberSearchQuery('');
+                      setSelectedSearchMemberId(null);
+                      setIsMemberSearchResultsOpen(false);
+                    }}
+                    className="font-bold text-emerald-400 hover:text-white uppercase tracking-wider shrink-0 cursor-pointer"
+                  >
+                    Show All
+                  </button>
+                </div>
+              )}
             </div>
             <div className="flex flex-col divide-y divide-white/5">
               {preparedModalMembers.length === 0 ? (
                 <div className="py-6 text-center text-xs text-neutral-400 font-medium">
                   No members found for this chapter.
                 </div>
+              ) : displayedModalMembers.length === 0 ? (
+                <div className="py-6 text-center text-xs text-neutral-400 font-medium">
+                  No members found
+                </div>
               ) : (
-                preparedModalMembers.map((row) => (
-                  <ModalMemberAttendanceRow
-                    key={row.mId}
-                    mId={row.mId}
-                    memberName={row.memberName}
-                    roleLabel={row.roleLabel}
-                    availableBalance={row.availableBalance}
-                    existingDebitAmount={row.existingDebitAmount}
-                    attendanceVal={tempAttendance[row.mId] || ''}
-                    memberPayOption={tempPaymentOptions[row.mId] || ''}
-                    configuredMeetingAmt={configuredModalMeetingAmt}
-                    onAttendanceChange={handleModalMemberAttendanceChange}
-                    onPaymentChange={handleModalMemberPaymentChange}
-                  />
-                ))
+                displayedModalMembers.map((row) => {
+                  const rowUpiRecord =
+                    ((tempMemberNotes as any)?.__upiPaymentRecords?.[row.mId] as MeetingUpiPaymentRecord | undefined) ||
+                    (((selectedMeeting?.memberNotes || (selectedMeeting as any)?.member_notes || {}).__upiPaymentRecords?.[row.mId]) as MeetingUpiPaymentRecord | undefined) ||
+                    null;
+                  return (
+                    <ModalMemberAttendanceRow
+                      key={row.mId}
+                      mId={row.mId}
+                      memberName={row.memberName}
+                      companyName={row.companyName}
+                      businessCategory={row.businessCategory}
+                      roleLabel={row.roleLabel}
+                      availableBalance={row.availableBalance}
+                      existingDebitAmount={row.existingDebitAmount}
+                      attendanceVal={tempAttendance[row.mId] || ''}
+                      memberPayOption={tempPaymentOptions[row.mId] || ''}
+                      configuredMeetingAmt={configuredModalMeetingAmt}
+                      upiPaymentRecord={rowUpiRecord}
+                      isHighlighted={selectedSearchMemberId === row.mId}
+                      onAttendanceChange={handleModalMemberAttendanceChange}
+                      onPaymentChange={handleModalMemberPaymentChange}
+                      onOpenUpiQr={openUpiQrModalForMember}
+                    />
+                  );
+                })
               )}
             </div>
           </div>
@@ -3848,61 +4508,49 @@ export function Meetings() {
           {/* Guests Section */}
           <div className="bg-[#111827] rounded-[16px] border border-white/5 overflow-hidden">
             <div className="p-4 border-b border-white/5 bg-[#151C2E]">
-              <h3 className="text-sm font-bold text-white">Guests</h3>
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">Guest List</h3>
             </div>
             {meetingGuests.length > 0 ? (
-              <div className="flex flex-col divide-y divide-white/5">
-                {meetingGuests.map((guest) => {
-                  const status = tempGuestAttendance[guest.id] || '';
-                  const amount = tempAmount[guest.id] || 0;
-                  const inviter = guestInviters[guest.invited_by];
-                  
-                  return (
-                    <div key={guest.id} className="flex flex-col sm:flex-row sm:items-center justify-between p-4 sm:p-5 gap-3 hover:bg-[#151C2E] transition-colors group">
-                      <div className="flex-1 min-w-0">
-                        <p className="text-[13px] sm:text-sm font-bold text-white truncate group-hover:text-secondary transition-colors">
-                          {guest.guest_name}
-                        </p>
-                        <p className="text-[10px] sm:text-[11px] text-neutral-400 truncate mt-0.5 font-semibold uppercase tracking-wider">
-                          Guest • {status === 'Present' ? 'Attended' : 'Visitor'}
-                        </p>
-                      </div>
-                      <div className="flex items-center justify-between sm:justify-end gap-2 sm:gap-4 w-full sm:w-auto">
-                        <select
-                          value={status || 'Pending'}
-                          onChange={(e) => setTempGuestAttendance(prev => ({ ...prev, [guest.id]: e.target.value }))}
-                          className={cn(
-                            "flex-1 sm:flex-none px-2 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider rounded-lg border outline-none appearance-none cursor-pointer text-center",
-                            status === 'Present' ? "border-emerald-500/30 text-emerald-400 bg-emerald-500/10 font-bold" :
-                            status === 'Absent' ? "border-red-500/30 text-red-400 bg-red-500/10 font-bold" :
-                            "border-amber-500/30 text-amber-400 bg-amber-500/10 font-bold"
-                          )}
-                        >
-                          <option value="Pending" className="bg-[#111827] text-amber-400 font-bold">Pending</option>
-                          <option value="Present" className="bg-[#111827] text-emerald-400 font-bold">Present</option>
-                          <option value="Absent" className="bg-[#111827] text-red-400 font-bold">Absent</option>
-                        </select>
-                        
-                        {(status === 'Present' || status === 'Substitute') && (
-                          <div className="relative flex-shrink-0 w-24">
-                            <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-500 font-bold text-[11px]">₹</span>
-                            <input
-                              type="number"
-                              min="0"
-                              placeholder="0"
-                              value={amount}
-                              onChange={(e) => setTempAmount(prev => ({ ...prev, [guest.id]: parseInt(e.target.value) || 0 }))}
-                              className="w-full pl-6 pr-2 py-1.5 sm:py-2 bg-black/20 border border-white/5 rounded-lg text-[11px] sm:text-xs font-bold text-white placeholder-neutral-600 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all outline-none"
-                            />
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-white/5 bg-[#151C2E]/60 text-[10px] font-bold text-neutral-400 uppercase tracking-wider">
+                      <th className="py-3 px-4">Guest Name</th>
+                      <th className="py-3 px-4">Guest Phone Number</th>
+                      <th className="py-3 px-4">Inviter Name</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {meetingGuests.map((guest) => {
+                      const guestName = guest.guest_name || guest.name || 'Guest';
+                      const guestPhone = guest.guest_phone || guest.guest_whatsapp || guest.mobile || guest.phone || 'N/A';
+                      const inviterUser = guest.invited_by ? usersMap[guest.invited_by] : null;
+                      const inviterName =
+                        inviterUser?.name ||
+                        inviterUser?.displayName ||
+                        guest.invited_by_name ||
+                        (guest as any).inviterName ||
+                        '—';
+
+                      return (
+                        <tr key={guest.id} className="hover:bg-[#151C2E]/70 transition-colors">
+                          <td className="py-3 px-4 text-xs font-bold text-white">
+                            {guestName}
+                          </td>
+                          <td className="py-3 px-4 text-xs font-medium text-neutral-300">
+                            {guestPhone}
+                          </td>
+                          <td className="py-3 px-4 text-xs font-bold text-emerald-300">
+                            {inviterName}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             ) : (
-              <div className="p-8 text-center text-sm font-medium text-neutral-400">
+              <div className="p-8 text-center text-xs font-medium text-neutral-400">
                 No guests invited for this meeting.
               </div>
             )}
@@ -3988,17 +4636,23 @@ export function Meetings() {
           </div>
 
           <div className="flex flex-col divide-y divide-white/5 bg-[#111827] rounded-[16px] border border-white/5 overflow-hidden">
-            {members.filter(m => m.adminId === detailsMeeting?.adminId || m.uid === detailsMeeting?.adminId).map((member) => {
-              const status = detailsMeeting?.attendance?.[member.uid];
-              const amount = detailsMeeting?.amountCollected?.[member.uid] || 0;
+            {members
+              .filter(m => !isExcludedAdminMember(m, Object.values(chaptersMap)) && (m.adminId === detailsMeeting?.adminId || (detailsMeeting?.chapter_id && String(m.chapter_id || '') === String(detailsMeeting.chapter_id))))
+              .map((member) => {
+              const status = (member.id ? detailsMeeting?.attendance?.[member.id] : undefined) ?? detailsMeeting?.attendance?.[member.uid];
+              const amount = (member.id ? detailsMeeting?.amountCollected?.[member.id] : undefined) ?? detailsMeeting?.amountCollected?.[member.uid] ?? 0;
               const displayObj = getAttendanceDisplay(status);
+              const { companyName, businessCategory } = resolveMemberCompanyAndCategory(member);
               
               return (
-                <div key={member.uid} className="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 sm:p-4 gap-3 hover:bg-[#1C2538] transition-colors group">
+                <div key={member.id || member.uid} className="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 sm:p-4 gap-3 hover:bg-[#1C2538] transition-colors group">
                   <div className="flex items-center gap-3 min-w-0">
                     <Avatar src={member.photoURL} name={member.name || member.displayName || 'Member'} size="w-8 h-8" className="rounded-xl" fallbackClassName="rounded-xl text-xs" />
                     <div className="flex-1 min-w-0">
                       <p className="text-[13px] sm:text-sm font-bold text-white truncate">{member.name || member.displayName || 'Unnamed Member'}</p>
+                      <p className="text-[11px] text-neutral-300 font-medium truncate mt-0.5">
+                        <strong className="text-white">Company:</strong> {companyName} &bull; <strong className="text-neutral-400">Category:</strong> {businessCategory}
+                      </p>
                     </div>
                   </div>
                   <div className="flex items-center justify-between sm:justify-end gap-3 sm:gap-4 w-full sm:w-auto ml-11 sm:ml-0">
@@ -4034,10 +4688,12 @@ export function Meetings() {
       >
         <div className="space-y-4">
           <div className="divide-y divide-white/5">
-            {members.filter(m => m.adminId === detailsMeeting?.adminId || m.uid === detailsMeeting?.adminId).map((member) => {
-              const status = detailsMeeting?.attendance[member.uid];
+            {members
+              .filter(m => !isExcludedAdminMember(m, Object.values(chaptersMap)) && (m.adminId === detailsMeeting?.adminId || (detailsMeeting?.chapter_id && String(m.chapter_id || '') === String(detailsMeeting.chapter_id))))
+              .map((member) => {
+              const status = (member.id ? detailsMeeting?.attendance?.[member.id] : undefined) ?? detailsMeeting?.attendance?.[member.uid];
               return (
-                <div key={member.uid} className="py-3 flex items-center justify-between">
+                <div key={member.id || member.uid} className="py-3 flex items-center justify-between">
                   <div className="flex items-center gap-3">
                     <Avatar src={member.photoURL} name={member.name || member.displayName || 'Member'} size="w-8 h-8" className="rounded-lg" fallbackClassName="rounded-lg text-xs" />
                     <p className="text-sm font-bold text-white">{member.name || member.displayName || 'Unnamed Member'}</p>
@@ -4605,19 +5261,22 @@ export function Meetings() {
           <div className="space-y-6 max-h-[80vh] overflow-y-auto pr-1">
             {/* Meeting Header Details */}
             <div className="bg-[#151C2E] p-4 rounded-[16px] border border-white/5 space-y-3">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="px-3 py-1 bg-primary/10 text-primary border border-primary/20 rounded-full text-xs font-bold uppercase tracking-wider flex items-center gap-1.5">
-                  <Building size={14} />
-                  {getChapterName(reportMeeting)}
-                </span>
-                {(() => {
-                  const statusObj = getMeetingStatus(reportMeeting);
-                  return (
-                    <span className={cn("px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider border", statusObj.color)}>
-                      {statusObj.label}
-                    </span>
-                  );
-                })()}
+              <div className="flex items-center justify-between flex-wrap gap-3">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="px-3 py-1 bg-primary/10 text-primary border border-primary/20 rounded-full text-xs font-bold uppercase tracking-wider flex items-center gap-1.5">
+                    <Building size={14} />
+                    {getChapterName(reportMeeting)}
+                  </span>
+                  {(() => {
+                    const statusObj = getMeetingStatus(reportMeeting);
+                    return (
+                      <span className={cn("px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider border", statusObj.color)}>
+                        {statusObj.label}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <ReportExportMenu getPayload={buildAttendanceReportExportPayload} variant="dark" mode="buttons" />
               </div>
 
               <h2 className="text-lg font-bold text-white uppercase tracking-tight">
@@ -4656,7 +5315,10 @@ export function Meetings() {
               <div className="flex flex-col divide-y divide-white/5 border border-white/5 rounded-[12px] bg-[#151C2E] overflow-hidden">
                 {(() => {
                   const meetingChapId = reportMeeting.chapter_id || (reportMeeting as any).chapterId || (reportMeeting.adminId ? usersMap[reportMeeting.adminId]?.chapter_id : null);
-                  const members = allUsers.filter(u => u.role !== 'MASTER_ADMIN' && meetingChapId && u.chapter_id === meetingChapId);
+                  const allChaptersList = Object.values(chaptersMap);
+                  const members = allUsers.filter(
+                    u => !isExcludedAdminMember(u, allChaptersList) && meetingChapId && String(u.chapter_id || '') === String(meetingChapId)
+                  );
                   
                   if (members.length === 0) {
                     return (
@@ -4667,24 +5329,30 @@ export function Meetings() {
                   }
                   
                   return members.map(m => {
-                    const rawStatus = reportMeeting.attendance?.[m.uid];
+                    const rawStatus = (m.id ? reportMeeting.attendance?.[m.id] : undefined) ?? (m.uid ? reportMeeting.attendance?.[m.uid] : undefined);
                     const displayStatus = getAttendanceDisplay(rawStatus);
-                    const fee = reportMeeting.amountCollected?.[m.uid] || 0;
-                    const note = reportMeeting.memberNotes?.[m.uid] || '-';
+                    const fee = (m.id ? reportMeeting.amountCollected?.[m.id] : undefined) ?? (m.uid ? reportMeeting.amountCollected?.[m.uid] : undefined) ?? 0;
+                    const { companyName, businessCategory } = resolveMemberCompanyAndCategory(m);
                     
                     const roleLabel = getMemberPositionLabel(m);
                     
                     return (
-                      <div key={m.uid} className="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 sm:p-4 gap-3 hover:bg-[#1C2538] transition-colors group">
+                      <div key={m.id || m.uid} className="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 sm:p-4 gap-3 hover:bg-[#1C2538] transition-colors group">
                         <div className="flex-1 min-w-0">
                           <h4 className="text-[13px] sm:text-sm font-bold text-white truncate group-hover:text-primary transition-colors">
                             {m.name || m.displayName || 'Unnamed Member'}
                           </h4>
-                          {roleLabel && (
-                            <p className="text-[10px] sm:text-[11px] text-neutral-400 font-semibold mt-0.5 truncate uppercase tracking-wider">
-                              {roleLabel}
-                            </p>
-                          )}
+                          <div className="flex items-center gap-2 flex-wrap text-[11px] text-neutral-300 font-medium mt-0.5">
+                            {roleLabel && (
+                              <>
+                                <span className="text-primary font-bold uppercase tracking-wider">{roleLabel}</span>
+                                <span>&bull;</span>
+                              </>
+                            )}
+                            <span className="text-white font-semibold">Company: {companyName}</span>
+                            <span>&bull;</span>
+                            <span className="text-neutral-400">Category: {businessCategory}</span>
+                          </div>
                         </div>
                         <div className="flex items-center justify-between sm:justify-end gap-3 sm:gap-5 w-full sm:w-auto">
                           <span className={cn("px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider border inline-flex shrink-0", displayStatus.color)}>
@@ -4781,7 +5449,7 @@ export function Meetings() {
           const meetingChapId = readOnlyMeeting.chapter_id || (readOnlyMeeting as any).chapterId || (readOnlyMeeting.adminId ? usersMap[readOnlyMeeting.adminId]?.chapter_id : null);
           const chapterObj = meetingChapId ? chaptersMap[meetingChapId] : null;
           const scheduledBy = chapterObj?.name || chapterObj?.title || profile?.chapter_name || 'Chapter Admin';
-          const chapterMembers = allUsers.filter(u => u.role !== 'MASTER_ADMIN' && meetingChapId && String(u.chapter_id || (u as any)?.chapterId).trim() === String(meetingChapId).trim());
+          const chapterMembers = allUsers.filter(u => !isExcludedAdminMember(u, Object.values(chaptersMap)) && meetingChapId && String(u.chapter_id || (u as any)?.chapterId).trim() === String(meetingChapId).trim());
 
           return (
             <div className="space-y-5">
@@ -4899,6 +5567,151 @@ export function Meetings() {
           </div>
         </div>
       </Modal>
+
+      {/* UPI QR Code Payment Popup (Meeting -> Update Payment -> Paid via UPI) */}
+      {upiQrModal?.isOpen && (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-4 pb-[calc(88px+env(safe-area-inset-bottom,12px))] sm:pb-4 overflow-hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="upi-qr-popup-heading"
+        >
+          <div
+            onClick={handleCloseUpiQrModal}
+            className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm"
+          />
+          <div className="relative w-full max-w-[400px] bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-xl flex flex-col max-h-[calc(100dvh-104px)] sm:max-h-[92vh] overflow-hidden my-auto">
+            {/* Header */}
+            <div className="px-4 py-3 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <h2
+                  id="upi-qr-popup-heading"
+                  className="text-base font-bold text-[#0F172A] leading-tight"
+                >
+                  UPI Payment
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Scan QR code to complete payment.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseUpiQrModal}
+                disabled={isConfirmingUpiPayment}
+                aria-label="Close QR payment popup"
+                className="p-1.5 -mr-1 -mt-0.5 rounded-lg text-slate-400 hover:text-[#0F172A] hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="overflow-y-auto px-4 py-3 space-y-3">
+              {/* Compact Horizontal Payment Details */}
+              <div className="px-3.5 py-2.5 rounded-xl bg-teal-50/40 border border-teal-100 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
+                    Member Name
+                  </p>
+                  <p className="text-sm font-bold text-[#0F172A] truncate mt-0.5">
+                    {upiQrModal.memberName}
+                  </p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
+                    Amount
+                  </p>
+                  <p className="text-lg font-extrabold text-[#0D9488] leading-tight mt-0.5">
+                    ₹{activeUpiQrAmount.toLocaleString('en-IN')}
+                  </p>
+                </div>
+              </div>
+
+              {/* QR Code Container */}
+              <div className="bg-white border border-slate-200 rounded-xl p-2 flex items-center justify-center">
+                <div className="relative w-full flex items-center justify-center min-h-[220px]">
+                  {!upiQrImageLoaded && !upiQrImageError && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-white">
+                      <div className="w-6 h-6 border-2 border-[#0D9488]/25 border-t-[#0D9488] rounded-full animate-spin" />
+                    </div>
+                  )}
+                  {upiQrImageError ? (
+                    <div className="text-center px-3 py-8 space-y-1.5">
+                      <QrCode size={36} className="mx-auto text-slate-400" />
+                      <p className="text-xs font-medium text-slate-600">
+                        Unable to load QR image. Please check internet connection.
+                      </p>
+                    </div>
+                  ) : (
+                    <img
+                      src={MEETING_UPI_QR_IMAGE_URL}
+                      alt="UPI QR Code"
+                      onLoad={() => setUpiQrImageLoaded(true)}
+                      onError={() => setUpiQrImageError(true)}
+                      className="w-full max-w-[270px] h-auto max-h-[260px] object-contain mx-auto block select-none"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Compact Optional Transaction Reference */}
+              <input
+                id="upi-transaction-ref"
+                type="text"
+                maxLength={80}
+                aria-label="Transaction Reference (Optional)"
+                value={upiQrModal.transactionReference}
+                onChange={(e) => {
+                  setUpiQrError(null);
+                  const nextVal = e.target.value;
+                  setUpiQrModal(prev => prev ? { ...prev, transactionReference: nextVal } : prev);
+                }}
+                placeholder="Transaction Reference / UTR (Optional)"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-slate-900 text-xs placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0D9488]/20 focus:border-[#0D9488]"
+              />
+
+              {upiQrError && (
+                <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-medium flex items-start gap-2">
+                  <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                  <span>{upiQrError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-4 py-3 border-t border-slate-100 bg-slate-50/60 space-y-2.5 shrink-0">
+              <p className="text-[11px] font-medium text-slate-500 text-center">
+                Open any UPI app and scan this QR code.
+              </p>
+              <div className="flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleCloseUpiQrModal}
+                  disabled={isConfirmingUpiPayment}
+                  className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmUpiPayment}
+                  disabled={isConfirmingUpiPayment}
+                  className="flex-1 sm:flex-none px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-sm"
+                >
+                  {isConfirmingUpiPayment ? (
+                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    <>
+                      <Check size={14} />
+                      <span>Confirm Payment</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

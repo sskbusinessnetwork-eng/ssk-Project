@@ -16,6 +16,9 @@ import {
 } from '../OfflineReferralMemberSelect';
 import { getCleanFullName } from '../../utils/authUtils';
 import { getDirectorySnapshot, withTimeout } from '../../utils/directoryCache';
+import { invalidateDocsCache } from '../../lib/database';
+import { findDuplicateReferral, idsMatch } from '../../utils/referralAnalytics';
+import { isExcludedAdminMember } from '../../utils/adminExclusion';
 
 interface PassReferralModalProps {
   isOpen: boolean;
@@ -114,10 +117,12 @@ export function PassReferralModal({
         if (isMounted && usersData) {
           const mapped = usersData
             .filter((u: any) => {
+              if (u.deleted === true || u.deleted === 'true' || String(u.status || '').toUpperCase() === 'DELETED' || String(u.membership_status || u.membershipStatus || '').toUpperCase() === 'DELETED') {
+                return false;
+              }
               const uId = u.id || u.uid;
               const isCurrentUser = String(uId).trim().toLowerCase() === String(currentUserId).trim().toLowerCase();
-              const isMaster = u.role === 'MASTER_ADMIN';
-              return !isCurrentUser && !isMaster;
+              return !isCurrentUser && !isExcludedAdminMember(u, snapshot.chapters);
             })
             .map((u: any) => {
               const extraData = extractMemberExtraData(u.profile_photo || u.photo_url || u.photoURL || '');
@@ -140,7 +145,7 @@ export function PassReferralModal({
                 chapterName: chapName || u.chapterName || u.chapter_name || extraData.chapter_name || '',
                 category,
                 position: specificRole,
-                phone: u.phone || u.phoneNumber || ''
+                phone: u.phone || u.phoneNumber || extraData.phone || ''
               };
             })
             .sort((a: any, b: any) =>
@@ -261,11 +266,19 @@ export function PassReferralModal({
       const { data: receiverRecord, error: receiverError } = await supabase
         .from('users')
         .select('*')
-        .eq('id', formData.toUserId)
+        .or(`id.eq.${formData.toUserId},uid.eq.${formData.toUserId}`)
         .maybeSingle();
 
       if (receiverError || !receiverRecord) {
         throw new Error('The selected recipient member could not be verified.');
+      }
+
+      if (receiverRecord.role === 'MASTER_ADMIN') {
+        throw new Error('Master Admins cannot receive referrals.');
+      }
+
+      if (idsMatch(sender_id, receiverRecord.id)) {
+        throw new Error('You cannot send a referral to yourself.');
       }
 
       if (!chapter_id) {
@@ -275,6 +288,24 @@ export function PassReferralModal({
       const contact_name = formData.contactName.trim();
       const contact_phone = normalizedPhone ? normalizedPhone.trim() : formData.contactPhone.trim();
       const business_requirement = formData.requirement.trim();
+
+      // Prevent duplicate referral submissions for the same sender, receiver, contact, and requirement
+      const { data: existingRefs } = await supabase
+        .from('referrals')
+        .select('id, sender_id, from_user_id, receiver_id, to_user_id, contact_name, customer_name, contact_phone, customer_mobile, business_requirement, requirement, status, notes')
+        .or(`sender_id.eq.${sender_id},from_user_id.eq.${sender_id}`);
+
+      const duplicate = findDuplicateReferral(existingRefs || [], {
+        senderId: String(sender_id),
+        receiverId: String(receiverRecord.id),
+        contactName: contact_name,
+        contactPhone: contact_phone,
+        requirement: business_requirement,
+      });
+
+      if (duplicate) {
+        throw new Error('This exact referral has already been passed to this member.');
+      }
 
       const newReferral = {
         sender_id: sender_id,
@@ -321,6 +352,7 @@ export function PassReferralModal({
         console.warn('Referral notification notice:', notifErr);
       }
 
+      invalidateDocsCache('referrals');
       showSuccess('Referral passed successfully!');
       window.dispatchEvent(new CustomEvent('referrals-updated'));
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
