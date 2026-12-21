@@ -482,3 +482,37 @@ test('11. Enforces HTTPS, caches getProperties(), cleans extensions & +910, and 
   assert.equal(/AndroidContactPicker|SSKAndroidBridge|NativeContactPicker|Capacitor|ReactNativeWebView|flutter_inappwebview|tryNativeAndroidBridge/i.test(serviceSource), false);
   assert.equal(/AndroidContactPicker|SSK Android app|SSK mobile app|hasNativeBridge/i.test(pickerSource), false);
 });
+
+// 12. Empty getProperties() array must never falsely block navigator.contacts.select(['name', 'tel'], { multiple: false })
+test('12. Empty getProperties() array does not block synchronous select(["name", "tel"], { multiple: false })', async () => {
+  clearContactPickerPropertiesCache();
+  try {
+    let selectCalled = false;
+    const emptyPropsNav = {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/126.0.0.0 Mobile Safari/537.36',
+      userActivation: { isActive: true },
+      contacts: {
+        getProperties: async () => [],
+        select: async (props: string[], opts?: any) => {
+          selectCalled = true;
+          assert.deepEqual(props, ['name', 'tel']);
+          assert.deepEqual(opts, { multiple: false });
+          return [{ name: ['Test'], tel: ['+91 98765 43210'] }];
+        }
+      }
+    };
+    const win = createTopWindow({ location: { origin: 'https://www.sskbusiness.com', protocol: 'https:' } });
+    const primed = await primeContactPickerCapabilities({ windowObj: win, navigatorObj: emptyPropsNav });
+    assert.deepEqual(primed, []);
+
+    const pending = resolveContactSelection({ env: { windowObj: win, navigatorObj: emptyPropsNav } });
+    assert.equal(selectCalled, true, 'select() must still fire synchronously when getProperties() returns []');
+    const res = await pending;
+    assert.equal(res.status, 'selected');
+    if (res.status === 'selected') {
+      assert.equal(res.contact.phone, '+919876543210');
+    }
+  } finally {
+    clearContactPickerPropertiesCache();
+  }
+});

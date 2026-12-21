@@ -274,11 +274,12 @@ export function primeContactPickerCapabilities(
       const normalized = Array.isArray(props)
         ? props.map((p) => String(p || '').toLowerCase().trim()).filter(Boolean)
         : null;
-      if (normalized) {
+      if (normalized && normalized.length > 0) {
         cachedWebContactProperties = normalized;
       }
       logContactPickerDiag('info', 'supported_properties', {
-        properties: normalized
+        properties: normalized,
+        cached: Boolean(normalized && normalized.length > 0)
       });
       return normalized;
     })
@@ -309,8 +310,11 @@ export async function resolveContactSelection(options?: {
   env?: ContactPickerEnvironment;
 }): Promise<ContactResolutionResult> {
   const env = options?.env;
+  const win = env?.windowObj ?? (typeof window !== 'undefined' ? (window as any) : undefined);
   const nav = env?.navigatorObj ?? (typeof navigator !== 'undefined' ? (navigator as any) : undefined);
   const runtime = detectContactPickerRuntime(env);
+  const userActivationIsActive =
+    typeof nav?.userActivation?.isActive === 'boolean' ? nav.userActivation.isActive : null;
 
   logContactPickerDiag('info', 'resolve_start', {
     isAndroid: runtime.isAndroid,
@@ -318,7 +322,12 @@ export async function resolveContactSelection(options?: {
     isWebView: runtime.isWebView,
     isInIframe: runtime.isInIframe,
     isSecureContext: runtime.isSecureContext,
+    origin: win?.location?.origin || null,
+    protocol: win?.location?.protocol || null,
+    isContactsInNavigator: Boolean(nav && 'contacts' in nav),
+    hasGetProperties: Boolean(nav?.contacts && typeof nav.contacts.getProperties === 'function'),
     hasWebContactPicker: runtime.hasWebContactPicker,
+    userActivationIsActive,
     cachedProperties: cachedWebContactProperties,
     userAgent: runtime.userAgent
   });
@@ -328,7 +337,8 @@ export async function resolveContactSelection(options?: {
     logContactPickerDiag('warn', 'iframe_blocked', {
       hasWebContactPicker: runtime.hasWebContactPicker,
       isAndroid: runtime.isAndroid,
-      isIOS: runtime.isIOS
+      isIOS: runtime.isIOS,
+      origin: win?.location?.origin || null
     });
     return {
       status: 'unavailable',
@@ -355,7 +365,8 @@ export async function resolveContactSelection(options?: {
   if (!runtime.isSecureContext) {
     logContactPickerDiag('warn', 'insecure_context_blocked', {
       reason: 'blocked',
-      errorName: 'SecurityError'
+      errorName: 'SecurityError',
+      protocol: win?.location?.protocol || null
     });
     return {
       status: 'unavailable',
@@ -365,9 +376,10 @@ export async function resolveContactSelection(options?: {
     };
   }
 
-  // Read cached properties synchronously (never await before select() to preserve user activation)
+  // Read cached properties synchronously (never await before select() to preserve user activation).
+  // Only short-circuit when getProperties() returned a non-empty array without 'tel'.
   const knownProps = cachedWebContactProperties;
-  if (knownProps && !knownProps.includes('tel')) {
+  if (knownProps && knownProps.length > 0 && !knownProps.includes('tel')) {
     logContactPickerDiag('warn', 'tel_property_unsupported', {
       cachedProperties: knownProps
     });
@@ -378,13 +390,14 @@ export async function resolveContactSelection(options?: {
     };
   }
   const initialProps: string[] =
-    knownProps && !knownProps.includes('name') ? ['tel'] : ['name', 'tel'];
+    knownProps && knownProps.length > 0 && !knownProps.includes('name') ? ['tel'] : ['name', 'tel'];
 
   try {
     // Call navigator.contacts.select() synchronously with zero prior awaits
     logContactPickerDiag('info', 'web_select_called', {
       props: initialProps,
-      multiple: false
+      multiple: false,
+      userActivationIsActive
     });
     let contacts: any[] | null = null;
     try {

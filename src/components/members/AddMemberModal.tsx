@@ -96,7 +96,7 @@ export function AddMemberModal({
                 onChange={(e) => setFormData({ ...formData, whatsapp: e.target.value })}
                 className="w-full h-11 pl-10 pr-11 rounded-[12px] bg-[#151C2E] border border-white/5 focus:border-primary focus:ring-4 focus:ring-primary/15 outline-none transition-all text-sm font-semibold text-white placeholder:text-[#8A93A7]"
               />
-              <ContactPickerButton onSelect={(phone) => setFormData({ ...formData, whatsapp: phone })} />
+              <ContactPickerButton onSelect={(phone) => setFormData((prev: any) => ({ ...prev, whatsapp: phone }))} />
             </div>
             {errors.whatsapp && <p className="text-red-500 text-[10px] mt-1 ml-1">{errors.whatsapp}</p>}
           </div>

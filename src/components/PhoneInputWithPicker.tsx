@@ -35,10 +35,22 @@ export async function pickPhoneFromContacts(
   const result = await resolveContactSelection();
 
   if (result.status === 'selected') {
-    if (onContactSelect) {
-      onContactSelect(result.contact);
-    } else {
-      onSelect(result.contact.phone);
+    try {
+      if (onContactSelect) {
+        onContactSelect(result.contact);
+      } else {
+        onSelect(result.contact.phone);
+      }
+      console.info('[ContactPicker] form_state_updated', {
+        usedContactCallback: Boolean(onContactSelect),
+        phoneLength: result.contact.phone.length,
+        hasName: Boolean(result.contact.name)
+      });
+    } catch (cbErr: any) {
+      console.error('[ContactPicker] callback_error', {
+        errorName: cbErr?.name || undefined,
+        errorMessage: cbErr?.message || String(cbErr)
+      });
     }
     return true;
   }
@@ -48,10 +60,23 @@ export async function pickPhoneFromContacts(
       onMultipleNumbers({ name: result.name, phones: result.phones });
     } else {
       const firstPhone = result.phones[0];
-      if (onContactSelect) {
-        onContactSelect({ phone: firstPhone, name: result.name });
-      } else {
-        onSelect(firstPhone);
+      try {
+        if (onContactSelect) {
+          onContactSelect({ phone: firstPhone, name: result.name });
+        } else {
+          onSelect(firstPhone);
+        }
+        console.info('[ContactPicker] form_state_updated', {
+          usedContactCallback: Boolean(onContactSelect),
+          phoneLength: firstPhone.length,
+          hasName: Boolean(result.name),
+          fromMultipleFallback: true
+        });
+      } catch (cbErr: any) {
+        console.error('[ContactPicker] callback_error', {
+          errorName: cbErr?.name || undefined,
+          errorMessage: cbErr?.message || String(cbErr)
+        });
       }
     }
     return true;
@@ -219,8 +244,8 @@ function ContactPickerFallbackModal({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onRetryNative?.();
+                        onClose();
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-white text-xs font-bold hover:bg-primary/90 transition-colors cursor-pointer"
                     >
