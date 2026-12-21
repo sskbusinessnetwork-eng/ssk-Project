@@ -1,5 +1,6 @@
 import { UserRole } from '../types';
 import { supabase } from '../lib/supabaseClient';
+import { formatDateForStorageDMY, getSubscriptionDates } from './memberStatus';
 
 export const getDisplayPosition = (pos?: string, r?: string): string => {
   const role = (r || 'MEMBER').toUpperCase();
@@ -54,14 +55,16 @@ export const ensureUserChapterId = async (userRecord: any): Promise<any> => {
 
     if (subData) {
       if (subData.subscription_end) {
-        userRecord.subscriptionEnd = subData.subscription_end;
-        userRecord.subscription_end = subData.subscription_end;
-        userRecord.subscriptionEndDate = subData.subscription_end;
+        const canonicalEnd = formatDateForStorageDMY(subData.subscription_end) || subData.subscription_end;
+        userRecord.subscriptionEnd = canonicalEnd;
+        userRecord.subscription_end = canonicalEnd;
+        userRecord.subscriptionEndDate = canonicalEnd;
       }
       if (subData.subscription_start) {
-        userRecord.subscriptionStart = subData.subscription_start;
-        userRecord.subscription_start = subData.subscription_start;
-        userRecord.subscriptionStartDate = subData.subscription_start;
+        const canonicalStart = formatDateForStorageDMY(subData.subscription_start) || subData.subscription_start;
+        userRecord.subscriptionStart = canonicalStart;
+        userRecord.subscription_start = canonicalStart;
+        userRecord.subscriptionStartDate = canonicalStart;
       }
       if (subData.membership_status) {
         userRecord.membership_status = subData.membership_status;
@@ -71,6 +74,18 @@ export const ensureUserChapterId = async (userRecord: any): Promise<any> => {
         userRecord.account_status = subData.account_status;
         userRecord.accountStatus = subData.account_status;
       }
+    }
+
+    const hydratedDates = getSubscriptionDates(userRecord);
+    if (hydratedDates.startDisplay) {
+      userRecord.subscriptionStart = hydratedDates.startDisplay;
+      userRecord.subscriptionStartDate = hydratedDates.startDisplay;
+      userRecord.subscription_start = hydratedDates.startDisplay;
+    }
+    if (hydratedDates.endDisplay) {
+      userRecord.subscriptionEnd = hydratedDates.endDisplay;
+      userRecord.subscriptionEndDate = hydratedDates.endDisplay;
+      userRecord.subscription_end = hydratedDates.endDisplay;
     }
 
     if (userRecord.role === 'MASTER_ADMIN') {

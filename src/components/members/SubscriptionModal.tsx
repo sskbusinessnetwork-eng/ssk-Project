@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal } from '../Modal';
 import { UserProfile } from '../../types';
 import { Calendar, CheckCircle2 } from 'lucide-react';
+import { formatDateDDMMYYYY } from '../../utils/memberStatus';
 
 interface SubscriptionModalProps {
   isOpen: boolean;
@@ -43,7 +44,12 @@ export function SubscriptionModal({
         </div>
 
         <div className="space-y-2">
-          <label className="text-[9px] font-bold text-neutral-400 uppercase tracking-widest">Subscription Start Date</label>
+          <div className="flex items-center justify-between">
+            <label className="text-[9px] font-bold text-neutral-400 uppercase tracking-widest">Subscription Start Date</label>
+            {subDates.subscriptionStart && (
+              <span className="text-[10px] font-bold text-neutral-400">{formatDateDDMMYYYY(subDates.subscriptionStart)}</span>
+            )}
+          </div>
           <div className="relative">
             <Calendar className="absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-400" size={16} />
             <input
@@ -57,7 +63,12 @@ export function SubscriptionModal({
         </div>
 
         <div className="space-y-2">
-          <label className="text-[9px] font-bold text-neutral-400 uppercase tracking-widest">Subscription End Date</label>
+          <div className="flex items-center justify-between">
+            <label className="text-[9px] font-bold text-neutral-400 uppercase tracking-widest">Subscription End Date</label>
+            {subDates.subscriptionEnd && (
+              <span className="text-[10px] font-bold text-neutral-400">{formatDateDDMMYYYY(subDates.subscriptionEnd)}</span>
+            )}
+          </div>
           <div className="relative">
             <Calendar className="absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-400" size={16} />
             <input

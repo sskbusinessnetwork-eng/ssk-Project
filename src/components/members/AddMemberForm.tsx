@@ -9,17 +9,12 @@ import { MemberSuccessPopup } from './MemberSuccessPopup';
 import { supabase } from '../../lib/supabaseClient';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../../services/toastService';
 import { ContactPickerButton } from '../PhoneInputWithPicker';
-import { getTodayISTYMD, parseDateToYYYYMMDD } from '../../utils/memberStatus';
-
-
-const formatDateForStorage = (dateStr: string) => {
-  if (!dateStr) return '';
-  const parts = dateStr.split('-');
-  if (parts.length === 3 && parts[0].length === 4) {
-    return `${parts[2]}-${parts[1]}-${parts[0]}`;
-  }
-  return dateStr;
-};
+import {
+  addCalendarYearsYMD,
+  buildSyncedSubscriptionPayload,
+  formatDateForInputYMD,
+  getTodayISTYMD,
+} from '../../utils/memberStatus';
 
 export function AddMemberForm() {
   const { profile } = useAuth();
@@ -44,9 +39,7 @@ export function AddMemberForm() {
   } | null>(null);
 
   const defaultStart = getTodayISTYMD();
-  const nextYr = new Date();
-  nextYr.setFullYear(nextYr.getFullYear() + 1);
-  const defaultEnd = getTodayISTYMD(nextYr);
+  const defaultEnd = addCalendarYearsYMD(defaultStart, 1);
 
   const [formData, setFormData] = useState({
     fullName: '',
@@ -105,6 +98,11 @@ export function AddMemberForm() {
     if (!formData.password.trim()) newErrors.password = 'Default Password is required.';
     if (!formData.subscriptionStart) newErrors.subscriptionStart = 'Subscription Start Date is required.';
     if (!formData.subscriptionEnd) newErrors.subscriptionEnd = 'Subscription End Date is required.';
+    const startYmd = formatDateForInputYMD(formData.subscriptionStart);
+    const endYmd = formatDateForInputYMD(formData.subscriptionEnd);
+    if (startYmd && endYmd && endYmd <= startYmd) {
+      newErrors.subscriptionEnd = 'Subscription End Date must be after Start Date.';
+    }
 
     if (Object.keys(newErrors).length > 0) {
       setErrors(newErrors);
@@ -225,10 +223,7 @@ export function AddMemberForm() {
         deleted: false,
         blocked: false,
         password: formData.password,
-        subscriptionStart: formatDateForStorage(formData.subscriptionStart),
-        subscriptionStartDate: formatDateForStorage(formData.subscriptionStart),
-        subscriptionEnd: formatDateForStorage(formData.subscriptionEnd),
-        subscriptionStatus: parseDateToYYYYMMDD(formData.subscriptionEnd).ymd >= getTodayISTYMD() ? 'Active' : 'Expired',
+        ...buildSyncedSubscriptionPayload(formData.subscriptionStart, formData.subscriptionEnd),
         password_changed: false,
         passwordChanged: false,
         must_change_password: true,

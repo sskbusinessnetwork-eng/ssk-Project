@@ -16,7 +16,7 @@ import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import bcrypt from 'bcryptjs';
 import { invalidateDocsCache } from '../lib/database';
 import { invalidateDirectoryCache } from '../utils/directoryCache';
-import { getTodayISTYMD } from '../utils/memberStatus';
+import { addCalendarYearsYMD, buildSyncedSubscriptionPayload, getTodayISTYMD } from '../utils/memberStatus';
 
 export function Admins() {
   const { profile } = useAuth();
@@ -160,8 +160,7 @@ export function Admins() {
         }
 
         const startYMD = getTodayISTYMD();
-        const [sy, sm, sd] = startYMD.split('-').map(Number);
-        const endYMD = new Date(Date.UTC(sy + 1, sm - 1, sd)).toISOString().split('T')[0];
+        const endYMD = addCalendarYearsYMD(startYMD, 1);
 
         const newAdmin: any = {
           name: formData.name.trim(),
@@ -183,11 +182,7 @@ export function Admins() {
           passwordChanged: false,
           must_change_password: true,
           mustChangePassword: true,
-          subscriptionStart: startYMD,
-          subscriptionStartDate: startYMD,
-          subscriptionEnd: endYMD,
-          subscriptionEndDate: endYMD,
-          subscriptionStatus: 'Active',
+          ...buildSyncedSubscriptionPayload(startYMD, endYMD),
           subscriptionType: 'Annual',
           renewalRequested: false,
           createdAt: new Date().toISOString()

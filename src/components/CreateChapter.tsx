@@ -7,6 +7,12 @@ import { normalizePhoneNumber } from '../utils/phoneUtils';
 import { supabase } from '../lib/supabaseClient';
 import { subscriptionService } from '../services/subscriptionService';
 import { motion, AnimatePresence } from 'framer-motion';
+import {
+  computeSubscriptionStatusFromDates,
+  formatDateForInputYMD,
+  formatDateForStorageDMY,
+  getSubscriptionDates,
+} from '../utils/memberStatus';
 
 interface LeaderForm {
   userId?: string;
@@ -40,28 +46,8 @@ const generateId = () => {
   });
 };
 
-const formatDateForStorage = (dateStr: string) => {
-  if (!dateStr) return '';
-  const parts = dateStr.trim().split('-');
-  if (parts.length === 3 && parts[0].length === 4) {
-    return `${parts[2]}-${parts[1]}-${parts[0]}`;
-  }
-  return dateStr;
-};
-
-const formatDateForInput = (dateStr: string) => {
-  if (!dateStr) return '';
-  const parts = dateStr.trim().split('-');
-  if (parts.length === 3) {
-    if (parts[0].length === 4) {
-      return dateStr;
-    }
-    if (parts[2].length === 4) {
-      return `${parts[2]}-${parts[1]}-${parts[0]}`;
-    }
-  }
-  return dateStr;
-};
+const formatDateForStorage = (dateStr: string) => formatDateForStorageDMY(dateStr) || dateStr;
+const formatDateForInput = (dateStr: string) => formatDateForInputYMD(dateStr) || '';
 
 export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => void, editChapterId?: string }) {
   const { user } = useAuth();
@@ -121,16 +107,15 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
               usersData.forEach(u => {
                 const pos = u.position as keyof typeof newLeaders;
                 if (newLeaders[pos]) {
-                  const startVal = u.subscriptionStartDate || u.subscriptionStart || u.subscription_start_date || u.subscription_start || '';
-                  const endVal = u.subscriptionEndDate || u.subscriptionEnd || u.subscription_end_date || u.subscription_end || '';
+                  const subDates = getSubscriptionDates(u);
                   newLeaders[pos] = {
                     userId: u.id || u.uid || '',
                     fullName: u.name || u.displayName || '',
                     mobile: u.phone || '',
                     whatsapp: u.whatsapp_number || u.whatsapp || u.whatsappNumber || '',
                     email: u.email || '',
-                    subscriptionStart: formatDateForInput(startVal),
-                    subscriptionEnd: formatDateForInput(endVal),
+                    subscriptionStart: subDates.startDateStr || formatDateForInput(u.subscriptionStartDate || u.subscriptionStart || u.subscription_start || ''),
+                    subscriptionEnd: subDates.endDateStr || formatDateForInput(u.subscriptionEndDate || u.subscriptionEnd || u.subscription_end || ''),
                   };
                 }
               });
@@ -195,13 +180,22 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
       }
       if (!l.subscriptionEnd || !l.subscriptionEnd.trim()) {
         newErrors[`${String(pos)}_subscriptionEnd`] = "Subscription End Date is required.";
+      } else {
+        const sYmd = formatDateForInputYMD(l.subscriptionStart);
+        const eYmd = formatDateForInputYMD(l.subscriptionEnd);
+        if (sYmd && eYmd && eYmd <= sYmd) {
+          newErrors[`${String(pos)}_subscriptionEnd`] = "Subscription End Date must be after Start Date.";
+        }
       }
     }
 
     if (Object.keys(newErrors).length > 0) {
       setErrors(newErrors);
+      const hasOrderErrors = Object.values(newErrors).some(v => v.includes('must be after Start Date'));
       const hasDateErrors = Object.keys(newErrors).some(k => k.includes('_subscriptionStart') || k.includes('_subscriptionEnd'));
-      if (hasDateErrors) {
+      if (hasOrderErrors) {
+        setErrorPopup("Subscription End Date must be after Subscription Start Date for all leadership members.");
+      } else if (hasDateErrors) {
         setErrorPopup("Subscription Start Date and Subscription End Date are required for all leadership members.");
       } else {
         setErrorPopup("Please fill in all required fields correctly.");
@@ -291,6 +285,10 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
 
           let targetUid = leader.userId || '';
 
+          const computedStatus = computeSubscriptionStatusFromDates(startDateFormatted, endDateFormatted);
+          const dbSubStatus = computedStatus === 'Inactive / Expired' ? 'Expired' : computedStatus;
+          const dbMemStatus = computedStatus === 'Inactive / Expired' ? 'SUSPENDED' : 'ACTIVE';
+
           if (leader.userId) {
             const userUpdatePayload = {
               name: leader.fullName.trim(),
@@ -303,9 +301,10 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
               subscriptionEnd: endDateFormatted,
               subscription_start: startDateFormatted,
               subscription_end: endDateFormatted,
-              membership_status: 'ACTIVE',
+              subscriptionStatus: dbSubStatus,
+              membership_status: dbMemStatus,
               status: 'ACTIVE',
-              membershipStatus: 'ACTIVE',
+              membershipStatus: dbMemStatus,
               account_status: 'ACTIVE',
               updated_at: new Date().toISOString()
             };
@@ -345,10 +344,10 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
               subscriptionEnd: endDateFormatted,
               subscription_start: startDateFormatted,
               subscription_end: endDateFormatted,
-              subscriptionStatus: 'Active',
-              membership_status: 'ACTIVE',
+              subscriptionStatus: dbSubStatus,
+              membership_status: dbMemStatus,
               status: 'ACTIVE',
-              membershipStatus: 'ACTIVE',
+              membershipStatus: dbMemStatus,
               account_status: 'ACTIVE',
               updated_at: new Date().toISOString()
             };
@@ -379,7 +378,7 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
               position_name: posTitleMap[pos] || pos,
               subscription_start: startDateFormatted,
               subscription_end: endDateFormatted,
-              membership_status: 'Active',
+              membership_status: dbSubStatus,
               account_status: 'Active',
               created_by: user?.id || user?.uid || null
             });
@@ -471,6 +470,9 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
 
           const startDateISO = formatDateForStorage(leader.subscriptionStart);
           const endDateISO = formatDateForStorage(leader.subscriptionEnd);
+          const createSubStatus = computeSubscriptionStatusFromDates(startDateISO, endDateISO);
+          const createDbSubStatus = createSubStatus === 'Inactive / Expired' ? 'Expired' : createSubStatus;
+          const createDbMemStatus = createSubStatus === 'Inactive / Expired' ? 'SUSPENDED' : 'ACTIVE';
 
           let chapterPosVal = 'MEMBER';
           if (pos === 'chapter_admin') chapterPosVal = 'CHAPTER_ADMIN';
@@ -492,8 +494,8 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
             chapter_position: chapterPosVal,
             created_by_role: 'MASTER_ADMIN',
             status: 'ACTIVE',
-            membershipStatus: 'ACTIVE',
-            membership_status: 'ACTIVE',
+            membershipStatus: createDbMemStatus,
+            membership_status: createDbMemStatus,
             account_status: 'ACTIVE',
             chapter_id: chapterId,
             chapter_name: formData.chapter_name.trim(),
@@ -505,7 +507,7 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
             subscriptionEnd: endDateISO,
             subscription_start: startDateISO,
             subscription_end: endDateISO,
-            subscriptionStatus: 'Active',
+            subscriptionStatus: createDbSubStatus,
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
           };
@@ -532,7 +534,7 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
             position_name: posTitleMap[pos] || pos,
             subscription_start: startDateISO,
             subscription_end: endDateISO,
-            membership_status: 'Active',
+            membership_status: createDbSubStatus,
             account_status: 'Active',
             created_by: user?.id || user?.uid || null
           });

@@ -14,12 +14,7 @@ import { getISTDayBounds, calculateMemberGrowthScoreData } from '../utils/growth
 import { getISTNow, isSameMeetingDate, isMeetingCancelled } from '../utils/recurringMeetingUtils';
 import { isMemberActive } from '../utils/memberStatus';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
-import {
-  deduplicateReferrals,
-  resolveSlipAmount,
-  buildBusinessTransactions,
-} from '../utils/referralAnalytics';
-import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
+import { deduplicateReferrals } from '../utils/referralAnalytics';
 import { getCleanFullName, getDisplayPosition } from '../utils/authUtils';
 import {
   isExcludedAdminMember,
@@ -44,12 +39,26 @@ import {
   ChevronDown,
   BarChart3,
   TrendingUp,
-  Star
+  Star,
+  ChevronRight,
+  X
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { getDirectorySnapshot, invalidateDirectoryCache, withTimeout } from '../utils/directoryCache';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ExportSection, ReportExportPayload } from '../utils/reportExport';
+import { InlinePerformanceDrilldown } from '../components/InlinePerformanceDrilldown';
+import {
+  computeContributorsWithRecords,
+  computeEntireChapterPerformanceWithRecords,
+  computeMeetingSummaryWithRecords,
+  computeTopPerformanceOfWeekWithRecords,
+  computeWeeklyChapterWithRecords,
+  ContributorHelpersContext,
+  PerformanceDetailDataset,
+  PerformanceMetricTabKey,
+  TopPerformerDetailItem,
+} from '../utils/reportsDrilldown';
 
 type MeetingDateFilterType = 'last_week' | 'this_month' | 'last_month' | 'custom';
 type PeriodDateFilterType = 'this_month' | 'last_month' | 'last_3_months' | 'custom';
@@ -271,10 +280,27 @@ export function Reports() {
   const weeklyChapterFilterRef = useRef<HTMLDivElement>(null);
 
   // ====================================================
-  // 5. TOP PERFORMANCE OF THE WEEK SELECTED CARD STATE
+  // 5. TOP PERFORMANCE OF THE WEEK & CLICKABLE DRILLDOWN STATES
   // ====================================================
   const [selectedTopPerformerId, setSelectedTopPerformerId] = useState<string | null>(null);
-  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
+  const [selectedTopPerformerTab, setSelectedTopPerformerTab] = useState<
+    'referrals' | 'business_given' | 'one_to_ones' | 'visitors' | 'tasks'
+  >('referrals');
+  const [selectedAttendanceDrilldown, setSelectedAttendanceDrilldown] = useState<{
+    type: 'present' | 'absent' | 'guests' | 'meetings';
+    memberId?: string | null;
+    memberName?: string | null;
+  } | null>(null);
+  const [selectedContributorDrilldown, setSelectedContributorDrilldown] = useState<{
+    type: 'referrals' | 'business_given' | 'visitors';
+    memberId?: string | null;
+  } | null>(null);
+  const [selectedEntireBizTab, setSelectedEntireBizTab] = useState<
+    'referrals' | 'business_given' | 'visitors' | null
+  >(null);
+  const [selectedWeeklyChapterTab, setSelectedWeeklyChapterTab] = useState<
+    'referrals' | 'business_given' | 'one_to_ones' | 'visitors' | 'testimonials' | null
+  >(null);
 
   useEffect(() => {
     if (!meetingFilterOpen && !contributorsFilterOpen && !entireBizDropdownOpen && !weeklyChapterFilterOpen) {
@@ -909,6 +935,35 @@ export function Reports() {
     return false;
   }, []);
 
+  const contributorHelpersCtx = useMemo<ContributorHelpersContext>(
+    () => ({
+      loggedInChapterId,
+      loggedInChapterObj,
+      chapters,
+      usersByIdMap,
+      chaptersByIdMap,
+      scopedChapterMembers,
+      scopedChapterMemberIdsSet,
+      resolveUserChapterId,
+      resolveMeetingChapterId,
+      resolveMemberName,
+      isVisitorConfirmedPresent,
+    }),
+    [
+      loggedInChapterId,
+      loggedInChapterObj,
+      chapters,
+      usersByIdMap,
+      chaptersByIdMap,
+      scopedChapterMembers,
+      scopedChapterMemberIdsSet,
+      resolveUserChapterId,
+      resolveMeetingChapterId,
+      resolveMemberName,
+      isVisitorConfirmedPresent,
+    ]
+  );
+
   // ====================================================
   // 1. MEETING SUMMARY REPORT — LOGGED-IN CHAPTER ONLY
   // ====================================================
@@ -917,226 +972,19 @@ export function Reports() {
     [meetingDateFilter, meetingCustomStart, meetingCustomEnd]
   );
 
-  const meetingSummaryStats = useMemo(() => {
-    if (
-      !loggedInChapterId ||
-      meetingDateRangeInfo.isInvalid ||
-      !meetingDateRangeInfo.start ||
-      !meetingDateRangeInfo.end
-    ) {
-      return {
-        presentCount: 0,
-        absentCount: 0,
-        totalMeetings: 0,
-        guestCount: 0
-      };
-    }
-
-    const rangeStartMs = meetingDateRangeInfo.start.getTime();
-    const rangeEndMs = meetingDateRangeInfo.end.getTime();
-
-    const isDateInSummaryRange = (val: any): boolean => {
-      if (!val) return false;
-      const parsed = parseSafeDate(val);
-      if (!parsed) return false;
-      const ms = parsed.getTime();
-      return ms >= rangeStartMs && ms <= rangeEndMs;
-    };
-
-    // Filter meetings strictly to LOGGED-IN USER'S CHAPTER + SELECTED DATE RANGE
-    const filteredMeetings = meetings.filter(m => {
-      if (isMeetingCancelled(m)) return false;
-
-      const meetingChapId = resolveMeetingChapterId(m);
-      if (!meetingChapId || meetingChapId !== loggedInChapterId) {
-        return false;
-      }
-
-      const rawDateVal = m.date || (m as any).meeting_date || m.createdAt || (m as any).created_at;
-      if (!rawDateVal) return false;
-
-      const parsedDate = parseSafeDate(rawDateVal);
-      if (!parsedDate) return false;
-
-      const dMs = parsedDate.getTime();
-      return dMs >= rangeStartMs && dMs <= rangeEndMs;
-    });
-
-    const presentCount = 0;
-    let totalPresentCount = 0;
-    let totalAbsentCount = 0;
-    void presentCount;
-
-    filteredMeetings.forEach(m => {
-      if (m.attendance && typeof m.attendance === 'object') {
-        Object.entries(m.attendance).forEach(([memberId, rawStatus]) => {
-          if (!rawStatus) return;
-          const cleanMemberId = String(memberId).trim();
-
-          // Ensure attendance belongs to an eligible member of the logged-in user's chapter (excluding Admin Member)
-          const knownUser = usersByIdMap.get(cleanMemberId);
-          if (knownUser && isExcludedAdminMember(knownUser, chapters)) return;
-          if (!scopedChapterMemberIdsSet.has(cleanMemberId)) return;
-
-          const s = String(rawStatus).trim().toUpperCase();
-          if (['PRESENT', 'YES', 'SUBSTITUTE', 'LATE'].includes(s)) {
-            totalPresentCount++;
-          } else if (['ABSENT', 'NO', 'MEDICAL'].includes(s)) {
-            totalAbsentCount++;
-          }
-        });
-      }
-    });
-
-    // Count only guests marked as Present for the logged-in chapter within the selected report date range
-    const chapterMeetings = meetings.filter(
-      m => !isMeetingCancelled(m) && resolveMeetingChapterId(m) === loggedInChapterId
-    );
-    const chapterMeetingsByIdMap = new Map<string, Meeting>();
-    chapterMeetings.forEach(m => {
-      if (m && m.id) chapterMeetingsByIdMap.set(String(m.id).trim(), m);
-    });
-
-    const allMeetingsByIdMap = new Map<string, Meeting>();
-    meetings.forEach(m => {
-      if (m && m.id) allMeetingsByIdMap.set(String(m.id).trim(), m);
-    });
-
-    let guestCount = 0;
-    const countedGuestKeys = new Set<string>();
-    const chapAdminId = loggedInChapterObj?.chapter_admin_id
-      ? String(loggedInChapterObj.chapter_admin_id).trim()
-      : '';
-
-    guestInvitations.forEach(g => {
-      if (!g) return;
-
-      const rawMeetingId = String((g as any).meeting_id || (g as any).meetingId || '').trim();
-      const guestMeetingDateRaw = (g as any).meeting_date || g.meetingDate || (g as any).date;
-
-      // If linked to a known meeting from another chapter or a cancelled meeting, exclude it
-      const anyMatchedMeeting = rawMeetingId ? allMeetingsByIdMap.get(rawMeetingId) : undefined;
-      if (anyMatchedMeeting) {
-        if (isMeetingCancelled(anyMatchedMeeting)) return;
-        const anyMeetingChapId = resolveMeetingChapterId(anyMatchedMeeting);
-        if (anyMeetingChapId && anyMeetingChapId !== loggedInChapterId) return;
-      }
-
-      // Check chapter association of guest invitation
-      const gChapRaw = String(
-        g.chapter_id ||
-          (g as any).invited_by_chapter ||
-          (g as any).invitedByChapter ||
-          (g as any).chapterId ||
-          ''
-      ).trim();
-
-      if (gChapRaw && gChapRaw !== loggedInChapterId && (!chapAdminId || gChapRaw !== chapAdminId)) {
-        const chapUser = usersByIdMap.get(gChapRaw);
-        const resolvedFromChapRaw = chapUser ? resolveUserChapterId(chapUser) : '';
-        if (resolvedFromChapRaw !== loggedInChapterId) return;
-      }
-
-      const rawInviterId = String(
-        (g as any).invited_by_user_id ||
-          (g as any).invitedByUserId ||
-          (g as any).invited_by ||
-          (g as any).invitedBy ||
-          g.createdBy ||
-          (g as any).created_by ||
-          (g as any).inviterId ||
-          (g as any).inviter_id ||
-          (g as any).user_id ||
-          g.memberId ||
-          (g as any).member_id ||
-          ''
-      ).trim();
-
-      let matchedMeeting: Meeting | undefined = rawMeetingId
-        ? chapterMeetingsByIdMap.get(rawMeetingId)
-        : undefined;
-
-      if (!matchedMeeting && guestMeetingDateRaw) {
-        matchedMeeting = chapterMeetings.find(m => {
-          const mDateRaw = m.date || (m as any).meeting_date;
-          return mDateRaw && isSameMeetingDate(mDateRaw, guestMeetingDateRaw);
-        });
-      }
-
-      const isExplicitlyInChapter =
-        Boolean(matchedMeeting) ||
-        (gChapRaw !== '' &&
-          (gChapRaw === loggedInChapterId ||
-            (chapAdminId !== '' && gChapRaw === chapAdminId) ||
-            (usersByIdMap.has(gChapRaw) &&
-              resolveUserChapterId(usersByIdMap.get(gChapRaw)) === loggedInChapterId))) ||
-        (rawInviterId !== '' &&
-          (scopedChapterMemberIdsSet.has(rawInviterId) ||
-            (usersByIdMap.has(rawInviterId) &&
-              resolveUserChapterId(usersByIdMap.get(rawInviterId)) === loggedInChapterId)));
-
-      if (!isExplicitlyInChapter) return;
-
-      if (matchedMeeting) {
-        if (isMeetingCancelled(matchedMeeting)) return;
-        const meetingDateToCheck =
-          matchedMeeting.date ||
-          (matchedMeeting as any).meeting_date ||
-          guestMeetingDateRaw ||
-          matchedMeeting.createdAt ||
-          (matchedMeeting as any).created_at;
-        if (!isDateInSummaryRange(meetingDateToCheck)) return;
-        if (!isVisitorConfirmedPresent(g, matchedMeeting)) return;
-
-        const uniqueKey = g.id
-          ? `${matchedMeeting.id}_${String(g.id)}`
-          : `${matchedMeeting.id}_${rawInviterId}_${String(
-              (g as any).guest_phone || g.guestPhone || (g as any).guest_name || g.guestName || ''
-            )}`;
-        if (countedGuestKeys.has(uniqueKey)) return;
-        countedGuestKeys.add(uniqueKey);
-        guestCount += 1;
-      } else {
-        const fallbackDateToCheck =
-          guestMeetingDateRaw ||
-          (g as any).attendance_updated_at ||
-          (g as any).updated_at ||
-          g.createdAt ||
-          (g as any).created_at;
-        if (!isDateInSummaryRange(fallbackDateToCheck)) return;
-        if (!isVisitorConfirmedPresent(g, undefined)) return;
-
-        const uniqueKey = String(
-          g.id ||
-            `${fallbackDateToCheck}_${rawInviterId}_${
-              (g as any).guest_phone || g.guestPhone || (g as any).guest_name || g.guestName || ''
-            }`
-        );
-        if (countedGuestKeys.has(uniqueKey)) return;
-        countedGuestKeys.add(uniqueKey);
-        guestCount += 1;
-      }
-    });
-
-    return {
-      presentCount: totalPresentCount,
-      absentCount: totalAbsentCount,
-      totalMeetings: filteredMeetings.length,
-      guestCount
-    };
-  }, [
-    loggedInChapterId,
-    loggedInChapterObj,
-    meetings,
-    guestInvitations,
-    meetingDateRangeInfo,
-    resolveMeetingChapterId,
-    resolveUserChapterId,
-    isVisitorConfirmedPresent,
-    usersByIdMap,
-    scopedChapterMemberIdsSet,
-    chapters
-  ]);
+  const meetingSummaryStats = useMemo(
+    () =>
+      computeMeetingSummaryWithRecords({
+        ctx: contributorHelpersCtx,
+        meetings,
+        guestInvitations,
+        rangeStart: meetingDateRangeInfo.start,
+        rangeEnd: meetingDateRangeInfo.end,
+        rangeLabel: meetingDateRangeInfo.label,
+        isInvalid: meetingDateRangeInfo.isInvalid,
+      }),
+    [contributorHelpersCtx, meetings, guestInvitations, meetingDateRangeInfo]
+  );
 
   // Detailed Attendance Report Dataset: Complete member x meeting records + per-member totals + Top 5 Members
   const attendanceReportDetails = useMemo(() => {
@@ -1429,474 +1277,30 @@ export function Reports() {
     [contributorsDateFilter, contributorsCustomStart, contributorsCustomEnd]
   );
 
-  const lastMonthContributors = useMemo(() => {
-    const emptyResult = {
-      topReferrals: [] as {
-        memberId: string;
-        name: string;
-        companyName: string;
-        businessCategory: string;
-        count: number;
-        rank: number;
-      }[],
-      topBusinessGiven: [] as {
-        memberId: string;
-        name: string;
-        companyName: string;
-        businessCategory: string;
-        amount: number;
-        count: number;
-        rank: number;
-      }[],
-      topVisitors: [] as {
-        memberId: string;
-        name: string;
-        companyName: string;
-        businessCategory: string;
-        count: number;
-        rank: number;
-      }[],
-      allMemberContributions: [] as {
-        rank: number;
-        memberId: string;
-        name: string;
-        companyName: string;
-        businessCategory: string;
-        referralsCount: number;
-        slipsCount: number;
-        contributionAmount: number;
-        visitorsCount: number;
-        latestDate: string;
-      }[],
-      contributionTransactions: [] as {
-        id: string;
-        date: string;
-        dateMs: number;
-        memberId: string;
-        memberName: string;
-        companyName: string;
-        businessCategory: string;
-        receivedByName: string;
-        referralId: string;
-        amount: number;
-      }[],
-      totals: {
-        totalMembers: 0,
-        totalReferrals: 0,
-        totalSlips: 0,
-        totalAmount: 0,
-        totalVisitors: 0,
-      },
-    };
-
-    if (
-      !loggedInChapterId ||
-      contributorsDateRangeInfo.isInvalid ||
-      !contributorsDateRangeInfo.start ||
-      !contributorsDateRangeInfo.end
-    ) {
-      return emptyResult;
-    }
-
-    const startMs = contributorsDateRangeInfo.start.getTime();
-    const endMs = contributorsDateRangeInfo.end.getTime();
-
-    // Only eligible members belonging to the LOGGED-IN USER'S CHAPTER (Admin Member excluded)
-    const allowedChapterMemberIds = new Set<string>();
-    const eligibleMembersByCanonicalId = new Map<string, UserProfile>();
-    scopedChapterMembers.forEach(u => {
-      if (isExcludedAdminMember(u, chapters)) return;
-      const canonical = String(u.uid || u.id || '').trim();
-      if (u.id) allowedChapterMemberIds.add(String(u.id).trim());
-      if (u.uid) allowedChapterMemberIds.add(String(u.uid).trim());
-      if (canonical && !eligibleMembersByCanonicalId.has(canonical)) {
-        eligibleMembersByCanonicalId.set(canonical, u);
-      }
-    });
-
-    const getMemberMeta = (memberId: string) => {
-      const u = eligibleMembersByCanonicalId.get(memberId) || usersByIdMap.get(memberId);
-      const { companyName, businessCategory } = resolveMemberCompanyAndCategory(u);
-      return {
-        name: resolveMemberName(memberId),
-        companyName,
-        businessCategory,
-      };
-    };
-
-    const isDateInSelectedRange = (val: any): boolean => {
-      if (!val) return false;
-      const d = parseSafeDate(val);
-      if (!d) return false;
-      const t = d.getTime();
-      return t >= startMs && t <= endMs;
-    };
-
-    // Canonical ID resolver strictly restricted to the logged-in chapter's eligible members
-    const getCanonicalChapterMemberId = (rawId: string): string | null => {
-      if (!rawId) return null;
-      const trimmed = String(rawId).trim();
-      if (!trimmed) return null;
-      const u = usersByIdMap.get(trimmed);
-      if (u) {
-        if (isExcludedAdminMember(u, chapters)) return null;
-        const canonical = String(u.uid || u.id).trim();
-        if (!allowedChapterMemberIds.has(canonical) && !allowedChapterMemberIds.has(trimmed)) {
-          return null;
-        }
-        return canonical;
-      }
-      return allowedChapterMemberIds.has(trimmed) ? trimmed : null;
-    };
-
-    // A. TOP REFERRAL (Logged-in Chapter + Selected Date Range)
-    const referralCountsMap = new Map<string, number>();
-    const latestDateMap = new Map<string, number>();
-    const recordLatestDate = (memberId: string, rawDate: any) => {
-      const parsed = parseSafeDate(rawDate);
-      if (!parsed) return;
-      const ms = parsed.getTime();
-      const prev = latestDateMap.get(memberId) || 0;
-      if (ms > prev) latestDateMap.set(memberId, ms);
-    };
-
-    referrals.forEach(r => {
-      if (!isNormalReferral(r)) return;
-      const rDate = r.createdAt || (r as any).created_at || (r as any).date;
-      if (!isDateInSelectedRange(rDate)) return;
-
-      // If referral has an explicit chapter_id, verify it matches loggedInChapterId
-      const rChap = String((r as any).chapter_id || (r as any).chapterId || '').trim();
-      if (rChap && rChap !== loggedInChapterId) return;
-
-      const senderRawId = String(r.fromUserId || (r as any).from_user_id || r.sender_id || '');
-      const memberId = getCanonicalChapterMemberId(senderRawId);
-      if (!memberId) return;
-
-      referralCountsMap.set(memberId, (referralCountsMap.get(memberId) || 0) + 1);
-      recordLatestDate(memberId, rDate);
-    });
-
-    const allReferralSorted = Array.from(referralCountsMap.entries())
-      .filter(([, count]) => count > 0)
-      .map(([memberId, count]) => {
-        const meta = getMemberMeta(memberId);
-        return {
-          memberId,
-          name: meta.name,
-          companyName: meta.companyName,
-          businessCategory: meta.businessCategory,
-          count,
-        };
-      })
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-
-    const allReferralRanked = assignCompetitionRanks(allReferralSorted, item => item.count);
-
-    // B. TOP BUSINESS GIVEN (Logged-in Chapter + Selected Date Range)
-    const referralsByIdMap = new Map<string, Referral>();
-    referrals.forEach(r => {
-      if (r.id) referralsByIdMap.set(String(r.id), r);
-    });
-
-    const businessGivenMap = new Map<string, { amount: number; count: number }>();
-    const contributionTransactions: typeof emptyResult.contributionTransactions = [];
-
-    thankYouSlips.forEach(s => {
-      const sDate = s.createdAt || s.created_at || s.date;
-      if (!isDateInSelectedRange(sDate)) return;
-
-      const sChap = String(s.chapter_id || s.chapterId || '').trim();
-      if (sChap && sChap !== loggedInChapterId) return;
-
-      const refId = String(s.referralId || s.referral_id || '');
-      const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
-
-      const rawGiverId = linkedRef
-        ? String(linkedRef.fromUserId || (linkedRef as any).from_user_id || linkedRef.sender_id || '')
-        : String(s.toUserId || s.to_user_id || s.receiver_id || '');
-
-      const memberId = getCanonicalChapterMemberId(rawGiverId);
-      if (!memberId) return;
-
-      const amount = resolveSlipAmount(s, linkedRef);
-      if (amount <= 0) return;
-
-      const prev = businessGivenMap.get(memberId) || { amount: 0, count: 0 };
-      businessGivenMap.set(memberId, {
-        amount: prev.amount + amount,
-        count: prev.count + 1,
-      });
-      recordLatestDate(memberId, sDate);
-
-      if (selectedAssociateId === 'ALL' || memberId === selectedAssociateId) {
-        const meta = getMemberMeta(memberId);
-        const receiverRawId = linkedRef
-          ? String(linkedRef.toUserId || (linkedRef as any).to_user_id || linkedRef.receiver_id || '')
-          : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '');
-        const parsedSlipDate = parseSafeDate(sDate);
-        contributionTransactions.push({
-          id: String(s.id || `${memberId}_${sDate}_${amount}`),
-          date: parsedSlipDate ? format(parsedSlipDate, 'dd MMM yyyy') : String(sDate || 'N/A'),
-          dateMs: parsedSlipDate ? parsedSlipDate.getTime() : 0,
-          memberId,
-          memberName: meta.name,
-          companyName: meta.companyName,
-          businessCategory: meta.businessCategory,
-          receivedByName: receiverRawId ? resolveMemberName(receiverRawId) : 'Member',
-          referralId: refId || 'Direct',
-          amount,
-        });
-      }
-    });
-
-    contributionTransactions.sort((a, b) => b.dateMs - a.dateMs || b.amount - a.amount);
-
-    const allBusinessSorted = Array.from(businessGivenMap.entries())
-      .filter(([, data]) => data.amount > 0)
-      .map(([memberId, data]) => {
-        const meta = getMemberMeta(memberId);
-        return {
-          memberId,
-          name: meta.name,
-          companyName: meta.companyName,
-          businessCategory: meta.businessCategory,
-          amount: data.amount,
-          count: data.count,
-        };
-      })
-      .sort((a, b) => b.amount - a.amount || b.count - a.count || a.name.localeCompare(b.name));
-
-    const allBusinessRanked = assignCompetitionRanks(allBusinessSorted, item =>
-      Math.round(item.amount * 100)
-    );
-
-    // C. TOP VISITOR GOT IN (Logged-in Chapter + Selected Date Range)
-    const chapterMeetings = meetings.filter(
-      m => !isMeetingCancelled(m) && resolveMeetingChapterId(m) === loggedInChapterId
-    );
-    const chapterMeetingsByIdMap = new Map<string, Meeting>();
-    chapterMeetings.forEach(m => {
-      if (m && m.id) chapterMeetingsByIdMap.set(String(m.id).trim(), m);
-    });
-
-    const visitorCountsMap = new Map<string, number>();
-    const countedVisitorKeys = new Set<string>();
-
-    guestInvitations.forEach(g => {
-      if (!g) return;
-
-      // Ensure visitor does not belong to a different chapter
-      const gChapRaw = String(
-        g.chapter_id ||
-          (g as any).invited_by_chapter ||
-          (g as any).invitedByChapter ||
-          (g as any).chapterId ||
-          ''
-      ).trim();
-      if (gChapRaw && gChapRaw !== loggedInChapterId) {
-        const chapAdminId = loggedInChapterObj?.chapter_admin_id
-          ? String(loggedInChapterObj.chapter_admin_id).trim()
-          : '';
-        if (!chapAdminId || gChapRaw !== chapAdminId) return;
-      }
-
-      const rawInviterId = String(
-        (g as any).invited_by_user_id ||
-          (g as any).invitedByUserId ||
-          (g as any).invited_by ||
-          (g as any).invitedBy ||
-          g.createdBy ||
-          (g as any).created_by ||
-          (g as any).inviterId ||
-          (g as any).inviter_id ||
-          (g as any).user_id ||
-          g.memberId ||
-          (g as any).member_id ||
-          ''
-      ).trim();
-
-      const memberId = getCanonicalChapterMemberId(rawInviterId);
-      if (!memberId) return;
-
-      const rawMeetingId = String((g as any).meeting_id || (g as any).meetingId || '').trim();
-      const guestMeetingDateRaw = (g as any).meeting_date || g.meetingDate || (g as any).date;
-
-      let matchedMeeting: Meeting | undefined = rawMeetingId
-        ? chapterMeetingsByIdMap.get(rawMeetingId)
-        : undefined;
-
-      if (!matchedMeeting && guestMeetingDateRaw) {
-        matchedMeeting = chapterMeetings.find(m => {
-          const mDateRaw = m.date || (m as any).meeting_date;
-          return mDateRaw && isSameMeetingDate(mDateRaw, guestMeetingDateRaw);
-        });
-      }
-
-      if (!matchedMeeting || isMeetingCancelled(matchedMeeting)) return;
-
-      const meetingDateToCheck =
-        matchedMeeting.date || (matchedMeeting as any).meeting_date || guestMeetingDateRaw;
-      if (!isDateInSelectedRange(meetingDateToCheck)) return;
-
-      if (!isVisitorConfirmedPresent(g, matchedMeeting)) return;
-
-      const visitorUniqueKey = g.id
-        ? `${matchedMeeting.id}_${String(g.id)}`
-        : `${matchedMeeting.id}_${memberId}_${String(
-            (g as any).guest_phone || g.guestPhone || (g as any).guest_name || g.guestName || ''
-          )}`;
-      if (countedVisitorKeys.has(visitorUniqueKey)) return;
-      countedVisitorKeys.add(visitorUniqueKey);
-
-      visitorCountsMap.set(memberId, (visitorCountsMap.get(memberId) || 0) + 1);
-      recordLatestDate(memberId, meetingDateToCheck);
-    });
-
-    const allVisitorSorted = Array.from(visitorCountsMap.entries())
-      .filter(([, count]) => count > 0)
-      .map(([memberId, count]) => {
-        const meta = getMemberMeta(memberId);
-        return {
-          memberId,
-          name: meta.name,
-          companyName: meta.companyName,
-          businessCategory: meta.businessCategory,
-          count,
-        };
-      })
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-
-    const allVisitorRanked = assignCompetitionRanks(allVisitorSorted, item => item.count);
-
-    // Complete Member Contribution List (ALL eligible members matching filter)
-    const targetMembersForTable =
-      selectedAssociateId === 'ALL'
-        ? Array.from(eligibleMembersByCanonicalId.keys())
-        : [selectedAssociateId];
-
-    const unsortedAllContributions = targetMembersForTable.map(memberId => {
-      const meta = getMemberMeta(memberId);
-      const biz = businessGivenMap.get(memberId) || { amount: 0, count: 0 };
-      const refCount = referralCountsMap.get(memberId) || 0;
-      const visCount = visitorCountsMap.get(memberId) || 0;
-      const latestMs = latestDateMap.get(memberId) || 0;
-      return {
-        memberId,
-        name: meta.name,
-        companyName: meta.companyName,
-        businessCategory: meta.businessCategory,
-        referralsCount: refCount,
-        slipsCount: biz.count,
-        contributionAmount: biz.amount,
-        visitorsCount: visCount,
-        latestDate: latestMs > 0 ? format(new Date(latestMs), 'dd MMM yyyy') : 'No Activity',
-      };
-    });
-
-    unsortedAllContributions.sort((a, b) => {
-      if (b.contributionAmount !== a.contributionAmount) {
-        return b.contributionAmount - a.contributionAmount;
-      }
-      if (b.referralsCount !== a.referralsCount) {
-        return b.referralsCount - a.referralsCount;
-      }
-      if (b.visitorsCount !== a.visitorsCount) {
-        return b.visitorsCount - a.visitorsCount;
-      }
-      return a.name.localeCompare(b.name);
-    });
-
-    const allMemberContributions = assignCompetitionRanks(
-      unsortedAllContributions,
-      item => Math.round(item.contributionAmount * 100)
-    );
-
-    const totals = allMemberContributions.reduce(
-      (acc, m) => ({
-        totalMembers: acc.totalMembers + 1,
-        totalReferrals: acc.totalReferrals + m.referralsCount,
-        totalSlips: acc.totalSlips + m.slipsCount,
-        totalAmount: acc.totalAmount + m.contributionAmount,
-        totalVisitors: acc.totalVisitors + m.visitorsCount,
+  const lastMonthContributors = useMemo(
+    () =>
+      computeContributorsWithRecords({
+        ctx: contributorHelpersCtx,
+        referrals,
+        thankYouSlips,
+        meetings,
+        guestInvitations,
+        selectedAssociateId,
+        rangeStart: contributorsDateRangeInfo.start,
+        rangeEnd: contributorsDateRangeInfo.end,
+        rangeLabel: contributorsDateRangeInfo.label,
+        isInvalid: contributorsDateRangeInfo.isInvalid,
       }),
-      {
-        totalMembers: 0,
-        totalReferrals: 0,
-        totalSlips: 0,
-        totalAmount: 0,
-        totalVisitors: 0,
-      }
-    );
-
-    if (selectedAssociateId === 'ALL') {
-      return {
-        topReferrals: allReferralRanked.slice(0, 5),
-        topBusinessGiven: allBusinessRanked.slice(0, 5),
-        topVisitors: allVisitorRanked.slice(0, 5),
-        allMemberContributions,
-        contributionTransactions,
-        totals,
-      };
-    }
-
-    const selectedMeta = getMemberMeta(selectedAssociateId);
-    const memberRef = allReferralRanked.find(r => r.memberId === selectedAssociateId);
-    const memberBiz = allBusinessRanked.find(b => b.memberId === selectedAssociateId);
-    const memberVis = allVisitorRanked.find(v => v.memberId === selectedAssociateId);
-
-    return {
-      topReferrals: [
-        memberRef || {
-          memberId: selectedAssociateId,
-          name: selectedMeta.name,
-          companyName: selectedMeta.companyName,
-          businessCategory: selectedMeta.businessCategory,
-          count: 0,
-          rank: 0,
-        },
-      ],
-      topBusinessGiven: [
-        memberBiz || {
-          memberId: selectedAssociateId,
-          name: selectedMeta.name,
-          companyName: selectedMeta.companyName,
-          businessCategory: selectedMeta.businessCategory,
-          amount: 0,
-          count: 0,
-          rank: 0,
-        },
-      ],
-      topVisitors: [
-        memberVis || {
-          memberId: selectedAssociateId,
-          name: selectedMeta.name,
-          companyName: selectedMeta.companyName,
-          businessCategory: selectedMeta.businessCategory,
-          count: 0,
-          rank: 0,
-        },
-      ],
-      allMemberContributions,
-      contributionTransactions,
-      totals,
-    };
-  }, [
-    loggedInChapterId,
-    loggedInChapterObj,
-    contributorsDateRangeInfo,
-    scopedChapterMembers,
-    usersByIdMap,
-    referrals,
-    thankYouSlips,
-    meetings,
-    guestInvitations,
-    resolveMeetingChapterId,
-    isVisitorConfirmedPresent,
-    resolveMemberName,
-    selectedAssociateId,
-    chapters,
-  ]);
+    [
+      contributorHelpersCtx,
+      referrals,
+      thankYouSlips,
+      meetings,
+      guestInvitations,
+      selectedAssociateId,
+      contributorsDateRangeInfo,
+    ]
+  );
 
   // ====================================================
   // 3. ENTIRE BUSINESS PERFORMANCE — ALL CHAPTERS IN PROJECT
@@ -1907,772 +1311,98 @@ export function Reports() {
     [entireBizDateFilter, entireBizCustomStart, entireBizCustomEnd]
   );
 
-  const entireBusinessPerformanceStats = useMemo(() => {
-    if (
-      entireBizDateRangeInfo.isInvalid ||
-      !entireBizDateRangeInfo.start ||
-      !entireBizDateRangeInfo.end
-    ) {
-      return {
-        totalReferrals: 0,
-        avgReferrals: 0,
-        totalBusinessGiven: 0,
-        avgBusinessGiven: 0,
-        totalVisitorsGotIn: 0,
-        avgVisitorsGotIn: 0,
-        monthsCount: 1
-      };
-    }
-
-    const startMs = entireBizDateRangeInfo.start.getTime();
-    const endMs = entireBizDateRangeInfo.end.getTime();
-    const monthsCount = Math.max(1, entireBizDateRangeInfo.monthsCount);
-
-    const isDateInGlobalRange = (val: any): boolean => {
-      if (!val) return false;
-      const d = parseSafeDate(val);
-      if (!d) return false;
-      const t = d.getTime();
-      return t >= startMs && t <= endMs;
-    };
-
-    // 1. Total Referrals Given across ALL CHAPTERS (excluding Admin Member)
-    let totalReferrals = 0;
-    const referralsByIdMap = new Map<string, Referral>();
-    referrals.forEach(r => {
-      if (r.id) referralsByIdMap.set(String(r.id), r);
-      if (!isNormalReferral(r)) return;
-      const fromId = String(r.fromUserId || (r as any).from_user_id || r.sender_id || '').trim();
-      const senderUser = fromId ? usersByIdMap.get(fromId) : undefined;
-      if (senderUser && isExcludedAdminMember(senderUser, chapters)) return;
-      const rDate = r.createdAt || (r as any).created_at || (r as any).date;
-      if (isDateInGlobalRange(rDate)) {
-        totalReferrals += 1;
-      }
-    });
-
-    // 2. Total Business Given across ALL CHAPTERS (excluding Admin Member)
-    let totalBusinessGiven = 0;
-    thankYouSlips.forEach(s => {
-      const sDate = s.createdAt || s.created_at || s.date;
-      if (!isDateInGlobalRange(sDate)) return;
-
-      const refId = String(s.referralId || s.referral_id || '');
-      const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
-
-      const giverId = linkedRef
-        ? String(linkedRef.fromUserId || (linkedRef as any).from_user_id || linkedRef.sender_id || '').trim()
-        : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim();
-      const giverUser = giverId ? usersByIdMap.get(giverId) : undefined;
-      if (giverUser && isExcludedAdminMember(giverUser, chapters)) return;
-
-      const amount = resolveSlipAmount(s, linkedRef);
-
-      if (amount > 0) {
-        totalBusinessGiven += amount;
-      }
-    });
-
-    // 3. Total Visitors Got In across ALL CHAPTERS
-    const allMeetingsByIdMap = new Map<string, Meeting>();
-    meetings.forEach(m => {
-      if (m && m.id && !isMeetingCancelled(m)) {
-        allMeetingsByIdMap.set(String(m.id).trim(), m);
-      }
-    });
-
-    let totalVisitorsGotIn = 0;
-    const countedGlobalVisitors = new Set<string>();
-
-    guestInvitations.forEach(g => {
-      if (!g) return;
-
-      const rawMeetingId = String((g as any).meeting_id || (g as any).meetingId || '').trim();
-      const guestMeetingDateRaw = (g as any).meeting_date || g.meetingDate || (g as any).date;
-
-      let matchedMeeting: Meeting | undefined = rawMeetingId
-        ? allMeetingsByIdMap.get(rawMeetingId)
-        : undefined;
-
-      if (!matchedMeeting && guestMeetingDateRaw) {
-        matchedMeeting = meetings.find(m => {
-          if (isMeetingCancelled(m)) return false;
-          const mDateRaw = m.date || (m as any).meeting_date;
-          return mDateRaw && isSameMeetingDate(mDateRaw, guestMeetingDateRaw);
-        });
-      }
-
-      if (matchedMeeting) {
-        if (isMeetingCancelled(matchedMeeting)) return;
-        const meetingDateToCheck =
-          matchedMeeting.date || (matchedMeeting as any).meeting_date || guestMeetingDateRaw;
-        if (!isDateInGlobalRange(meetingDateToCheck)) return;
-        if (!isVisitorConfirmedPresent(g, matchedMeeting)) return;
-
-        const visitorKey = g.id
-          ? `${matchedMeeting.id}_${String(g.id)}`
-          : `${matchedMeeting.id}_${String(
-              (g as any).guest_phone || g.guestPhone || (g as any).guest_name || g.guestName || ''
-            )}`;
-        if (countedGlobalVisitors.has(visitorKey)) return;
-        countedGlobalVisitors.add(visitorKey);
-        totalVisitorsGotIn += 1;
-      } else {
-        // Fallback if no meeting row exists for that date: count only if confirmed present in guest_invitations
-        const dateToCheck =
-          guestMeetingDateRaw || g.createdAt || (g as any).created_at;
-        if (!isDateInGlobalRange(dateToCheck)) return;
-        if (!isVisitorConfirmedPresent(g, undefined)) return;
-
-        const visitorKey = String(
-          g.id ||
-            `${dateToCheck}_${(g as any).guest_phone || g.guestPhone || (g as any).guest_name || g.guestName || ''}`
-        );
-        if (countedGlobalVisitors.has(visitorKey)) return;
-        countedGlobalVisitors.add(visitorKey);
-        totalVisitorsGotIn += 1;
-      }
-    });
-
-    return {
-      totalReferrals,
-      avgReferrals: totalReferrals / monthsCount,
-      totalBusinessGiven,
-      avgBusinessGiven: totalBusinessGiven / monthsCount,
-      totalVisitorsGotIn,
-      avgVisitorsGotIn: totalVisitorsGotIn / monthsCount,
-      monthsCount
-    };
-  }, [
-    entireBizDateRangeInfo,
-    referrals,
-    thankYouSlips,
-    meetings,
-    guestInvitations,
-    isVisitorConfirmedPresent
-  ]);
+  const entireBusinessPerformanceStats = useMemo(
+    () =>
+      computeEntireChapterPerformanceWithRecords({
+        ctx: contributorHelpersCtx,
+        referrals,
+        thankYouSlips,
+        meetings,
+        guestInvitations,
+        rangeStart: entireBizDateRangeInfo.start,
+        rangeEnd: entireBizDateRangeInfo.end,
+        monthsCount: entireBizDateRangeInfo.monthsCount,
+        rangeLabel: entireBizDateRangeInfo.label,
+        isInvalid: entireBizDateRangeInfo.isInvalid,
+      }),
+    [
+      contributorHelpersCtx,
+      referrals,
+      thankYouSlips,
+      meetings,
+      guestInvitations,
+      entireBizDateRangeInfo,
+    ]
+  );
 
   // ====================================================
-  // 2. WEEKLY PERFORMANCE OF CHAPTER (LOGGED-IN CHAPTER ONLY)
+  // 4. WEEKLY PERFORMANCE OF CHAPTER (LOGGED-IN CHAPTER ONLY)
   // ====================================================
   const weeklyChapterDateRangeInfo = useMemo(
     () => computeDateRangeForFilter(weeklyChapterFilter, weeklyChapterCustomStart, weeklyChapterCustomEnd),
     [weeklyChapterFilter, weeklyChapterCustomStart, weeklyChapterCustomEnd]
   );
 
-  const weeklyChapterPerformanceStats = useMemo(() => {
-    if (
-      !loggedInChapterId ||
-      weeklyChapterDateRangeInfo.isInvalid ||
-      !weeklyChapterDateRangeInfo.start ||
-      !weeklyChapterDateRangeInfo.end
-    ) {
-      return {
-        totalReferrals: 0,
-        totalBusiness: 0,
-        totalOneToOnes: 0,
-        totalVisitors: 0,
-        totalTestimonials: 0,
-        dateLabel: ''
-      };
-    }
-
-    const startMs = weeklyChapterDateRangeInfo.start.getTime();
-    const endMs = weeklyChapterDateRangeInfo.end.getTime();
-    const chapAdminId = loggedInChapterObj?.chapter_admin_id
-      ? String(loggedInChapterObj.chapter_admin_id).trim()
-      : '';
-
-    const isDateInPeriod = (val: any): boolean => {
-      if (!val) return false;
-      const parsed = parseSafeDate(val);
-      if (!parsed) return false;
-      const ms = parsed.getTime();
-      return ms >= startMs && ms <= endMs;
-    };
-
-    const isMemberOfLoggedInChapter = (rawUserId: any): boolean => {
-      const uid = String(rawUserId || '').trim();
-      if (!uid) return false;
-      if (scopedChapterMemberIdsSet.has(uid)) return true;
-      const u = usersByIdMap.get(uid);
-      if (!u) return false;
-      return resolveUserChapterId(u) === loggedInChapterId;
-    };
-
-    // 1. Total Referrals (logged-in chapter only)
-    let totalReferrals = 0;
-    const referralsByIdMap = new Map<string, Referral>();
-    referrals.forEach(r => {
-      if (!r) return;
-      if (r.id) referralsByIdMap.set(String(r.id), r);
-      if (!isNormalReferral(r)) return;
-
-      const rChap = String((r as any).chapter_id || (r as any).chapterId || '').trim();
-      if (rChap && rChap !== loggedInChapterId && (!chapAdminId || rChap !== chapAdminId)) {
-        return;
-      }
-
-      const fromId = String(r.fromUserId || (r as any).from_user_id || r.sender_id || '').trim();
-      const belongsToChapter =
-        isMemberOfLoggedInChapter(fromId) ||
-        (rChap !== '' && (rChap === loggedInChapterId || (chapAdminId !== '' && rChap === chapAdminId)));
-      if (!belongsToChapter) return;
-
-      const rawDate = r.createdAt || (r as any).created_at || (r as any).date;
-      if (isDateInPeriod(rawDate)) {
-        totalReferrals += 1;
-      }
-    });
-
-    // 2. Total Business (logged-in chapter only)
-    let totalBusiness = 0;
-    thankYouSlips.forEach(s => {
-      if (!s) return;
-      const rawDate = s.createdAt || (s as any).created_at || (s as any).date;
-      if (!isDateInPeriod(rawDate)) return;
-
-      const sChap = String((s as any).chapter_id || (s as any).chapterId || '').trim();
-      if (sChap && sChap !== loggedInChapterId && (!chapAdminId || sChap !== chapAdminId)) {
-        return;
-      }
-
-      const refId = String(s.referralId || (s as any).referral_id || '').trim();
-      const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
-
-      const fromId = String(
-        s.fromUserId || (s as any).from_user_id || (s as any).submitted_by || (s as any).sender_id || ''
-      ).trim();
-      const toId = String(
-        s.toUserId || (s as any).to_user_id || (s as any).receiver_id || ''
-      ).trim();
-      const refGiverId = linkedRef
-        ? String(linkedRef.fromUserId || (linkedRef as any).from_user_id || linkedRef.sender_id || '').trim()
-        : '';
-
-      const belongsToChapter =
-        isMemberOfLoggedInChapter(fromId) ||
-        isMemberOfLoggedInChapter(toId) ||
-        isMemberOfLoggedInChapter(refGiverId) ||
-        (sChap !== '' && (sChap === loggedInChapterId || (chapAdminId !== '' && sChap === chapAdminId)));
-      if (!belongsToChapter) return;
-
-      const val = resolveSlipAmount(s, linkedRef);
-
-      if (val > 0) {
-        totalBusiness += val;
-      }
-    });
-
-    // 3. Total 1-to-1 Meetings (logged-in chapter only)
-    let totalOneToOnes = 0;
-    const countedOneToOneIds = new Set<string>();
-    oneToOnes.forEach(m => {
-      if (!m) return;
-      const statusUpper = String(m.status || '').trim().toUpperCase();
-      if (
-        statusUpper === 'CANCELLED' ||
-        statusUpper === 'CANCELED' ||
-        statusUpper === 'NOT_COMPLETED' ||
-        m.isCancelled === true ||
-        (m as any).is_cancelled === true
-      ) {
-        return;
-      }
-
-      const mChap = String(m.chapter_id || m.chapterId || '').trim();
-      const senderId = String(
-        m.sender_id || m.organizer_id || m.creator_id || m.creatorId || ''
-      ).trim();
-      const receiverId = String(
-        m.receiver_id ||
-          m.member_id ||
-          (Array.isArray(m.participantIds) && m.participantIds[0]) ||
-          (Array.isArray(m.participant_ids) && m.participant_ids[0]) ||
-          ''
-      ).trim();
-
-      if (
-        mChap &&
-        mChap !== loggedInChapterId &&
-        (!chapAdminId || mChap !== chapAdminId) &&
-        !isMemberOfLoggedInChapter(senderId) &&
-        !isMemberOfLoggedInChapter(receiverId)
-      ) {
-        return;
-      }
-
-      const belongsToChapter =
-        (mChap !== '' && (mChap === loggedInChapterId || (chapAdminId !== '' && mChap === chapAdminId))) ||
-        isMemberOfLoggedInChapter(senderId) ||
-        isMemberOfLoggedInChapter(receiverId);
-      if (!belongsToChapter) return;
-
-      const scheduledDateRaw = m.scheduled_date || m.date || m.meeting_date;
-      const createdDateRaw = m.created_at || m.createdAt;
-      const completedDateRaw = m.completed_at || m.completedAt;
-
-      if (
-        !isDateInPeriod(scheduledDateRaw) &&
-        !isDateInPeriod(createdDateRaw) &&
-        !isDateInPeriod(completedDateRaw)
-      ) {
-        return;
-      }
-
-      const key = String(m.id || `${senderId}_${receiverId}_${scheduledDateRaw || createdDateRaw}`);
-      if (countedOneToOneIds.has(key)) return;
-      countedOneToOneIds.add(key);
-      totalOneToOnes += 1;
-    });
-
-    // 4. Total Visitors (ONLY PRESENT visitors for logged-in chapter)
-    let totalVisitors = 0;
-    const countedVisitors = new Set<string>();
-    const chapterMeetings = meetings.filter(
-      m => !isMeetingCancelled(m) && resolveMeetingChapterId(m) === loggedInChapterId
-    );
-    const chapterMeetingsByIdMap = new Map<string, Meeting>();
-    chapterMeetings.forEach(m => {
-      if (m && m.id) chapterMeetingsByIdMap.set(String(m.id).trim(), m);
-    });
-    const allMeetingsByIdMap = new Map<string, Meeting>();
-    meetings.forEach(m => {
-      if (m && m.id) allMeetingsByIdMap.set(String(m.id).trim(), m);
-    });
-
-    guestInvitations.forEach(g => {
-      if (!g) return;
-
-      const rawMeetingId = String((g as any).meeting_id || (g as any).meetingId || '').trim();
-      const guestMeetingDateRaw = (g as any).meeting_date || g.meetingDate || (g as any).date;
-
-      const anyMatchedMeeting = rawMeetingId ? allMeetingsByIdMap.get(rawMeetingId) : undefined;
-      if (anyMatchedMeeting) {
-        if (isMeetingCancelled(anyMatchedMeeting)) return;
-        const anyMeetingChapId = resolveMeetingChapterId(anyMatchedMeeting);
-        if (anyMeetingChapId && anyMeetingChapId !== loggedInChapterId) return;
-      }
-
-      const gChapId = String(
-        (g as any).chapter_id ||
-          (g as any).invited_by_chapter ||
-          (g as any).invitedByChapter ||
-          (g as any).chapterId ||
-          ''
-      ).trim();
-
-      if (gChapId && gChapId !== loggedInChapterId && (!chapAdminId || gChapId !== chapAdminId)) {
-        const chapUser = usersByIdMap.get(gChapId);
-        const resolvedFromChap = chapUser ? resolveUserChapterId(chapUser) : '';
-        if (resolvedFromChap !== loggedInChapterId) return;
-      }
-
-      const gInviterId = String(
-        (g as any).invited_by_user_id ||
-          (g as any).invitedByUserId ||
-          (g as any).invited_by ||
-          (g as any).invitedBy ||
-          g.createdBy ||
-          (g as any).created_by ||
-          (g as any).inviterId ||
-          (g as any).inviter_id ||
-          (g as any).user_id ||
-          g.memberId ||
-          (g as any).member_id ||
-          ''
-      ).trim();
-
-      let matchedMeeting: Meeting | undefined = rawMeetingId
-        ? chapterMeetingsByIdMap.get(rawMeetingId)
-        : undefined;
-
-      if (!matchedMeeting && guestMeetingDateRaw) {
-        matchedMeeting = chapterMeetings.find(m => {
-          const mDateRaw = m.date || (m as any).meeting_date;
-          return mDateRaw && isSameMeetingDate(mDateRaw, guestMeetingDateRaw);
-        });
-      }
-
-      const isChapterGuest =
-        Boolean(matchedMeeting) ||
-        (gChapId !== '' &&
-          (gChapId === loggedInChapterId ||
-            (chapAdminId !== '' && gChapId === chapAdminId) ||
-            isMemberOfLoggedInChapter(gChapId))) ||
-        isMemberOfLoggedInChapter(gInviterId);
-
-      if (!isChapterGuest) return;
-
-      if (matchedMeeting) {
-        if (isMeetingCancelled(matchedMeeting)) return;
-        const meetingDateToCheck =
-          matchedMeeting.date ||
-          (matchedMeeting as any).meeting_date ||
-          guestMeetingDateRaw ||
-          matchedMeeting.createdAt ||
-          (matchedMeeting as any).created_at;
-
-        if (!isDateInPeriod(meetingDateToCheck)) return;
-        if (!isVisitorConfirmedPresent(g, matchedMeeting)) return;
-
-        const visitorKey = g.id
-          ? `${matchedMeeting.id}_${String(g.id)}`
-          : `${matchedMeeting.id}_${String((g as any).guest_phone || (g as any).guest_name || '')}`;
-
-        if (!countedVisitors.has(visitorKey)) {
-          countedVisitors.add(visitorKey);
-          totalVisitors += 1;
-        }
-      } else {
-        const dateToCheck =
-          guestMeetingDateRaw ||
-          (g as any).attendance_updated_at ||
-          (g as any).updated_at ||
-          g.createdAt ||
-          (g as any).created_at;
-        if (!isDateInPeriod(dateToCheck)) return;
-        if (!isVisitorConfirmedPresent(g, undefined)) return;
-
-        const visitorKey = String(
-          g.id || `${dateToCheck}_${(g as any).guest_phone || (g as any).guest_name || ''}`
-        );
-
-        if (!countedVisitors.has(visitorKey)) {
-          countedVisitors.add(visitorKey);
-          totalVisitors += 1;
-        }
-      }
-    });
-
-    // 5. Total Testimonials (logged-in chapter: Sent & Received)
-    let totalTestimonials = 0;
-    const countededTestimonialIds = new Set<string>();
-    testimonials.forEach(t => {
-      if (!t) return;
-      const rawDate = t.createdAt || (t as any).created_at || (t as any).date;
-      if (!isDateInPeriod(rawDate)) return;
-
-      const tChap = String((t as any).chapter_id || (t as any).chapterId || '').trim();
-      if (tChap && tChap !== loggedInChapterId && (!chapAdminId || tChap !== chapAdminId)) {
-        return;
-      }
-
-      const authorId = String(
-        t.author_id || t.authorId || (t as any).sender_id || (t as any).from_user_id || ''
-      ).trim();
-      const receiverId = String(
-        t.receiver_id || t.receiverId || (t as any).to_user_id || (t as any).recipient_id || ''
-      ).trim();
-
-      const belongsToChapter =
-        isMemberOfLoggedInChapter(authorId) ||
-        isMemberOfLoggedInChapter(receiverId) ||
-        (tChap !== '' && (tChap === loggedInChapterId || (chapAdminId !== '' && tChap === chapAdminId)));
-      if (!belongsToChapter) return;
-
-      const key = String(t.id || `${authorId}_${receiverId}_${rawDate}`);
-      if (countededTestimonialIds.has(key)) return;
-      countededTestimonialIds.add(key);
-      totalTestimonials += 1;
-    });
-
-    return {
-      totalReferrals,
-      totalBusiness,
-      totalOneToOnes,
-      totalVisitors,
-      totalTestimonials,
-      dateLabel: weeklyChapterDateRangeInfo.label
-    };
-  }, [
-    loggedInChapterId,
-    loggedInChapterObj,
-    weeklyChapterDateRangeInfo,
-    referrals,
-    thankYouSlips,
-    oneToOnes,
-    guestInvitations,
-    meetings,
-    testimonials,
-    usersByIdMap,
-    scopedChapterMemberIdsSet,
-    resolveUserChapterId,
-    resolveMeetingChapterId,
-    isVisitorConfirmedPresent
-  ]);
+  const weeklyChapterPerformanceStats = useMemo(
+    () =>
+      computeWeeklyChapterWithRecords({
+        ctx: contributorHelpersCtx,
+        referrals,
+        thankYouSlips,
+        oneToOnes,
+        guestInvitations,
+        meetings,
+        testimonials,
+        rangeStart: weeklyChapterDateRangeInfo.start,
+        rangeEnd: weeklyChapterDateRangeInfo.end,
+        rangeLabel: weeklyChapterDateRangeInfo.label,
+        isInvalid: weeklyChapterDateRangeInfo.isInvalid,
+      }),
+    [
+      contributorHelpersCtx,
+      referrals,
+      thankYouSlips,
+      oneToOnes,
+      guestInvitations,
+      meetings,
+      testimonials,
+      weeklyChapterDateRangeInfo,
+    ]
+  );
 
   // ====================================================
-  // 3. TOP PERFORMANCE OF THE WEEK (LAST COMPLETED WEEK ONLY — LOGGED-IN CHAPTER)
+  // 5. TOP PERFORMANCE OF THE WEEK (LAST COMPLETED WEEK ONLY — LOGGED-IN CHAPTER)
   // ====================================================
   const lastCompletedWeekRangeInfo = useMemo(
     () => computeDateRangeForFilter('last_week', '', ''),
     []
   );
 
-  const topPerformanceOfTheWeek = useMemo(() => {
-    if (
-      !loggedInChapterId ||
-      !lastCompletedWeekRangeInfo.start ||
-      !lastCompletedWeekRangeInfo.end
-    ) {
-      return {
-        topPerformers: [] as {
-          memberId: string;
-          name: string;
-          category: string;
-          businessName: string;
-          photoURL: string;
-          growthScore: number;
-          status: 'Needs Action' | 'On Track' | 'Excellent';
-          statusColor: string;
-          completedTasks: number;
-          totalTasks: number;
-          referralsCount: number;
-          businessAmount: number;
-          oneToOnesCount: number;
-          visitorsCount: number;
-          rank: number;
-        }[],
-        dateLabel: lastCompletedWeekRangeInfo.label
-      };
-    }
-
-    const startDate = lastCompletedWeekRangeInfo.start;
-    const endDate = lastCompletedWeekRangeInfo.end;
-    const startMs = startDate.getTime();
-    const endMs = endDate.getTime();
-
-    const isDateInLastWeek = (val: any): boolean => {
-      if (!val) return false;
-      const parsed = parseSafeDate(val);
-      if (!parsed) return false;
-      const ms = parsed.getTime();
-      return ms >= startMs && ms <= endMs;
-    };
-
-    const chapterNameNorm = String(
-      loggedInChapterObj?.name || (loggedInChapterObj as any)?.chapter_name || ''
-    )
-      .trim()
-      .toLowerCase();
-
-    // Filter eligible members of the logged-in chapter (Admin Member already excluded in scopedChapterMembers)
-    const candidateMembers = scopedChapterMembers.filter(
-      u => isMemberActive(u) && !isExcludedAdminMember(u, chapters)
-    );
-
-    if (candidateMembers.length === 0) {
-      return {
-        topPerformers: [],
-        dateLabel: lastCompletedWeekRangeInfo.label
-      };
-    }
-
-    const referralsByIdMap = new Map<string, Referral>();
-    referrals.forEach(r => {
-      if (r && r.id) referralsByIdMap.set(String(r.id), r);
-    });
-
-    const chapterMeetings = meetings.filter(
-      m => !isMeetingCancelled(m) && resolveMeetingChapterId(m) === loggedInChapterId
-    );
-    const chapterMeetingsByIdMap = new Map<string, Meeting>();
-    chapterMeetings.forEach(m => {
-      if (m && m.id) chapterMeetingsByIdMap.set(String(m.id).trim(), m);
-    });
-
-    const scoredMembers = candidateMembers.map(member => {
-      const memberId = String(member.uid || member.id).trim();
-      const scoreData = calculateMemberGrowthScoreData({
-        profile: member,
-        activeDateRange: { start: startDate, end: endDate },
-        allReferrals: referrals,
+  const topPerformanceOfTheWeek = useMemo(
+    () =>
+      computeTopPerformanceOfWeekWithRecords({
+        ctx: contributorHelpersCtx,
+        referrals,
+        thankYouSlips,
         oneToOnes,
         meetings,
         guestInvitations,
-        allSlips: thankYouSlips,
         testimonials,
-        allUsers: scopedChapterMembers
-      });
-
-      // Calculate member's individual last-week activity breakdown
-      let referralsCount = 0;
-      referrals.forEach(r => {
-        if (!r || !isNormalReferral(r)) return;
-        const sender = String(
-          r.fromUserId || (r as any).from_user_id || r.sender_id || (r as any).authorMemberId || ''
-        ).trim();
-        if (sender !== memberId) return;
-        const rDate = r.createdAt || (r as any).created_at || (r as any).date;
-        if (isDateInLastWeek(rDate)) {
-          referralsCount += 1;
-        }
-      });
-
-      let businessAmount = 0;
-      thankYouSlips.forEach(s => {
-        if (!s) return;
-        const sDate = s.createdAt || (s as any).created_at || (s as any).date;
-        if (!isDateInLastWeek(sDate)) return;
-
-        const refId = String(s.referralId || (s as any).referral_id || '').trim();
-        const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
-        const giverId = linkedRef
-          ? String(linkedRef.fromUserId || (linkedRef as any).from_user_id || linkedRef.sender_id || '').trim()
-          : String(s.toUserId || (s as any).to_user_id || (s as any).receiver_id || '').trim();
-
-        if (giverId !== memberId) return;
-
-        const val = resolveSlipAmount(s, linkedRef);
-        if (val > 0) {
-          businessAmount += val;
-        }
-      });
-
-      let oneToOnesCount = 0;
-      oneToOnes.forEach(m => {
-        if (!m) return;
-        const statusUpper = String(m.status || '').trim().toUpperCase();
-        if (
-          statusUpper === 'CANCELLED' ||
-          statusUpper === 'CANCELED' ||
-          statusUpper === 'NOT_COMPLETED'
-        ) {
-          return;
-        }
-        const isParticipant =
-          [m.organizer_id, m.creatorId, m.creator_id, m.sender_id, m.member_id, m.receiver_id].some(
-            id => id && String(id).trim() === memberId
-          ) ||
-          (Array.isArray(m.participantIds) &&
-            m.participantIds.some((id: any) => String(id).trim() === memberId));
-        if (!isParticipant) return;
-
-        const sDate = m.scheduled_date || m.date || m.meeting_date;
-        const cDate = m.created_at || m.createdAt;
-        const compDate = m.completed_at || m.completedAt;
-        if (isDateInLastWeek(sDate) || isDateInLastWeek(cDate) || isDateInLastWeek(compDate)) {
-          oneToOnesCount += 1;
-        }
-      });
-
-      let visitorsCount = 0;
-      guestInvitations.forEach(g => {
-        if (!g) return;
-        const inviterId = String(
-          (g as any).invited_by_user_id ||
-            (g as any).invitedByUserId ||
-            (g as any).invited_by ||
-            g.createdBy ||
-            (g as any).created_by ||
-            (g as any).inviterId ||
-            (g as any).inviter_id ||
-            (g as any).user_id ||
-            g.memberId ||
-            (g as any).member_id ||
-            ''
-        ).trim();
-        if (inviterId !== memberId) return;
-
-        const rawMeetingId = String((g as any).meeting_id || (g as any).meetingId || '').trim();
-        if (rawMeetingId && meetings.some(m => String(m.id) === rawMeetingId && isMeetingCancelled(m))) {
-          return;
-        }
-        const guestMeetingDateRaw = (g as any).meeting_date || g.meetingDate || (g as any).date;
-        let matchedMeeting = rawMeetingId ? chapterMeetingsByIdMap.get(rawMeetingId) : undefined;
-        if (!matchedMeeting && !rawMeetingId && guestMeetingDateRaw) {
-          matchedMeeting = chapterMeetings.find(m => {
-            const mDateRaw = m.date || (m as any).meeting_date;
-            return mDateRaw && isSameMeetingDate(mDateRaw, guestMeetingDateRaw);
-          });
-        }
-
-        const dateToCheck = matchedMeeting
-          ? matchedMeeting.date || (matchedMeeting as any).meeting_date || guestMeetingDateRaw
-          : guestMeetingDateRaw || g.createdAt || (g as any).created_at;
-
-        if (!isDateInLastWeek(dateToCheck)) return;
-        if (!isVisitorConfirmedPresent(g, matchedMeeting)) return;
-        visitorsCount += 1;
-      });
-
-      const { companyName, businessCategory } = resolveMemberCompanyAndCategory(member);
-
-      return {
-        memberId,
-        name: getCleanFullName(
-          member.name || (member as any).full_name || (member as any).displayName || 'Member'
-        ),
-        category: businessCategory,
-        businessName: companyName,
-        photoURL: member.photoURL || (member as any).profile_photo || '',
-        growthScore: scoreData.score,
-        status: scoreData.status,
-        statusColor: scoreData.statusColor,
-        completedTasks: scoreData.completed_tasks,
-        totalTasks: scoreData.total_tasks,
-        referralsCount,
-        businessAmount,
-        oneToOnesCount,
-        visitorsCount
-      };
-    });
-
-    // Sort by existing Growth Score desc, then completedTasks desc, then activity metrics, then name asc
-    scoredMembers.sort((a, b) => {
-      if (b.growthScore !== a.growthScore) return b.growthScore - a.growthScore;
-      if (b.completedTasks !== a.completedTasks) return b.completedTasks - a.completedTasks;
-      if (b.referralsCount !== a.referralsCount) return b.referralsCount - a.referralsCount;
-      if (b.businessAmount !== a.businessAmount) return b.businessAmount - a.businessAmount;
-      if (b.oneToOnesCount !== a.oneToOnesCount) return b.oneToOnesCount - a.oneToOnesCount;
-      if (b.visitorsCount !== a.visitorsCount) return b.visitorsCount - a.visitorsCount;
-      return a.name.localeCompare(b.name);
-    });
-
-    const best = scoredMembers[0] || null;
-    const hasAnyActivity =
-      best &&
-      (best.growthScore > 0 ||
-        best.completedTasks > 0 ||
-        best.referralsCount > 0 ||
-        best.businessAmount > 0 ||
-        best.oneToOnesCount > 0 ||
-        best.visitorsCount > 0);
-
-    if (!hasAnyActivity) {
-      return {
-        topPerformers: [],
-        dateLabel: lastCompletedWeekRangeInfo.label
-      };
-    }
-
-    const ranked = assignCompetitionRanks(
-      scoredMembers,
-      (m: (typeof scoredMembers)[number]) =>
-        `${m.growthScore}_${m.completedTasks}_${m.referralsCount}_${Math.round(m.businessAmount)}`
-    );
-    const topPerformers = ranked.slice(0, 5);
-
-    return {
-      topPerformers,
-      dateLabel: lastCompletedWeekRangeInfo.label
-    };
-  }, [
-    loggedInChapterId,
-    loggedInChapterObj,
-    lastCompletedWeekRangeInfo,
-    scopedChapterMembers,
-    referrals,
-    thankYouSlips,
-    oneToOnes,
-    meetings,
-    guestInvitations,
-    testimonials,
-    resolveMeetingChapterId,
-    isVisitorConfirmedPresent,
-    chapters
-  ]);
+        rangeStart: lastCompletedWeekRangeInfo.start,
+        rangeEnd: lastCompletedWeekRangeInfo.end,
+        dateLabel: lastCompletedWeekRangeInfo.label,
+      }),
+    [
+      contributorHelpersCtx,
+      referrals,
+      thankYouSlips,
+      oneToOnes,
+      meetings,
+      guestInvitations,
+      testimonials,
+      lastCompletedWeekRangeInfo,
+    ]
+  );
 
   const getRankBadgeStyle = (rank: number) => {
     if (rank === 1) return 'bg-amber-500/15 text-amber-400 border-amber-500/30';
@@ -2722,6 +1452,388 @@ export function Reports() {
     loggedInChapterObj?.name ||
     (loggedInChapterObj as any)?.chapter_name ||
     'Logged-in Chapter';
+
+  const selectTopPerformerSmart = useCallback((performer: TopPerformerDetailItem, forcedTab?: 'referrals' | 'business_given' | 'one_to_ones' | 'visitors' | 'tasks') => {
+    setSelectedTopPerformerId((prev) => {
+      if (!forcedTab && prev === performer.memberId) return null;
+      return performer.memberId;
+    });
+    if (forcedTab) {
+      setSelectedTopPerformerTab(forcedTab);
+    } else if (performer.referralsCount > 0) {
+      setSelectedTopPerformerTab('referrals');
+    } else if (performer.businessAmount > 0) {
+      setSelectedTopPerformerTab('business_given');
+    } else if (performer.visitorsCount > 0) {
+      setSelectedTopPerformerTab('visitors');
+    } else if (performer.oneToOnesCount > 0) {
+      setSelectedTopPerformerTab('one_to_ones');
+    } else {
+      setSelectedTopPerformerTab('tasks');
+    }
+  }, []);
+
+  // Build inline drilldown datasets matching exact summary counts
+  const attendanceDrilldownDataset = useMemo<PerformanceDetailDataset | null>(() => {
+    if (!selectedAttendanceDrilldown) return null;
+    const { type, memberId, memberName } = selectedAttendanceDrilldown;
+    const period = `${getMeetingFilterLabel(meetingDateFilter)} (${meetingDateRangeInfo.label})`;
+    const tabs = [
+      { key: 'present' as PerformanceMetricTabKey, label: 'Present', count: meetingSummaryStats.presentCount },
+      { key: 'absent' as PerformanceMetricTabKey, label: 'Absent', count: meetingSummaryStats.absentCount },
+      { key: 'guests' as PerformanceMetricTabKey, label: 'Guests Attended', count: meetingSummaryStats.guestCount },
+      { key: 'meetings' as PerformanceMetricTabKey, label: 'Total Meetings', count: meetingSummaryStats.totalMeetings },
+    ];
+
+    const filterByMember = (list: typeof meetingSummaryStats.presentRecords) =>
+      memberId ? list.filter((r) => r.memberId === memberId) : list;
+
+    if (type === 'present') {
+      const records = filterByMember(meetingSummaryStats.presentRecords);
+      return {
+        key: `att-present-${memberId || 'all'}`,
+        activeTab: 'present',
+        title: memberName ? `${memberName} — Present Attendance Records` : 'Members Present — Attendance Records',
+        subtitle: `Chapter: ${chapterDisplayName} • All confirmed present attendance entries`,
+        performancePeriod: period,
+        records,
+        totalCount: records.length,
+        totalAmount: null,
+        showAmountColumn: true,
+        showTotalAmount: false,
+        showDirectionColumn: false,
+        memberColumnLabel: 'Member Name',
+        detailsColumnLabel: 'Meeting Details',
+        selectedMemberFilterName: memberName || null,
+        tabs,
+      };
+    }
+    if (type === 'absent') {
+      const records = filterByMember(meetingSummaryStats.absentRecords);
+      return {
+        key: `att-absent-${memberId || 'all'}`,
+        activeTab: 'absent',
+        title: memberName ? `${memberName} — Absent Attendance Records` : 'Members Absent — Attendance Records',
+        subtitle: `Chapter: ${chapterDisplayName} • Absent & medical leave entries`,
+        performancePeriod: period,
+        records,
+        totalCount: records.length,
+        totalAmount: null,
+        showAmountColumn: false,
+        showTotalAmount: false,
+        showDirectionColumn: false,
+        memberColumnLabel: 'Member Name',
+        detailsColumnLabel: 'Meeting Details',
+        selectedMemberFilterName: memberName || null,
+        tabs,
+      };
+    }
+    if (type === 'guests') {
+      const records = filterByMember(meetingSummaryStats.guestRecords);
+      return {
+        key: `att-guests-${memberId || 'all'}`,
+        activeTab: 'guests',
+        title: 'Guest Count — Confirmed Present Visitors',
+        subtitle: `Chapter: ${chapterDisplayName} • Visitors marked present in chapter meetings`,
+        performancePeriod: period,
+        records,
+        totalCount: records.length,
+        totalAmount: null,
+        showAmountColumn: false,
+        showTotalAmount: false,
+        showDirectionColumn: false,
+        memberColumnLabel: 'Invited By (Member)',
+        detailsColumnLabel: 'Visitor & Meeting Details',
+        selectedMemberFilterName: memberName || null,
+        tabs,
+      };
+    }
+    const totalFees = meetingSummaryStats.meetingRecords.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    return {
+      key: 'att-meetings',
+      activeTab: 'meetings',
+      title: 'Total Meetings — Chapter Sessions',
+      subtitle: `Chapter: ${chapterDisplayName} • Non-cancelled chapter meetings in period`,
+      performancePeriod: period,
+      records: meetingSummaryStats.meetingRecords,
+      totalCount: meetingSummaryStats.meetingRecords.length,
+      totalAmount: totalFees > 0 ? totalFees : null,
+      showAmountColumn: totalFees > 0,
+      showTotalAmount: totalFees > 0,
+      showDirectionColumn: false,
+      memberColumnLabel: 'Host / Organizer',
+      detailsColumnLabel: 'Meeting & Attendance Summary',
+      tabs,
+    };
+  }, [selectedAttendanceDrilldown, meetingSummaryStats, meetingDateFilter, meetingDateRangeInfo.label, chapterDisplayName]);
+
+  const contributorDrilldownDataset = useMemo<PerformanceDetailDataset | null>(() => {
+    if (!selectedContributorDrilldown) return null;
+    const { type, memberId } = selectedContributorDrilldown;
+    const period = `${getEntireBizFilterLabel(contributorsDateFilter)} (${contributorsDateRangeInfo.label})`;
+    const memberName = memberId ? resolveMemberName(memberId) : null;
+
+    const filterList = (list: typeof lastMonthContributors.referralRecords) =>
+      memberId ? list.filter((r) => r.memberId === memberId) : list;
+
+    const scopedRefs = filterList(lastMonthContributors.referralRecords);
+    const scopedSlips = filterList(lastMonthContributors.businessSlipRecords);
+    const scopedVisitors = filterList(lastMonthContributors.visitorRecords);
+    const scopedBizSum = scopedSlips.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+
+    const tabs = [
+      { key: 'referrals' as PerformanceMetricTabKey, label: 'Top Referral', count: scopedRefs.length },
+      {
+        key: 'business_given' as PerformanceMetricTabKey,
+        label: 'Top Business Given',
+        count: scopedSlips.length,
+        totalAmount: scopedBizSum,
+      },
+      { key: 'visitors' as PerformanceMetricTabKey, label: 'Top Visitor Got In', count: scopedVisitors.length },
+    ];
+
+    if (type === 'referrals') {
+      return {
+        key: `contrib-ref-${memberId || 'all'}`,
+        activeTab: 'referrals',
+        title: memberName ? `${memberName} — Referral Records` : 'Top Referral — Complete Referral Records',
+        subtitle: `Chapter: ${chapterDisplayName} • Normal referrals given (Admin Member excluded)`,
+        performancePeriod: period,
+        records: scopedRefs,
+        totalCount: scopedRefs.length,
+        totalAmount: null,
+        showAmountColumn: scopedRefs.some((r) => r.amount !== null && r.amount > 0),
+        showTotalAmount: false,
+        showDirectionColumn: true,
+        memberColumnLabel: 'Given By (Member)',
+        detailsColumnLabel: 'Referral Details',
+        selectedMemberFilterName: memberName,
+        tabs,
+      };
+    }
+
+    if (type === 'business_given') {
+      return {
+        key: `contrib-biz-${memberId || 'all'}`,
+        activeTab: 'business_given',
+        title: memberName ? `${memberName} — Business Given Records` : 'Top Business Given — Verified Slips',
+        subtitle: `Chapter: ${chapterDisplayName} • Verified Thank You Slips & transaction amounts`,
+        performancePeriod: period,
+        records: scopedSlips,
+        totalCount: scopedSlips.length,
+        totalAmount: scopedBizSum,
+        showAmountColumn: true,
+        showTotalAmount: true,
+        showDirectionColumn: true,
+        memberColumnLabel: 'Generated By (Member)',
+        detailsColumnLabel: 'Business / Slip Details',
+        selectedMemberFilterName: memberName,
+        tabs,
+      };
+    }
+
+    return {
+      key: `contrib-vis-${memberId || 'all'}`,
+      activeTab: 'visitors',
+      title: memberName ? `${memberName} — Visitor Records` : 'Top Visitor Got In — Present Visitors',
+      subtitle: `Chapter: ${chapterDisplayName} • Confirmed present visitors invited by chapter members`,
+      performancePeriod: period,
+      records: scopedVisitors,
+      totalCount: scopedVisitors.length,
+      totalAmount: null,
+      showAmountColumn: false,
+      showTotalAmount: false,
+      showDirectionColumn: true,
+      memberColumnLabel: 'Invited By (Member)',
+      detailsColumnLabel: 'Visitor & Meeting Details',
+      selectedMemberFilterName: memberName,
+      tabs,
+    };
+  }, [selectedContributorDrilldown, lastMonthContributors, contributorsDateFilter, contributorsDateRangeInfo.label, chapterDisplayName, resolveMemberName]);
+
+  const entireBizDrilldownDataset = useMemo<PerformanceDetailDataset | null>(() => {
+    if (!selectedEntireBizTab) return null;
+    const period = `${getEntireBizFilterLabel(entireBizDateFilter)} (${entireBizDateRangeInfo.label})`;
+    const tabs = [
+      {
+        key: 'referrals' as PerformanceMetricTabKey,
+        label: 'Referrals Given',
+        count: entireBusinessPerformanceStats.referralRecords.length,
+      },
+      {
+        key: 'business_given' as PerformanceMetricTabKey,
+        label: 'Business Given',
+        count: entireBusinessPerformanceStats.businessSlipRecords.length,
+        totalAmount: entireBusinessPerformanceStats.totalBusinessGiven,
+      },
+      {
+        key: 'visitors' as PerformanceMetricTabKey,
+        label: 'Visitors Got In',
+        count: entireBusinessPerformanceStats.visitorRecords.length,
+      },
+    ];
+
+    if (selectedEntireBizTab === 'referrals') {
+      return {
+        key: 'entire-ref',
+        activeTab: 'referrals',
+        title: 'Entire Chapter Performance — All Referrals Given',
+        subtitle: `Cross-chapter referrals (${entireBusinessPerformanceStats.monthsCount} ${entireBusinessPerformanceStats.monthsCount === 1 ? 'Month' : 'Months'}) — Admin Member excluded`,
+        performancePeriod: period,
+        records: entireBusinessPerformanceStats.referralRecords,
+        totalCount: entireBusinessPerformanceStats.totalReferrals,
+        totalAmount: null,
+        showAmountColumn: entireBusinessPerformanceStats.referralRecords.some((r) => r.amount !== null && r.amount > 0),
+        showTotalAmount: false,
+        showDirectionColumn: true,
+        memberColumnLabel: 'Given By (Member)',
+        detailsColumnLabel: 'Referral Details',
+        tabs,
+      };
+    }
+
+    if (selectedEntireBizTab === 'business_given') {
+      return {
+        key: 'entire-biz',
+        activeTab: 'business_given',
+        title: 'Entire Chapter Performance — Business Given Transactions',
+        subtitle: `Cross-chapter verified Thank You Slips (${entireBusinessPerformanceStats.monthsCount} ${entireBusinessPerformanceStats.monthsCount === 1 ? 'Month' : 'Months'})`,
+        performancePeriod: period,
+        records: entireBusinessPerformanceStats.businessSlipRecords,
+        totalCount: entireBusinessPerformanceStats.businessSlipRecords.length,
+        totalAmount: entireBusinessPerformanceStats.totalBusinessGiven,
+        showAmountColumn: true,
+        showTotalAmount: true,
+        showDirectionColumn: true,
+        memberColumnLabel: 'Generated By (Member)',
+        detailsColumnLabel: 'Business / Slip Details',
+        tabs,
+      };
+    }
+
+    return {
+      key: 'entire-vis',
+      activeTab: 'visitors',
+      title: 'Entire Chapter Performance — Visitors Got In',
+      subtitle: `Cross-chapter confirmed present visitors (${entireBusinessPerformanceStats.monthsCount} ${entireBusinessPerformanceStats.monthsCount === 1 ? 'Month' : 'Months'})`,
+      performancePeriod: period,
+      records: entireBusinessPerformanceStats.visitorRecords,
+      totalCount: entireBusinessPerformanceStats.totalVisitorsGotIn,
+      totalAmount: null,
+      showAmountColumn: false,
+      showTotalAmount: false,
+      showDirectionColumn: true,
+      memberColumnLabel: 'Invited By (Member)',
+      detailsColumnLabel: 'Visitor & Meeting Details',
+      tabs,
+    };
+  }, [selectedEntireBizTab, entireBusinessPerformanceStats, entireBizDateFilter, entireBizDateRangeInfo.label]);
+
+  const weeklyChapterDrilldownDataset = useMemo<PerformanceDetailDataset | null>(() => {
+    if (!selectedWeeklyChapterTab) return null;
+    const period = `${getWeeklyChapterFilterLabel(weeklyChapterFilter)} (${weeklyChapterDateRangeInfo.label})`;
+    const tabs = [
+      { key: 'referrals' as PerformanceMetricTabKey, label: 'Referrals', count: weeklyChapterPerformanceStats.totalReferrals },
+      {
+        key: 'business_given' as PerformanceMetricTabKey,
+        label: 'Business',
+        count: weeklyChapterPerformanceStats.businessRecords.length,
+        totalAmount: weeklyChapterPerformanceStats.totalBusiness,
+      },
+      { key: 'one_to_ones' as PerformanceMetricTabKey, label: '1-to-1 Meetings', count: weeklyChapterPerformanceStats.totalOneToOnes },
+      { key: 'visitors' as PerformanceMetricTabKey, label: 'Visitors', count: weeklyChapterPerformanceStats.totalVisitors },
+      { key: 'testimonials' as PerformanceMetricTabKey, label: 'Testimonials', count: weeklyChapterPerformanceStats.totalTestimonials },
+    ];
+
+    if (selectedWeeklyChapterTab === 'referrals') {
+      return {
+        key: 'weekly-ref',
+        activeTab: 'referrals',
+        title: 'Weekly Chapter Performance — Referrals',
+        subtitle: `Chapter: ${chapterDisplayName} • Normal referrals in selected period`,
+        performancePeriod: period,
+        records: weeklyChapterPerformanceStats.referralRecords,
+        totalCount: weeklyChapterPerformanceStats.totalReferrals,
+        totalAmount: null,
+        showAmountColumn: weeklyChapterPerformanceStats.referralRecords.some((r) => r.amount !== null && r.amount > 0),
+        showTotalAmount: false,
+        showDirectionColumn: true,
+        memberColumnLabel: 'Given By (Member)',
+        detailsColumnLabel: 'Referral Details',
+        tabs,
+      };
+    }
+    if (selectedWeeklyChapterTab === 'business_given') {
+      return {
+        key: 'weekly-biz',
+        activeTab: 'business_given',
+        title: 'Weekly Chapter Performance — Business Value',
+        subtitle: `Chapter: ${chapterDisplayName} • Verified business slips matching Total Business`,
+        performancePeriod: period,
+        records: weeklyChapterPerformanceStats.businessRecords,
+        totalCount: weeklyChapterPerformanceStats.businessRecords.length,
+        totalAmount: weeklyChapterPerformanceStats.totalBusiness,
+        showAmountColumn: true,
+        showTotalAmount: true,
+        showDirectionColumn: true,
+        memberColumnLabel: 'Generated By (Member)',
+        detailsColumnLabel: 'Business / Slip Details',
+        tabs,
+      };
+    }
+    if (selectedWeeklyChapterTab === 'one_to_ones') {
+      return {
+        key: 'weekly-o2o',
+        activeTab: 'one_to_ones',
+        title: 'Weekly Chapter Performance — 1-to-1 Meetings',
+        subtitle: `Chapter: ${chapterDisplayName} • Non-cancelled member 1-to-1 meetings`,
+        performancePeriod: period,
+        records: weeklyChapterPerformanceStats.oneToOneRecords,
+        totalCount: weeklyChapterPerformanceStats.totalOneToOnes,
+        totalAmount: null,
+        showAmountColumn: false,
+        showTotalAmount: false,
+        showDirectionColumn: false,
+        memberColumnLabel: 'Member',
+        detailsColumnLabel: '1-to-1 Meeting Details',
+        tabs,
+      };
+    }
+    if (selectedWeeklyChapterTab === 'visitors') {
+      return {
+        key: 'weekly-vis',
+        activeTab: 'visitors',
+        title: 'Weekly Chapter Performance — Present Visitors',
+        subtitle: `Chapter: ${chapterDisplayName} • Visitors confirmed present in period`,
+        performancePeriod: period,
+        records: weeklyChapterPerformanceStats.visitorRecords,
+        totalCount: weeklyChapterPerformanceStats.totalVisitors,
+        totalAmount: null,
+        showAmountColumn: false,
+        showTotalAmount: false,
+        showDirectionColumn: true,
+        memberColumnLabel: 'Invited By (Member)',
+        detailsColumnLabel: 'Visitor & Meeting Details',
+        tabs,
+      };
+    }
+    return {
+      key: 'weekly-test',
+      activeTab: 'testimonials',
+      title: 'Weekly Chapter Performance — Testimonials',
+      subtitle: `Chapter: ${chapterDisplayName} • Testimonials exchanged in period`,
+      performancePeriod: period,
+      records: weeklyChapterPerformanceStats.testimonialRecords,
+      totalCount: weeklyChapterPerformanceStats.totalTestimonials,
+      totalAmount: null,
+      showAmountColumn: false,
+      showTotalAmount: false,
+      showDirectionColumn: true,
+      memberColumnLabel: 'Member Name',
+      detailsColumnLabel: 'Testimonial Details',
+      tabs,
+    };
+  }, [selectedWeeklyChapterTab, weeklyChapterPerformanceStats, weeklyChapterFilter, weeklyChapterDateRangeInfo.label, chapterDisplayName]);
 
   const buildMeetingAttendanceSections = (): ExportSection[] => {
     const sub = `Chapter: ${chapterDisplayName} | Period (${getMeetingFilterLabel(meetingDateFilter)}): ${meetingDateRangeInfo.label}`;
@@ -3273,7 +2385,20 @@ export function Reports() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* 1. PRESENT */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedAttendanceDrilldown(prev =>
+                  prev?.type === 'present' && !prev.memberId ? null : { type: 'present', memberId: null }
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedAttendanceDrilldown?.type === 'present'
+                  ? 'border-emerald-500/60 ring-1 ring-emerald-500/30 bg-emerald-500/[0.04]'
+                  : 'border-white/5 hover:border-emerald-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   PRESENT
@@ -3281,14 +2406,30 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-emerald-400 mt-2 block">
                   {meetingSummaryStats.presentCount}
                 </span>
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-emerald-300 mt-1 inline-flex items-center gap-1">
+                  View records <ChevronRight size={12} />
+                </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
                 <CheckCircle2 size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 2. ABSENT */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedAttendanceDrilldown(prev =>
+                  prev?.type === 'absent' && !prev.memberId ? null : { type: 'absent', memberId: null }
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedAttendanceDrilldown?.type === 'absent'
+                  ? 'border-red-500/60 ring-1 ring-red-500/30 bg-red-500/[0.04]'
+                  : 'border-white/5 hover:border-red-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   ABSENT
@@ -3296,14 +2437,30 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-red-400 mt-2 block">
                   {meetingSummaryStats.absentCount}
                 </span>
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-red-300 mt-1 inline-flex items-center gap-1">
+                  View records <ChevronRight size={12} />
+                </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-red-500/10 border border-red-500/20 flex items-center justify-center text-red-400 shrink-0">
                 <XCircle size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 3. GUEST COUNT */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedAttendanceDrilldown(prev =>
+                  prev?.type === 'guests' && !prev.memberId ? null : { type: 'guests', memberId: null }
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedAttendanceDrilldown?.type === 'guests'
+                  ? 'border-amber-500/60 ring-1 ring-amber-500/30 bg-amber-500/[0.04]'
+                  : 'border-white/5 hover:border-amber-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   GUEST COUNT
@@ -3311,14 +2468,30 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-amber-400 mt-2 block">
                   {meetingSummaryStats.guestCount}
                 </span>
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-amber-300 mt-1 inline-flex items-center gap-1">
+                  View records <ChevronRight size={12} />
+                </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0">
                 <UserPlus size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 4. TOTAL MEETINGS */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedAttendanceDrilldown(prev =>
+                  prev?.type === 'meetings' ? null : { type: 'meetings', memberId: null }
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedAttendanceDrilldown?.type === 'meetings'
+                  ? 'border-blue-500/60 ring-1 ring-blue-500/30 bg-blue-500/[0.04]'
+                  : 'border-white/5 hover:border-blue-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   TOTAL MEETINGS
@@ -3326,12 +2499,47 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-blue-400 mt-2 block">
                   {meetingSummaryStats.totalMeetings}
                 </span>
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-blue-300 mt-1 inline-flex items-center gap-1">
+                  View records <ChevronRight size={12} />
+                </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
                 <Calendar size={24} />
               </div>
-            </div>
+            </button>
           </div>
+        )}
+
+        {/* Inline Drilldown Table for Meeting Attendance Summary */}
+        {!loading && attendanceDrilldownDataset && (
+          <InlinePerformanceDrilldown
+            dataset={attendanceDrilldownDataset}
+            onClose={() => setSelectedAttendanceDrilldown(null)}
+            onSelectTab={(tab) => {
+              if (tab === 'present' || tab === 'absent' || tab === 'guests' || tab === 'meetings') {
+                setSelectedAttendanceDrilldown(prev => ({
+                  type: tab,
+                  memberId: tab === 'meetings' ? null : prev?.memberId || null,
+                  memberName: tab === 'meetings' ? null : prev?.memberName || null,
+                }));
+              }
+            }}
+            onClearMemberFilter={() =>
+              setSelectedAttendanceDrilldown(prev =>
+                prev ? { type: prev.type, memberId: null, memberName: null } : null
+              )
+            }
+            accentColor={
+              selectedAttendanceDrilldown?.type === 'absent'
+                ? 'red'
+                : selectedAttendanceDrilldown?.type === 'guests'
+                  ? 'amber'
+                  : selectedAttendanceDrilldown?.type === 'meetings'
+                    ? 'blue'
+                    : 'emerald'
+            }
+            generatedBy={profile?.name || 'Member'}
+          />
         )}
 
         {/* Top 5 Members — Attendance Performance */}
@@ -3345,44 +2553,61 @@ export function Reports() {
                 </h3>
               </div>
               <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
-                Ranked by Attendance Rate
+                Click any member to inspect attendance
               </span>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {attendanceReportDetails.top5Attendance.map((item) => (
-                <div
-                  key={item.memberId}
-                  className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border border-white/5"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={cn(
-                        'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
-                        getRankBadgeStyle(item.rank)
-                      )}
-                    >
-                      #{item.rank}
-                    </span>
-                    <div className="min-w-0">
-                      <span className="text-sm font-bold text-white truncate block">
-                        {item.memberName}
+              {attendanceReportDetails.top5Attendance.map((item) => {
+                const isMemberActiveSel =
+                  selectedAttendanceDrilldown?.memberId === item.memberId;
+                return (
+                  <button
+                    key={item.memberId}
+                    type="button"
+                    onClick={() =>
+                      setSelectedAttendanceDrilldown(prev =>
+                        prev?.type === 'present' && prev.memberId === item.memberId
+                          ? null
+                          : { type: 'present', memberId: item.memberId, memberName: item.memberName }
+                      )
+                    }
+                    className={cn(
+                      'w-full text-left flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border transition-all cursor-pointer',
+                      isMemberActiveSel
+                        ? 'border-emerald-500/50 ring-1 ring-emerald-500/30'
+                        : 'border-white/5 hover:border-emerald-500/30'
+                    )}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={cn(
+                          'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                          getRankBadgeStyle(item.rank)
+                        )}
+                      >
+                        #{item.rank}
                       </span>
-                      <span className="text-[11px] font-semibold text-[#9CA3AF] truncate block">
-                        {item.companyName} • {item.businessCategory}
+                      <div className="min-w-0">
+                        <span className="text-sm font-bold text-white truncate block">
+                          {item.memberName}
+                        </span>
+                        <span className="text-[11px] font-semibold text-[#9CA3AF] truncate block">
+                          {item.companyName} • {item.businessCategory}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className="text-xs sm:text-sm font-extrabold text-emerald-400 block">
+                        {item.attendanceRate}%
+                      </span>
+                      <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                        {item.presentCount}/{item.totalMeetings} Present
                       </span>
                     </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className="text-xs sm:text-sm font-extrabold text-emerald-400 block">
-                      {item.attendanceRate}%
-                    </span>
-                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                      {item.presentCount}/{item.totalMeetings} Present
-                    </span>
-                  </div>
-                </div>
-              ))}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -3648,20 +2873,42 @@ export function Reports() {
           <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
             {/* A. TOP REFERRAL */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 flex flex-col">
-              <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-white/5">
+            <div
+              className={cn(
+                'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                selectedContributorDrilldown?.type === 'referrals'
+                  ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
+                  : 'border-white/5 hover:border-[#E53935]/30'
+              )}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedContributorDrilldown(prev =>
+                    prev?.type === 'referrals' && !prev.memberId
+                      ? null
+                      : { type: 'referrals', memberId: null }
+                  )
+                }
+                className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+              >
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-lg bg-[#E53935]/15 border border-[#E53935]/30 flex items-center justify-center text-[#E53935]">
                     <Share2 size={16} />
                   </div>
-                  <h3 className="text-sm font-black text-white uppercase tracking-wider">
-                    Top Referral
-                  </h3>
+                  <div>
+                    <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-[#E53935] transition-colors">
+                      Top Referral
+                    </h3>
+                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                      Total: {lastMonthContributors.totals.totalReferrals} • Click to view all
+                    </span>
+                  </div>
                 </div>
-                <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
-                  {selectedAssociateId === 'ALL' ? 'Top 5' : 'Associate'}
+                <span className="px-2 py-0.5 rounded-lg bg-[#E53935]/10 border border-[#E53935]/25 text-[10px] font-black text-[#E53935] uppercase tracking-wider shrink-0">
+                  {lastMonthContributors.totals.totalReferrals}
                 </span>
-              </div>
+              </button>
 
               {lastMonthContributors.topReferrals.length === 0 ? (
                 <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
@@ -3671,53 +2918,93 @@ export function Reports() {
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {lastMonthContributors.topReferrals.map(item => (
-                    <div
-                      key={item.memberId}
-                      className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border border-white/5"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span
-                          className={cn(
-                            'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
-                            getRankBadgeStyle(item.rank)
-                          )}
-                        >
-                          {item.rank > 0 ? `#${item.rank}` : '—'}
-                        </span>
-                        <div className="min-w-0">
-                          <span className="text-sm font-bold text-white truncate block">
-                            {item.name}
+                  {lastMonthContributors.topReferrals.map(item => {
+                    const isItemSelected =
+                      selectedContributorDrilldown?.type === 'referrals' &&
+                      selectedContributorDrilldown.memberId === item.memberId;
+                    return (
+                      <button
+                        key={item.memberId}
+                        type="button"
+                        onClick={() =>
+                          setSelectedContributorDrilldown(prev =>
+                            prev?.type === 'referrals' && prev.memberId === item.memberId
+                              ? null
+                              : { type: 'referrals', memberId: item.memberId }
+                          )
+                        }
+                        className={cn(
+                          'w-full text-left flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border transition-all cursor-pointer',
+                          isItemSelected
+                            ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
+                            : 'border-white/5 hover:border-[#E53935]/30'
+                        )}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={cn(
+                              'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                              getRankBadgeStyle(item.rank)
+                            )}
+                          >
+                            {item.rank > 0 ? `#${item.rank}` : '—'}
                           </span>
-                          <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
-                            {item.companyName} • {item.businessCategory}
-                          </span>
+                          <div className="min-w-0">
+                            <span className="text-sm font-bold text-white truncate block">
+                              {item.name}
+                            </span>
+                            <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                              {item.companyName} • {item.businessCategory}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                      <span className="text-xs sm:text-sm font-extrabold text-[#E53935] shrink-0">
-                        {item.count} {item.count === 1 ? 'Referral' : 'Referrals'}
-                      </span>
-                    </div>
-                  ))}
+                        <span className="text-xs sm:text-sm font-extrabold text-[#E53935] shrink-0 underline decoration-[#E53935]/40 underline-offset-2">
+                          {item.count} {item.count === 1 ? 'Referral' : 'Referrals'}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
 
             {/* B. TOP BUSINESS GIVEN */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 flex flex-col">
-              <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-white/5">
+            <div
+              className={cn(
+                'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                selectedContributorDrilldown?.type === 'business_given'
+                  ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
+                  : 'border-white/5 hover:border-emerald-500/30'
+              )}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedContributorDrilldown(prev =>
+                    prev?.type === 'business_given' && !prev.memberId
+                      ? null
+                      : { type: 'business_given', memberId: null }
+                  )
+                }
+                className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+              >
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
                     <Handshake size={16} />
                   </div>
-                  <h3 className="text-sm font-black text-white uppercase tracking-wider">
-                    Top Business Given
-                  </h3>
+                  <div>
+                    <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-emerald-400 transition-colors">
+                      Top Business Given
+                    </h3>
+                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                      {lastMonthContributors.totals.totalSlips} Slips • Click to view all
+                    </span>
+                  </div>
                 </div>
-                <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
-                  {selectedAssociateId === 'ALL' ? 'Top 5' : 'Associate'}
+                <span className="px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-black text-emerald-400 uppercase tracking-wider shrink-0">
+                  ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
                 </span>
-              </div>
+              </button>
 
               {lastMonthContributors.topBusinessGiven.length === 0 ? (
                 <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
@@ -3727,56 +3014,96 @@ export function Reports() {
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {lastMonthContributors.topBusinessGiven.map(item => (
-                    <div
-                      key={item.memberId}
-                      className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border border-white/5"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span
-                          className={cn(
-                            'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
-                            getRankBadgeStyle(item.rank)
-                          )}
-                        >
-                          {item.rank > 0 ? `#${item.rank}` : '—'}
-                        </span>
-                        <div className="min-w-0">
-                          <span className="text-sm font-bold text-white truncate block">
-                            {item.name}
+                  {lastMonthContributors.topBusinessGiven.map(item => {
+                    const isItemSelected =
+                      selectedContributorDrilldown?.type === 'business_given' &&
+                      selectedContributorDrilldown.memberId === item.memberId;
+                    return (
+                      <button
+                        key={item.memberId}
+                        type="button"
+                        onClick={() =>
+                          setSelectedContributorDrilldown(prev =>
+                            prev?.type === 'business_given' && prev.memberId === item.memberId
+                              ? null
+                              : { type: 'business_given', memberId: item.memberId }
+                          )
+                        }
+                        className={cn(
+                          'w-full text-left flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border transition-all cursor-pointer',
+                          isItemSelected
+                            ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
+                            : 'border-white/5 hover:border-emerald-500/30'
+                        )}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={cn(
+                              'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                              getRankBadgeStyle(item.rank)
+                            )}
+                          >
+                            {item.rank > 0 ? `#${item.rank}` : '—'}
                           </span>
-                          <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
-                            {item.companyName} • {item.businessCategory}
-                          </span>
-                          <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                            {item.count} {item.count === 1 ? 'Business Slip' : 'Business Slips'}
-                          </span>
+                          <div className="min-w-0">
+                            <span className="text-sm font-bold text-white truncate block">
+                              {item.name}
+                            </span>
+                            <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                              {item.companyName} • {item.businessCategory}
+                            </span>
+                            <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                              {item.count} {item.count === 1 ? 'Business Slip' : 'Business Slips'}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                      <span className="text-xs sm:text-sm font-extrabold text-emerald-400 shrink-0">
-                        ₹{item.amount.toLocaleString('en-IN')}
-                      </span>
-                    </div>
-                  ))}
+                        <span className="text-xs sm:text-sm font-extrabold text-emerald-400 shrink-0 underline decoration-emerald-400/40 underline-offset-2">
+                          ₹{item.amount.toLocaleString('en-IN')}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
 
             {/* C. TOP VISITOR GOT IN */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 flex flex-col">
-              <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-white/5">
+            <div
+              className={cn(
+                'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                selectedContributorDrilldown?.type === 'visitors'
+                  ? 'border-blue-500/60 ring-1 ring-blue-500/30'
+                  : 'border-white/5 hover:border-blue-500/30'
+              )}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedContributorDrilldown(prev =>
+                    prev?.type === 'visitors' && !prev.memberId
+                      ? null
+                      : { type: 'visitors', memberId: null }
+                  )
+                }
+                className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+              >
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
                     <UserPlus size={16} />
                   </div>
-                  <h3 className="text-sm font-black text-white uppercase tracking-wider">
-                    Top Visitor Got In
-                  </h3>
+                  <div>
+                    <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-blue-400 transition-colors">
+                      Top Visitor Got In
+                    </h3>
+                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                      Total: {lastMonthContributors.totals.totalVisitors} • Click to view all
+                    </span>
+                  </div>
                 </div>
-                <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider">
-                  {selectedAssociateId === 'ALL' ? 'Top 5' : 'Associate'}
+                <span className="px-2 py-0.5 rounded-lg bg-blue-500/10 border border-blue-500/25 text-[10px] font-black text-blue-400 uppercase tracking-wider shrink-0">
+                  {lastMonthContributors.totals.totalVisitors}
                 </span>
-              </div>
+              </button>
 
               {lastMonthContributors.topVisitors.length === 0 ? (
                 <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
@@ -3786,38 +3113,85 @@ export function Reports() {
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {lastMonthContributors.topVisitors.map(item => (
-                    <div
-                      key={item.memberId}
-                      className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border border-white/5"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span
-                          className={cn(
-                            'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
-                            getRankBadgeStyle(item.rank)
-                          )}
-                        >
-                          {item.rank > 0 ? `#${item.rank}` : '—'}
-                        </span>
-                        <div className="min-w-0">
-                          <span className="text-sm font-bold text-white truncate block">
-                            {item.name}
+                  {lastMonthContributors.topVisitors.map(item => {
+                    const isItemSelected =
+                      selectedContributorDrilldown?.type === 'visitors' &&
+                      selectedContributorDrilldown.memberId === item.memberId;
+                    return (
+                      <button
+                        key={item.memberId}
+                        type="button"
+                        onClick={() =>
+                          setSelectedContributorDrilldown(prev =>
+                            prev?.type === 'visitors' && prev.memberId === item.memberId
+                              ? null
+                              : { type: 'visitors', memberId: item.memberId }
+                          )
+                        }
+                        className={cn(
+                          'w-full text-left flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border transition-all cursor-pointer',
+                          isItemSelected
+                            ? 'border-blue-500/60 ring-1 ring-blue-500/30'
+                            : 'border-white/5 hover:border-blue-500/30'
+                        )}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={cn(
+                              'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                              getRankBadgeStyle(item.rank)
+                            )}
+                          >
+                            {item.rank > 0 ? `#${item.rank}` : '—'}
                           </span>
-                          <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
-                            {item.companyName} • {item.businessCategory}
-                          </span>
+                          <div className="min-w-0">
+                            <span className="text-sm font-bold text-white truncate block">
+                              {item.name}
+                            </span>
+                            <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                              {item.companyName} • {item.businessCategory}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                      <span className="text-xs sm:text-sm font-extrabold text-blue-400 shrink-0">
-                        {item.count} {item.count === 1 ? 'Visitor' : 'Visitors'}
-                      </span>
-                    </div>
-                  ))}
+                        <span className="text-xs sm:text-sm font-extrabold text-blue-400 shrink-0 underline decoration-blue-400/40 underline-offset-2">
+                          {item.count} {item.count === 1 ? 'Visitor' : 'Visitors'}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
           </div>
+
+          {/* Inline Detailed Data Table directly below Top Referral / Top Business Given / Top Visitor Got In */}
+          {contributorDrilldownDataset && (
+            <InlinePerformanceDrilldown
+              dataset={contributorDrilldownDataset}
+              onClose={() => setSelectedContributorDrilldown(null)}
+              onSelectTab={(tab) => {
+                if (tab === 'referrals' || tab === 'business_given' || tab === 'visitors') {
+                  setSelectedContributorDrilldown(prev => ({
+                    type: tab,
+                    memberId: prev?.memberId || null,
+                  }));
+                }
+              }}
+              onClearMemberFilter={() =>
+                setSelectedContributorDrilldown(prev =>
+                  prev ? { type: prev.type, memberId: null } : null
+                )
+              }
+              accentColor={
+                selectedContributorDrilldown?.type === 'business_given'
+                  ? 'emerald'
+                  : selectedContributorDrilldown?.type === 'visitors'
+                    ? 'blue'
+                    : 'red'
+              }
+              generatedBy={profile?.name || 'Member'}
+            />
+          )}
 
           {/* Complete Contribution List & Totals */}
           {lastMonthContributors.allMemberContributions.length > 0 && (
@@ -3828,7 +3202,7 @@ export function Reports() {
                     Complete Member Contribution List ({lastMonthContributors.allMemberContributions.length} Members)
                   </h3>
                   <p className="text-[11px] text-[#9CA3AF] font-medium">
-                    Sorted descending by contribution amount • Total Business: ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                    Click any member name or count below to view underlying records • Total Business: ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
                   </p>
                 </div>
                 <span className="text-[11px] font-bold text-emerald-400">
@@ -3851,21 +3225,87 @@ export function Reports() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5 text-xs">
-                    {lastMonthContributors.allMemberContributions.map((row) => (
-                      <tr key={row.memberId} className="hover:bg-white/[0.02]">
-                        <td className="px-4 py-2.5 text-center font-black text-amber-400">#{row.rank}</td>
-                        <td className="px-4 py-2.5 font-bold text-white">{row.name}</td>
-                        <td className="px-4 py-2.5 text-neutral-300">{row.companyName}</td>
-                        <td className="px-4 py-2.5 text-[#9CA3AF]">{row.businessCategory}</td>
-                        <td className="px-4 py-2.5 text-right font-semibold text-[#E53935]">{row.referralsCount}</td>
-                        <td className="px-4 py-2.5 text-right font-semibold text-neutral-200">{row.slipsCount}</td>
-                        <td className="px-4 py-2.5 text-right font-extrabold text-emerald-400">
-                          ₹{Math.round(row.contributionAmount).toLocaleString('en-IN')}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-semibold text-blue-400">{row.visitorsCount}</td>
-                        <td className="px-4 py-2.5 text-neutral-400 whitespace-nowrap">{row.latestDate}</td>
-                      </tr>
-                    ))}
+                    {lastMonthContributors.allMemberContributions.map((row) => {
+                      const isRowMemberSelected =
+                        selectedContributorDrilldown?.memberId === row.memberId;
+                      return (
+                        <tr
+                          key={row.memberId}
+                          className={cn(
+                            'transition-colors',
+                            isRowMemberSelected ? 'bg-white/[0.06]' : 'hover:bg-white/[0.02]'
+                          )}
+                        >
+                          <td className="px-4 py-2.5 text-center font-black text-amber-400">#{row.rank}</td>
+                          <td className="px-4 py-2.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedContributorDrilldown({
+                                  type:
+                                    row.contributionAmount > 0
+                                      ? 'business_given'
+                                      : row.referralsCount > 0
+                                        ? 'referrals'
+                                        : 'visitors',
+                                  memberId: row.memberId,
+                                })
+                              }
+                              className="font-bold text-white hover:text-amber-300 underline decoration-white/20 underline-offset-2 cursor-pointer text-left"
+                            >
+                              {row.name}
+                            </button>
+                          </td>
+                          <td className="px-4 py-2.5 text-neutral-300">{row.companyName}</td>
+                          <td className="px-4 py-2.5 text-[#9CA3AF]">{row.businessCategory}</td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedContributorDrilldown({ type: 'referrals', memberId: row.memberId })
+                              }
+                              className="font-semibold text-[#E53935] hover:underline cursor-pointer"
+                            >
+                              {row.referralsCount}
+                            </button>
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedContributorDrilldown({ type: 'business_given', memberId: row.memberId })
+                              }
+                              className="font-semibold text-neutral-200 hover:underline cursor-pointer"
+                            >
+                              {row.slipsCount}
+                            </button>
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedContributorDrilldown({ type: 'business_given', memberId: row.memberId })
+                              }
+                              className="font-extrabold text-emerald-400 hover:underline cursor-pointer"
+                            >
+                              ₹{Math.round(row.contributionAmount).toLocaleString('en-IN')}
+                            </button>
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedContributorDrilldown({ type: 'visitors', memberId: row.memberId })
+                              }
+                              className="font-semibold text-blue-400 hover:underline cursor-pointer"
+                            >
+                              {row.visitorsCount}
+                            </button>
+                          </td>
+                          <td className="px-4 py-2.5 text-neutral-400 whitespace-nowrap">{row.latestDate}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                   <tfoot className="bg-[#111827] border-t border-white/10 text-xs font-black">
                     <tr>
@@ -3873,12 +3313,42 @@ export function Reports() {
                       <td className="px-4 py-3 text-white">TOTAL ({lastMonthContributors.totals.totalMembers} Members)</td>
                       <td className="px-4 py-3" />
                       <td className="px-4 py-3" />
-                      <td className="px-4 py-3 text-right text-[#E53935]">{lastMonthContributors.totals.totalReferrals}</td>
-                      <td className="px-4 py-3 text-right text-white">{lastMonthContributors.totals.totalSlips}</td>
-                      <td className="px-4 py-3 text-right text-emerald-400">
-                        ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedContributorDrilldown({ type: 'referrals', memberId: null })}
+                          className="text-[#E53935] hover:underline cursor-pointer"
+                        >
+                          {lastMonthContributors.totals.totalReferrals}
+                        </button>
                       </td>
-                      <td className="px-4 py-3 text-right text-blue-400">{lastMonthContributors.totals.totalVisitors}</td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedContributorDrilldown({ type: 'business_given', memberId: null })}
+                          className="text-white hover:underline cursor-pointer"
+                        >
+                          {lastMonthContributors.totals.totalSlips}
+                        </button>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedContributorDrilldown({ type: 'business_given', memberId: null })}
+                          className="text-emerald-400 hover:underline cursor-pointer"
+                        >
+                          ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                        </button>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedContributorDrilldown({ type: 'visitors', memberId: null })}
+                          className="text-blue-400 hover:underline cursor-pointer"
+                        >
+                          {lastMonthContributors.totals.totalVisitors}
+                        </button>
+                      </td>
                       <td className="px-4 py-3" />
                     </tr>
                   </tfoot>
@@ -3893,22 +3363,36 @@ export function Reports() {
       {/* ====================================================
           3. ENTIRE CHAPTER PERFORMANCE
          ==================================================== */}
-      <section className="bg-[#111827] border border-white/5 rounded-[24px] p-5 sm:p-7 shadow-[0_8px_32px_rgba(0,0,0,0.45)] space-y-6">
+      <section
+        className={cn(
+          'bg-[#111827] border rounded-[24px] p-5 sm:p-7 shadow-[0_8px_32px_rgba(0,0,0,0.45)] space-y-6 transition-colors',
+          selectedEntireBizTab ? 'border-emerald-500/35' : 'border-white/5'
+        )}
+      >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/5 pb-5">
-          <div>
+          <button
+            type="button"
+            onClick={() =>
+              setSelectedEntireBizTab(prev => (prev ? null : 'referrals'))
+            }
+            className="text-left group cursor-pointer"
+          >
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
                 <Globe size={18} />
               </div>
-              <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight">
+              <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight group-hover:text-emerald-400 transition-colors">
                 Entire Chapter Performance
               </h2>
+              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-white/5 border border-white/10 text-[#9CA3AF] group-hover:text-white">
+                {selectedEntireBizTab ? 'Hide Details' : 'Click Card to Inspect'}
+              </span>
             </div>
             <p className="text-xs font-semibold text-[#9CA3AF] mt-1.5">
               Period ({getEntireBizFilterLabel(entireBizDateFilter)}):{' '}
               <span className="text-white">{entireBizDateRangeInfo.label}</span>
             </p>
-          </div>
+          </button>
 
           <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
             <ReportExportMenu
@@ -4032,7 +3516,18 @@ export function Reports() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             {/* 1. AVERAGE 3 MONTH REFERRALS GIVEN */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedEntireBizTab(prev => (prev === 'referrals' ? null : 'referrals'))
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedEntireBizTab === 'referrals'
+                  ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30 bg-[#E53935]/[0.04]'
+                  : 'border-white/5 hover:border-[#E53935]/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   AVERAGE 3 MONTH REFERRALS GIVEN
@@ -4040,20 +3535,34 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-[#E53935] mt-2 block">
                   {formatAverageMetric(entireBusinessPerformanceStats.avgReferrals)}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1.5 block">
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-white mt-1.5 inline-flex items-center gap-1">
                   Total: {entireBusinessPerformanceStats.totalReferrals}{' '}
                   {entireBusinessPerformanceStats.totalReferrals === 1 ? 'Referral' : 'Referrals'}{' '}
                   ({entireBusinessPerformanceStats.monthsCount}{' '}
                   {entireBusinessPerformanceStats.monthsCount === 1 ? 'Month' : 'Months'})
+                  <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-[#E53935]/10 border border-[#E53935]/20 flex items-center justify-center text-[#E53935] shrink-0">
                 <Share2 size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 2. AVERAGE 3 MONTH BUSINESS GIVEN */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedEntireBizTab(prev =>
+                  prev === 'business_given' ? null : 'business_given'
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedEntireBizTab === 'business_given'
+                  ? 'border-emerald-500/60 ring-1 ring-emerald-500/30 bg-emerald-500/[0.04]'
+                  : 'border-white/5 hover:border-emerald-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   AVERAGE 3 MONTH BUSINESS GIVEN
@@ -4061,19 +3570,31 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-emerald-400 mt-2 block">
                   {formatAverageCurrency(entireBusinessPerformanceStats.avgBusinessGiven)}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1.5 block">
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-emerald-300 mt-1.5 inline-flex items-center gap-1">
                   Total: ₹{entireBusinessPerformanceStats.totalBusinessGiven.toLocaleString('en-IN')}{' '}
                   ({entireBusinessPerformanceStats.monthsCount}{' '}
                   {entireBusinessPerformanceStats.monthsCount === 1 ? 'Month' : 'Months'})
+                  <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
                 <Handshake size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 3. AVERAGE 3 MONTH VISITORS GOT IN */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedEntireBizTab(prev => (prev === 'visitors' ? null : 'visitors'))
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedEntireBizTab === 'visitors'
+                  ? 'border-blue-500/60 ring-1 ring-blue-500/30 bg-blue-500/[0.04]'
+                  : 'border-white/5 hover:border-blue-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   AVERAGE 3 MONTH VISITORS GOT IN
@@ -4081,18 +3602,40 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-blue-400 mt-2 block">
                   {formatAverageMetric(entireBusinessPerformanceStats.avgVisitorsGotIn)}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1.5 block">
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-blue-300 mt-1.5 inline-flex items-center gap-1">
                   Total: {entireBusinessPerformanceStats.totalVisitorsGotIn}{' '}
                   {entireBusinessPerformanceStats.totalVisitorsGotIn === 1 ? 'Visitor' : 'Visitors'}{' '}
                   ({entireBusinessPerformanceStats.monthsCount}{' '}
                   {entireBusinessPerformanceStats.monthsCount === 1 ? 'Month' : 'Months'})
+                  <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
                 <UserPlus size={24} />
               </div>
-            </div>
+            </button>
           </div>
+        )}
+
+        {/* Inline Detailed Data Table directly below Entire Chapter Performance */}
+        {!loading && entireBizDrilldownDataset && (
+          <InlinePerformanceDrilldown
+            dataset={entireBizDrilldownDataset}
+            onClose={() => setSelectedEntireBizTab(null)}
+            onSelectTab={(tab) => {
+              if (tab === 'referrals' || tab === 'business_given' || tab === 'visitors') {
+                setSelectedEntireBizTab(tab);
+              }
+            }}
+            accentColor={
+              selectedEntireBizTab === 'business_given'
+                ? 'emerald'
+                : selectedEntireBizTab === 'visitors'
+                  ? 'blue'
+                  : 'red'
+            }
+            generatedBy={profile?.name || 'Member'}
+          />
         )}
       </section>
 
@@ -4240,7 +3783,18 @@ export function Reports() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
             {/* 1. Total Referrals */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-[#E53935]/30 transition-colors">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedWeeklyChapterTab(prev => (prev === 'referrals' ? null : 'referrals'))
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedWeeklyChapterTab === 'referrals'
+                  ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30 bg-[#E53935]/[0.04]'
+                  : 'border-white/5 hover:border-[#E53935]/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   Total Referrals
@@ -4248,21 +3802,29 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-[#E53935] mt-2 block">
                   {weeklyChapterPerformanceStats.totalReferrals}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1 block">
-                  {weeklyChapterPerformanceStats.totalReferrals === 1 ? 'Referral' : 'Referrals'}{' '}
-                  recorded
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-white mt-1 inline-flex items-center gap-1">
+                  View details <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-[#E53935]/10 border border-[#E53935]/20 flex items-center justify-center text-[#E53935] shrink-0">
                 <Share2 size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 2. Total Business */}
             <button
               type="button"
-              onClick={() => setIsBusinessDetailsOpen(true)}
-              className="w-full text-left bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-emerald-500/40 transition-colors cursor-pointer group"
+              onClick={() =>
+                setSelectedWeeklyChapterTab(prev =>
+                  prev === 'business_given' ? null : 'business_given'
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedWeeklyChapterTab === 'business_given'
+                  ? 'border-emerald-500/60 ring-1 ring-emerald-500/30 bg-emerald-500/[0.04]'
+                  : 'border-white/5 hover:border-emerald-500/35'
+              )}
             >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
@@ -4271,8 +3833,8 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-emerald-400 mt-2 block">
                   ₹{weeklyChapterPerformanceStats.totalBusiness.toLocaleString('en-IN')}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-emerald-300 transition-colors mt-1 block">
-                  Business value generated • View details
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-emerald-300 transition-colors mt-1 inline-flex items-center gap-1">
+                  View details <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
@@ -4281,7 +3843,20 @@ export function Reports() {
             </button>
 
             {/* 3. Total 1-to-1 Meetings */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-purple-500/30 transition-colors">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedWeeklyChapterTab(prev =>
+                  prev === 'one_to_ones' ? null : 'one_to_ones'
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedWeeklyChapterTab === 'one_to_ones'
+                  ? 'border-purple-500/60 ring-1 ring-purple-500/30 bg-purple-500/[0.04]'
+                  : 'border-white/5 hover:border-purple-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   Total 1-to-1 Meetings
@@ -4289,19 +3864,28 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-purple-400 mt-2 block">
                   {weeklyChapterPerformanceStats.totalOneToOnes}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1 block">
-                  {weeklyChapterPerformanceStats.totalOneToOnes === 1
-                    ? '1-to-1 Meeting'
-                    : '1-to-1 Meetings'}
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-purple-300 mt-1 inline-flex items-center gap-1">
+                  View details <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center text-purple-400 shrink-0">
                 <Users size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 4. Total Visitors (ONLY PRESENT) */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-blue-500/30 transition-colors">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedWeeklyChapterTab(prev => (prev === 'visitors' ? null : 'visitors'))
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedWeeklyChapterTab === 'visitors'
+                  ? 'border-blue-500/60 ring-1 ring-blue-500/30 bg-blue-500/[0.04]'
+                  : 'border-white/5 hover:border-blue-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   Total Visitors
@@ -4309,17 +3893,30 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-blue-400 mt-2 block">
                   {weeklyChapterPerformanceStats.totalVisitors}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1 block">
-                  Present visitors only
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-blue-300 mt-1 inline-flex items-center gap-1">
+                  Present only • View <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
                 <UserPlus size={24} />
               </div>
-            </div>
+            </button>
 
             {/* 5. Total Testimonials (SENT + RECEIVED) */}
-            <div className="bg-[#0B1220] border border-white/5 rounded-2xl p-5 sm:p-6 flex items-center justify-between hover:border-amber-500/30 transition-colors">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedWeeklyChapterTab(prev =>
+                  prev === 'testimonials' ? null : 'testimonials'
+                )
+              }
+              className={cn(
+                'w-full text-left bg-[#0B1220] border rounded-2xl p-5 sm:p-6 flex items-center justify-between transition-all cursor-pointer group',
+                selectedWeeklyChapterTab === 'testimonials'
+                  ? 'border-amber-500/60 ring-1 ring-amber-500/30 bg-amber-500/[0.04]'
+                  : 'border-white/5 hover:border-amber-500/35'
+              )}
+            >
               <div>
                 <span className="text-xs font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                   Total Testimonials
@@ -4327,18 +3924,46 @@ export function Reports() {
                 <span className="text-3xl sm:text-4xl font-black text-amber-400 mt-2 block">
                   {weeklyChapterPerformanceStats.totalTestimonials}
                 </span>
-                <span className="text-[11px] font-semibold text-[#9CA3AF] mt-1 block">
-                  {weeklyChapterPerformanceStats.totalTestimonials === 1
-                    ? 'Testimonial'
-                    : 'Testimonials'}{' '}
-                  exchanged
+                <span className="text-[11px] font-semibold text-[#9CA3AF] group-hover:text-amber-300 mt-1 inline-flex items-center gap-1">
+                  View details <ChevronRight size={12} />
                 </span>
               </div>
               <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0">
                 <Star size={24} />
               </div>
-            </div>
+            </button>
           </div>
+        )}
+
+        {/* Inline Detailed Data Table directly below Weekly Performance of Chapter */}
+        {!loading && weeklyChapterDrilldownDataset && (
+          <InlinePerformanceDrilldown
+            dataset={weeklyChapterDrilldownDataset}
+            onClose={() => setSelectedWeeklyChapterTab(null)}
+            onSelectTab={(tab) => {
+              if (
+                tab === 'referrals' ||
+                tab === 'business_given' ||
+                tab === 'one_to_ones' ||
+                tab === 'visitors' ||
+                tab === 'testimonials'
+              ) {
+                setSelectedWeeklyChapterTab(tab);
+              }
+            }}
+            accentColor={
+              selectedWeeklyChapterTab === 'business_given'
+                ? 'emerald'
+                : selectedWeeklyChapterTab === 'one_to_ones'
+                  ? 'purple'
+                  : selectedWeeklyChapterTab === 'visitors'
+                    ? 'blue'
+                    : selectedWeeklyChapterTab === 'testimonials'
+                      ? 'amber'
+                      : 'red'
+            }
+            generatedBy={profile?.name || 'Member'}
+          />
         )}
       </section>
 
@@ -4423,19 +4048,22 @@ export function Reports() {
               {topPerformanceOfTheWeek.topPerformers.map(performer => {
                 const isSelected = selectedTopPerformerId === performer.memberId;
                 return (
-                  <button
+                  <div
                     key={performer.memberId}
-                    type="button"
-                    onClick={() =>
-                      setSelectedTopPerformerId(prev =>
-                        prev === performer.memberId ? null : performer.memberId
-                      )
-                    }
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => selectTopPerformerSmart(performer)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        selectTopPerformerSmart(performer);
+                      }
+                    }}
                     className={cn(
-                      'w-full text-left bg-[#0B1220] border rounded-2xl p-4 flex items-center justify-between gap-3 transition-colors cursor-pointer',
+                      'w-full text-left bg-[#0B1220] border rounded-2xl p-4 flex items-center justify-between gap-3 transition-all cursor-pointer',
                       isSelected
-                        ? 'border-white/20'
-                        : 'border-white/5 hover:border-white/15'
+                        ? 'border-amber-500/60 ring-1 ring-amber-500/30 bg-amber-500/[0.04]'
+                        : 'border-white/5 hover:border-amber-500/30'
                     )}
                   >
                     <div className="flex items-center gap-3 min-w-0">
@@ -4443,37 +4071,186 @@ export function Reports() {
                         #{performer.rank}
                       </span>
                       <div className="min-w-0">
-                        <span className="text-sm font-bold text-white truncate block">
+                        <span className="text-sm font-bold text-white hover:text-amber-300 truncate block">
                           {performer.name}
                         </span>
                         <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
                           {performer.businessName} • {performer.category}
                         </span>
-                        <span className="text-[10px] font-semibold text-[#9CA3AF] truncate block">
-                          Tasks: {performer.completedTasks}/{performer.totalTasks} • Refs:{' '}
-                          {performer.referralsCount}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2 mt-1">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectTopPerformerSmart(performer, 'tasks');
+                            }}
+                            className="text-[10px] font-bold text-amber-400 hover:underline cursor-pointer"
+                          >
+                            Tasks: {performer.completedTasks}/{performer.totalTasks}
+                          </button>
+                          <span className="text-[10px] text-[#9CA3AF]">•</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectTopPerformerSmart(performer, 'referrals');
+                            }}
+                            className="text-[10px] font-bold text-[#E53935] hover:underline cursor-pointer"
+                          >
+                            Refs: {performer.referralsCount}
+                          </button>
+                        </div>
                       </div>
                     </div>
-                    <div className="text-right shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        selectTopPerformerSmart(performer, 'tasks');
+                      }}
+                      className="text-right shrink-0 cursor-pointer"
+                    >
                       <span className="text-sm font-black text-emerald-400 block">
                         {performer.growthScore}%
                       </span>
                       <span className="text-[10px] font-semibold text-[#9CA3AF] uppercase">
                         Growth Score
                       </span>
-                    </div>
-                  </button>
+                    </button>
+                  </div>
                 );
               })}
             </div>
 
-            {/* Expanded Full Performance Details when a Card (#1, #2, or #3) is Clicked */}
+            {/* Expanded Full Performance Details directly below the member list */}
             {(() => {
               const selectedPerformer = topPerformanceOfTheWeek.topPerformers.find(
                 p => p.memberId === selectedTopPerformerId
               );
               if (!selectedPerformer) return null;
+
+              const weekPeriodLabel = `Last Week (${topPerformanceOfTheWeek.dateLabel})`;
+              const performerTabs = [
+                {
+                  key: 'referrals' as PerformanceMetricTabKey,
+                  label: 'Referrals Given',
+                  count: selectedPerformer.referralsCount,
+                },
+                {
+                  key: 'business_given' as PerformanceMetricTabKey,
+                  label: 'Business Given',
+                  count: selectedPerformer.businessSlipsCount,
+                  totalAmount: selectedPerformer.businessAmount,
+                },
+                {
+                  key: 'one_to_ones' as PerformanceMetricTabKey,
+                  label: '1-to-1 Meetings',
+                  count: selectedPerformer.oneToOnesCount,
+                },
+                {
+                  key: 'visitors' as PerformanceMetricTabKey,
+                  label: 'Visitors (Present)',
+                  count: selectedPerformer.visitorsCount,
+                },
+                {
+                  key: 'tasks' as PerformanceMetricTabKey,
+                  label: 'Workspace Tasks',
+                  count: selectedPerformer.completedTasks,
+                },
+              ];
+
+              const performerDataset: PerformanceDetailDataset = (() => {
+                if (selectedTopPerformerTab === 'referrals') {
+                  return {
+                    key: `top-perf-ref-${selectedPerformer.memberId}`,
+                    activeTab: 'referrals',
+                    title: `${selectedPerformer.name} — Weekly Referral Activity`,
+                    subtitle: `${selectedPerformer.businessName} • ${selectedPerformer.category} • Chapter: ${selectedPerformer.chapterName}`,
+                    performancePeriod: weekPeriodLabel,
+                    records: selectedPerformer.referralRecords,
+                    totalCount: selectedPerformer.referralsCount,
+                    totalAmount: null,
+                    showAmountColumn: selectedPerformer.referralRecords.some(
+                      r => r.amount !== null && r.amount > 0
+                    ),
+                    showTotalAmount: false,
+                    showDirectionColumn: true,
+                    memberColumnLabel: 'Member Name',
+                    detailsColumnLabel: 'Referral Details',
+                    tabs: performerTabs,
+                  };
+                }
+                if (selectedTopPerformerTab === 'business_given') {
+                  return {
+                    key: `top-perf-biz-${selectedPerformer.memberId}`,
+                    activeTab: 'business_given',
+                    title: `${selectedPerformer.name} — Weekly Business Given`,
+                    subtitle: `${selectedPerformer.businessName} • ${selectedPerformer.category} • Chapter: ${selectedPerformer.chapterName}`,
+                    performancePeriod: weekPeriodLabel,
+                    records: selectedPerformer.businessRecords,
+                    totalCount: selectedPerformer.businessSlipsCount,
+                    totalAmount: selectedPerformer.businessAmount,
+                    showAmountColumn: true,
+                    showTotalAmount: true,
+                    showDirectionColumn: true,
+                    memberColumnLabel: 'Member Name',
+                    detailsColumnLabel: 'Business / Slip Details',
+                    tabs: performerTabs,
+                  };
+                }
+                if (selectedTopPerformerTab === 'one_to_ones') {
+                  return {
+                    key: `top-perf-o2o-${selectedPerformer.memberId}`,
+                    activeTab: 'one_to_ones',
+                    title: `${selectedPerformer.name} — Weekly 1-to-1 Meetings`,
+                    subtitle: `${selectedPerformer.businessName} • ${selectedPerformer.category} • Chapter: ${selectedPerformer.chapterName}`,
+                    performancePeriod: weekPeriodLabel,
+                    records: selectedPerformer.oneToOneRecords,
+                    totalCount: selectedPerformer.oneToOnesCount,
+                    totalAmount: null,
+                    showAmountColumn: false,
+                    showTotalAmount: false,
+                    showDirectionColumn: false,
+                    memberColumnLabel: 'Member Name',
+                    detailsColumnLabel: '1-to-1 Meeting Details',
+                    tabs: performerTabs,
+                  };
+                }
+                if (selectedTopPerformerTab === 'visitors') {
+                  return {
+                    key: `top-perf-vis-${selectedPerformer.memberId}`,
+                    activeTab: 'visitors',
+                    title: `${selectedPerformer.name} — Weekly Visitors (Present)`,
+                    subtitle: `${selectedPerformer.businessName} • ${selectedPerformer.category} • Chapter: ${selectedPerformer.chapterName}`,
+                    performancePeriod: weekPeriodLabel,
+                    records: selectedPerformer.visitorRecords,
+                    totalCount: selectedPerformer.visitorsCount,
+                    totalAmount: null,
+                    showAmountColumn: false,
+                    showTotalAmount: false,
+                    showDirectionColumn: true,
+                    memberColumnLabel: 'Invited By (Member)',
+                    detailsColumnLabel: 'Visitor & Meeting Details',
+                    tabs: performerTabs,
+                  };
+                }
+                return {
+                  key: `top-perf-tasks-${selectedPerformer.memberId}`,
+                  activeTab: 'tasks',
+                  title: `${selectedPerformer.name} — Weekly Workspace Tasks (${selectedPerformer.completedTasks}/${selectedPerformer.totalTasks} Completed)`,
+                  subtitle: `${selectedPerformer.businessName} • ${selectedPerformer.category} • Chapter: ${selectedPerformer.chapterName}`,
+                  performancePeriod: weekPeriodLabel,
+                  records: selectedPerformer.taskRecords,
+                  totalCount: selectedPerformer.taskRecords.length,
+                  totalAmount: null,
+                  showAmountColumn: false,
+                  showTotalAmount: false,
+                  showDirectionColumn: true,
+                  memberColumnLabel: 'Member Name',
+                  detailsColumnLabel: 'Workspace Task & Criteria',
+                  tabs: performerTabs,
+                };
+              })();
 
               return (
                 <div className="bg-[#0B1220] border border-amber-500/25 rounded-2xl p-5 sm:p-6 space-y-5">
@@ -4523,34 +4300,54 @@ export function Reports() {
                           {selectedPerformer.businessName
                             ? `${selectedPerformer.businessName} • `
                             : ''}
-                          Category: {selectedPerformer.category}
+                          Category: {selectedPerformer.category} • Chapter: {selectedPerformer.chapterName}
                         </p>
                       </div>
                     </div>
 
-                    {/* Growth Score Badge */}
-                    <div className="bg-[#111827] border border-emerald-500/30 rounded-2xl px-5 py-3.5 flex items-center justify-between md:justify-end gap-4 shrink-0">
-                      <div>
-                        <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
-                          Growth Score
-                        </span>
-                        <span className="text-2xl sm:text-3xl font-black text-emerald-400 mt-0.5 block">
-                          {selectedPerformer.growthScore}%
-                        </span>
-                        <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                          Tasks: {selectedPerformer.completedTasks} /{' '}
-                          {selectedPerformer.totalTasks} completed
-                        </span>
+                    <div className="flex flex-wrap items-center gap-3 shrink-0">
+                      {/* Growth Score Badge */}
+                      <div className="bg-[#111827] border border-emerald-500/30 rounded-2xl px-5 py-3.5 flex items-center justify-between md:justify-end gap-4">
+                        <div>
+                          <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
+                            Growth Score
+                          </span>
+                          <span className="text-2xl sm:text-3xl font-black text-emerald-400 mt-0.5 block">
+                            {selectedPerformer.growthScore}%
+                          </span>
+                          <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                            Tasks: {selectedPerformer.completedTasks} /{' '}
+                            {selectedPerformer.totalTasks} completed
+                          </span>
+                        </div>
+                        <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                          <TrendingUp size={22} />
+                        </div>
                       </div>
-                      <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                        <TrendingUp size={22} />
-                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTopPerformerId(null)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <X size={14} />
+                        <span>Close</span>
+                      </button>
                     </div>
                   </div>
 
-                  {/* Relevant Performance Summary / Details for Last Week */}
+                  {/* Clickable Weekly Metric Counts */}
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                    <div className="bg-[#111827] border border-white/5 rounded-xl p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTopPerformerTab('tasks')}
+                      className={cn(
+                        'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                        selectedTopPerformerTab === 'tasks'
+                          ? 'border-amber-500/60 ring-1 ring-amber-500/30'
+                          : 'border-white/5 hover:border-amber-500/35'
+                      )}
+                    >
                       <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                         Tasks Completed
                       </span>
@@ -4558,11 +4355,20 @@ export function Reports() {
                         {selectedPerformer.completedTasks} / {selectedPerformer.totalTasks}
                       </span>
                       <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                        Workspace tasks
+                        Click to view tasks
                       </span>
-                    </div>
+                    </button>
 
-                    <div className="bg-[#111827] border border-white/5 rounded-xl p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTopPerformerTab('referrals')}
+                      className={cn(
+                        'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                        selectedTopPerformerTab === 'referrals'
+                          ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
+                          : 'border-white/5 hover:border-[#E53935]/35'
+                      )}
+                    >
                       <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                         Referrals Given
                       </span>
@@ -4570,11 +4376,20 @@ export function Reports() {
                         {selectedPerformer.referralsCount}
                       </span>
                       <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                        Last week
+                        Click to view referrals
                       </span>
-                    </div>
+                    </button>
 
-                    <div className="bg-[#111827] border border-white/5 rounded-xl p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTopPerformerTab('business_given')}
+                      className={cn(
+                        'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                        selectedTopPerformerTab === 'business_given'
+                          ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
+                          : 'border-white/5 hover:border-emerald-500/35'
+                      )}
+                    >
                       <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                         Business Given
                       </span>
@@ -4582,11 +4397,20 @@ export function Reports() {
                         ₹{selectedPerformer.businessAmount.toLocaleString('en-IN')}
                       </span>
                       <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                        Last week
+                        {selectedPerformer.businessSlipsCount} {selectedPerformer.businessSlipsCount === 1 ? 'slip' : 'slips'} • Click
                       </span>
-                    </div>
+                    </button>
 
-                    <div className="bg-[#111827] border border-white/5 rounded-xl p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTopPerformerTab('one_to_ones')}
+                      className={cn(
+                        'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                        selectedTopPerformerTab === 'one_to_ones'
+                          ? 'border-purple-500/60 ring-1 ring-purple-500/30'
+                          : 'border-white/5 hover:border-purple-500/35'
+                      )}
+                    >
                       <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                         1-to-1 Meetings
                       </span>
@@ -4594,11 +4418,20 @@ export function Reports() {
                         {selectedPerformer.oneToOnesCount}
                       </span>
                       <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                        Last week
+                        Click to view 1-to-1s
                       </span>
-                    </div>
+                    </button>
 
-                    <div className="bg-[#111827] border border-white/5 rounded-xl p-3.5 col-span-2 sm:col-span-1">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTopPerformerTab('visitors')}
+                      className={cn(
+                        'text-left bg-[#111827] border rounded-xl p-3.5 col-span-2 sm:col-span-1 transition-all cursor-pointer',
+                        selectedTopPerformerTab === 'visitors'
+                          ? 'border-blue-500/60 ring-1 ring-blue-500/30'
+                          : 'border-white/5 hover:border-blue-500/35'
+                      )}
+                    >
                       <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                         Visitors (Present)
                       </span>
@@ -4606,31 +4439,45 @@ export function Reports() {
                         {selectedPerformer.visitorsCount}
                       </span>
                       <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                        Last week
+                        Click to view visitors
                       </span>
-                    </div>
+                    </button>
                   </div>
+
+                  {/* Detailed Weekly Activity Table for Selected Member */}
+                  <InlinePerformanceDrilldown
+                    dataset={performerDataset}
+                    onClose={() => setSelectedTopPerformerId(null)}
+                    onSelectTab={(tab) => {
+                      if (
+                        tab === 'referrals' ||
+                        tab === 'business_given' ||
+                        tab === 'one_to_ones' ||
+                        tab === 'visitors' ||
+                        tab === 'tasks'
+                      ) {
+                        setSelectedTopPerformerTab(tab);
+                      }
+                    }}
+                    accentColor={
+                      selectedTopPerformerTab === 'business_given'
+                        ? 'emerald'
+                        : selectedTopPerformerTab === 'one_to_ones'
+                          ? 'purple'
+                          : selectedTopPerformerTab === 'visitors'
+                            ? 'blue'
+                            : selectedTopPerformerTab === 'tasks'
+                              ? 'amber'
+                              : 'red'
+                    }
+                    generatedBy={profile?.name || 'Member'}
+                  />
                 </div>
               );
             })()}
           </div>
         )}
       </section>
-
-      <BusinessValueDetailsModal
-        isOpen={isBusinessDetailsOpen}
-        onClose={() => setIsBusinessDetailsOpen(false)}
-        title="Chapter Business Value — Transaction Details"
-        transactions={buildBusinessTransactions({
-          slips: thankYouSlips,
-          referrals,
-          users,
-          viewerProfile: profile,
-          scopedChapterId: loggedInChapterId || undefined,
-        })}
-        initialDirection="all"
-        showDirectionFilter={false}
-      />
     </div>
   );
 }

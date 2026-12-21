@@ -14,6 +14,12 @@ import {
   sendPushToUserDevices,
   runScheduledNotificationDispatch,
 } from "./server/scheduledNotifications";
+import {
+  addCalendarYearsYMD,
+  computeSubscriptionStatusFromDates,
+  formatDateForStorageDMY,
+  getTodayISTYMD,
+} from "./src/utils/memberStatus";
 
 dotenv.config({ quiet: true });
 
@@ -1099,12 +1105,76 @@ async function startServer() {
         }
       }
 
+      const safeUpdates: Record<string, any> = { ...(updates || {}) };
+      const rawStart =
+        safeUpdates.subscription_start ??
+        safeUpdates.subscriptionStart ??
+        safeUpdates.subscriptionStartDate ??
+        safeUpdates.subscription_start_date;
+      const rawEnd =
+        safeUpdates.subscription_end ??
+        safeUpdates.subscriptionEnd ??
+        safeUpdates.subscriptionEndDate ??
+        safeUpdates.subscription_end_date;
+
+      delete safeUpdates.subscription_start_date;
+      delete safeUpdates.subscription_end_date;
+
+      if (rawStart !== undefined && rawStart !== null && String(rawStart).trim() !== '') {
+        const dmyStart = formatDateForStorageDMY(rawStart) || String(rawStart).trim();
+        safeUpdates.subscription_start = dmyStart;
+        safeUpdates.subscriptionStart = dmyStart;
+        safeUpdates.subscriptionStartDate = dmyStart;
+      }
+      if (rawEnd !== undefined && rawEnd !== null && String(rawEnd).trim() !== '') {
+        const dmyEnd = formatDateForStorageDMY(rawEnd) || String(rawEnd).trim();
+        safeUpdates.subscription_end = dmyEnd;
+        safeUpdates.subscriptionEnd = dmyEnd;
+        safeUpdates.subscriptionEndDate = dmyEnd;
+      }
+
       if (uid.startsWith('global_')) {
-        const { error: updateError } = await adminSupabase.from('users').upsert({ id: uid, ...updates }, { onConflict: 'id' });
+        const { error: updateError } = await adminSupabase.from('users').upsert({ id: uid, ...safeUpdates }, { onConflict: 'id' });
         if (updateError) throw updateError;
       } else {
-        const { error: updateError } = await adminSupabase.from('users').update(updates).eq('id', uid);
+        const { error: updateError } = await adminSupabase.from('users').update(safeUpdates).eq('id', uid);
         if (updateError) throw updateError;
+      }
+
+      if (safeUpdates.subscription_start || safeUpdates.subscription_end) {
+        try {
+          const { data: userRow } = await adminSupabase
+            .from('users')
+            .select('id, name, chapter_id, chapter_name, position, subscription_start, subscriptionStart, subscriptionStartDate, subscription_end, subscriptionEnd, subscriptionEndDate, subscriptionStatus')
+            .eq('id', uid)
+            .maybeSingle();
+
+          const syncedStart =
+            safeUpdates.subscription_start ||
+            formatDateForStorageDMY(userRow?.subscriptionStartDate || userRow?.subscriptionStart || userRow?.subscription_start) ||
+            null;
+          const syncedEnd =
+            safeUpdates.subscription_end ||
+            formatDateForStorageDMY(userRow?.subscriptionEndDate || userRow?.subscriptionEnd || userRow?.subscription_end) ||
+            null;
+
+          if (syncedStart || syncedEnd) {
+            await adminSupabase.from('member_subscriptions').upsert({
+              user_id: uid,
+              member_name: userRow?.name || null,
+              chapter_id: userRow?.chapter_id || null,
+              chapter_name: userRow?.chapter_name || null,
+              position_name: userRow?.position || 'member',
+              subscription_start: syncedStart,
+              subscription_end: syncedEnd,
+              membership_status: safeUpdates.subscriptionStatus || userRow?.subscriptionStatus || 'Active',
+              account_status: 'Active',
+              updated_at: new Date().toISOString()
+            }, { onConflict: 'user_id' });
+          }
+        } catch (subSyncErr) {
+          console.warn("member_subscriptions sync warning in /api/users/update:", subSyncErr);
+        }
       }
       
       res.json({ success: true });
@@ -1335,11 +1405,14 @@ async function startServer() {
       const hashedPassword = bcrypt.hashSync(rawPassword, 10);
       const finalChapterId = chapter_id || null;
       const finalChapterName = chapter_name || chapterName || null;
-      const istNow = new Date(Date.now() + 19_800_000);
-      const istTodayStr = istNow.toISOString().split('T')[0];
-      const istNextYearStr = new Date(Date.UTC(istNow.getUTCFullYear() + 1, istNow.getUTCMonth(), istNow.getUTCDate())).toISOString().split('T')[0];
-      const finalSubStart = subscriptionStart || subscriptionStartDate || istTodayStr;
-      const finalSubEnd = subscriptionEnd || subscriptionEndDate || istNextYearStr;
+      const istTodayYMD = getTodayISTYMD();
+      const istNextYearYMD = addCalendarYearsYMD(istTodayYMD, 1);
+      const rawSubStart = subscriptionStart || subscriptionStartDate || data.subscription_start || istTodayYMD;
+      const rawSubEnd = subscriptionEnd || subscriptionEndDate || data.subscription_end || istNextYearYMD;
+      const finalSubStart = formatDateForStorageDMY(rawSubStart) || formatDateForStorageDMY(istTodayYMD);
+      const finalSubEnd = formatDateForStorageDMY(rawSubEnd) || formatDateForStorageDMY(istNextYearYMD);
+      const computedSubStatus = computeSubscriptionStatusFromDates(finalSubStart, finalSubEnd);
+      const finalSubStatus = computedSubStatus === 'Inactive / Expired' ? 'Expired' : computedSubStatus;
 
       const userPayload: Record<string, any> = {
         id: newUserId,
@@ -1352,7 +1425,7 @@ async function startServer() {
         role: role || 'MEMBER',
         position: position || 'member',
         status: 'ACTIVE',
-        membership_status: 'ACTIVE',
+        membership_status: computedSubStatus === 'Inactive / Expired' ? 'SUSPENDED' : 'ACTIVE',
         account_status: 'ACTIVE',
         disabled: false,
         deleted: false,
@@ -1361,9 +1434,11 @@ async function startServer() {
         password: hashedPassword,
         subscription_start: finalSubStart,
         subscription_end: finalSubEnd,
+        subscriptionStart: finalSubStart,
+        subscriptionEnd: finalSubEnd,
         subscriptionStartDate: finalSubStart,
         subscriptionEndDate: finalSubEnd,
-        subscriptionStatus: 'Active',
+        subscriptionStatus: finalSubStatus,
         created_by: created_by || admin_id || callerId || null,
         admin_id: admin_id || created_by || callerId || null,
         created_at: new Date().toISOString(),
@@ -1397,7 +1472,7 @@ async function startServer() {
           position_name: position || 'member',
           subscription_start: finalSubStart,
           subscription_end: finalSubEnd,
-          membership_status: 'Active',
+          membership_status: finalSubStatus,
           account_status: 'Active',
           created_by: created_by || admin_id || callerId || null,
           updated_at: new Date().toISOString()

@@ -247,7 +247,8 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
         }
       }
 
-      const endDate = profile.subscriptionEndDate || profile.subscriptionEnd;
+      const { endDisplay } = getSubscriptionDates(profile);
+      const endDate = endDisplay || profile.subscriptionEndDate || profile.subscriptionEnd || (profile as any).subscription_end || null;
       try {
         await supabase.from('subscription_requests').insert({
           member_id: memberId,
@@ -835,27 +836,15 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
 
       {/* 5. Membership Subscription Status Card */}
       {(() => {
-        const { endDateStr } = getSubscriptionDates(profile);
-        let resolvedEndDate = endDateStr;
-        if (!resolvedEndDate) {
-          if (profile?.createdAt && !isNaN(new Date(profile.createdAt).getTime())) {
-            resolvedEndDate = new Date(new Date(profile.createdAt).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
-          } else {
-            resolvedEndDate = new Date(new Date().getTime() + 300 * 24 * 60 * 60 * 1000).toISOString();
-          }
-        }
-        const { daysRemaining, monthsRemaining } = calculateSubscriptionDetails(resolvedEndDate);
+        const { startDisplay, endDisplay, endDateStr } = getSubscriptionDates(profile);
+        const hasEndDate = Boolean(endDateStr);
+        const { daysRemaining, monthsRemaining } = hasEndDate
+          ? calculateSubscriptionDetails(endDateStr)
+          : { daysRemaining: 0, monthsRemaining: 0 };
         
         const subStatus = getSubscriptionStatus(profile);
-        const isEligibleForRenewal = daysRemaining <= 30 || subStatus === 'Inactive / Expired';
+        const isEligibleForRenewal = !hasEndDate || daysRemaining <= 30 || subStatus === 'Inactive / Expired';
         const isAlreadyRequested = profile?.renewalRequested || false;
-
-        const formatRenewBefore = (dateStr: string) => {
-          const d = parseSafeDate(dateStr);
-          if (!d) return dateStr;
-          const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-          return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
-        };
 
         return (
           <motion.div 
@@ -896,15 +885,20 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
                 <div className={cn("border rounded-xl px-4 py-3 text-left", theme === 'day' ? "bg-gray-50 border-gray-100" : "bg-white/5 border-white/5")}>
                   <span className="text-[10px] font-bold text-[#6B7280] block uppercase tracking-wider mb-0.5">Expires In:</span>
                   <div className={cn("text-[16px] font-extrabold", theme === 'day' ? "text-gray-900" : "text-white")}>
-                    {daysRemaining < 0 ? "0 Days" : `${daysRemaining} Days`}
-                    <span className="text-xs font-medium text-[#6B7280] ml-1.5">({monthsRemaining} Months)</span>
+                    {!hasEndDate ? "Not Set" : daysRemaining < 0 ? "0 Days" : `${daysRemaining} Days`}
+                    {hasEndDate && (
+                      <span className="text-xs font-medium text-[#6B7280] ml-1.5">({monthsRemaining} Months)</span>
+                    )}
                   </div>
                 </div>
                 
                 <div className={cn("border rounded-xl px-4 py-3 text-left", theme === 'day' ? "bg-gray-50 border-gray-100" : "bg-white/5 border-white/5")}>
                   <span className="text-[10px] font-bold text-[#6B7280] block uppercase tracking-wider mb-0.5">Renew Before:</span>
                   <div className={cn("text-[15px] font-extrabold", theme === 'day' ? "text-gray-900" : "text-white")}>
-                    {formatRenewBefore(resolvedEndDate)}
+                    {endDisplay || 'Not Set'}
+                  </div>
+                  <div className="text-[11px] font-medium text-[#6B7280] mt-0.5">
+                    Start: {startDisplay || 'Not Set'}
                   </div>
                 </div>
               </div>

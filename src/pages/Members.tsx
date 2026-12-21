@@ -53,20 +53,18 @@ import { cn } from '../lib/utils';
 import { notificationService } from '../services/notificationService';
 import { safeFetch } from '../utils/apiUtils';
 import { fetchWithTimeout, invalidateDirectoryCache } from '../utils/directoryCache';
-import { getSubscriptionDates, getTodayISTYMD, parseDateToYYYYMMDD } from '../utils/memberStatus';
+import {
+  addCalendarYearsYMD,
+  buildSyncedSubscriptionPayload,
+  formatDateForInputYMD,
+  formatDateForStorageDMY,
+  getSubscriptionDates,
+  getTodayISTYMD,
+} from '../utils/memberStatus';
 import { supabase } from '../lib/supabaseClient';
 import bcrypt from 'bcryptjs';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ReportExportPayload } from '../utils/reportExport';
-
-const formatDateForStorage = (dateStr: string) => {
-  if (!dateStr) return '';
-  const parts = dateStr.split('-');
-  if (parts.length === 3 && parts[0].length === 4) {
-    return `${parts[2]}-${parts[1]}-${parts[0]}`;
-  }
-  return dateStr;
-};
 
 export function Members() {
   const { profile } = useAuth();
@@ -197,8 +195,7 @@ export function Members() {
 
   const [newMemberData, setNewMemberData] = useState(() => {
     const startYmd = getTodayISTYMD();
-    const [y, m, d] = startYmd.split('-').map(Number);
-    const endYmd = new Date(Date.UTC(y + 1, m - 1, d)).toISOString().split('T')[0];
+    const endYmd = addCalendarYearsYMD(startYmd, 1);
     return {
       name: '',
       phone: '',
@@ -233,8 +230,7 @@ export function Members() {
   function handleOpenAddModal() {
     setError(null);
     const startYmd = getTodayISTYMD();
-    const [y, m, d] = startYmd.split('-').map(Number);
-    const endYmd = new Date(Date.UTC(y + 1, m - 1, d)).toISOString().split('T')[0];
+    const endYmd = addCalendarYearsYMD(startYmd, 1);
     setNewMemberData({
       name: '',
       phone: '',
@@ -284,15 +280,17 @@ export function Members() {
       return;
     }
 
-    if (!newMemberData.subscriptionStart || !newMemberData.subscriptionEnd) {
-      const msg = 'Subscription start and end dates are required';
+    const startInputYmd = formatDateForInputYMD(newMemberData.subscriptionStart);
+    const endInputYmd = formatDateForInputYMD(newMemberData.subscriptionEnd);
+    if (!startInputYmd || !endInputYmd) {
+      const msg = 'Valid subscription start and end dates are required';
       setError(msg);
       showError(msg);
       scrollToError();
       return;
     }
 
-    if (new Date(newMemberData.subscriptionEnd) <= new Date(newMemberData.subscriptionStart)) {
+    if (endInputYmd <= startInputYmd) {
       const msg = 'Subscription end date must be after start date';
       setError(msg);
       showError(msg);
@@ -435,10 +433,7 @@ export function Members() {
         created_by: adminId,
         callerId: adminId,
         createdAt: new Date().toISOString(),
-        subscriptionStart: formatDateForStorage(newMemberData.subscriptionStart),
-        subscriptionStartDate: formatDateForStorage(newMemberData.subscriptionStart),
-        subscriptionEnd: formatDateForStorage(newMemberData.subscriptionEnd),
-        subscriptionStatus: parseDateToYYYYMMDD(newMemberData.subscriptionEnd).ymd >= getTodayISTYMD() ? "Active" : "Expired",
+        ...buildSyncedSubscriptionPayload(newMemberData.subscriptionStart, newMemberData.subscriptionEnd),
         subscriptionType: "Annual",
         renewalRequested: false
       };
@@ -478,8 +473,7 @@ export function Members() {
       setTimeout(() => setSuccessMessage(null), 3000);
 
       const resetStart = getTodayISTYMD();
-      const [ry, rm, rd] = resetStart.split('-').map(Number);
-      const resetEnd = new Date(Date.UTC(ry + 1, rm - 1, rd)).toISOString().split('T')[0];
+      const resetEnd = addCalendarYearsYMD(resetStart, 1);
       setNewMemberData({
         name: '',
         phone: '',
@@ -574,9 +568,7 @@ export function Members() {
     setSelectedMember(member);
     const { startDateStr, endDateStr } = getSubscriptionDates(member);
     const todayStr = getTodayISTYMD();
-    const nextYear = new Date();
-    nextYear.setFullYear(nextYear.getFullYear() + 1);
-    const nextYearStr = getTodayISTYMD(nextYear);
+    const nextYearStr = addCalendarYearsYMD(todayStr, 1);
     setSubDates({
       subscriptionStart: startDateStr || todayStr,
       subscriptionEnd: endDateStr || nextYearStr
@@ -588,20 +580,27 @@ export function Members() {
     e.preventDefault();
     if (!selectedMember) return;
 
+    const startInputYmd = formatDateForInputYMD(subDates.subscriptionStart);
+    const endInputYmd = formatDateForInputYMD(subDates.subscriptionEnd);
+    if (!startInputYmd || !endInputYmd) {
+      const msg = 'Valid subscription start and end dates are required.';
+      setError(msg);
+      showError(msg);
+      return;
+    }
+    if (endInputYmd <= startInputYmd) {
+      const msg = 'Subscription end date must be after start date.';
+      setError(msg);
+      showError(msg);
+      return;
+    }
+
     setError(null);
     try {
       const targetUserId = selectedMember.uid || selectedMember.id;
-      const startDateFormatted = formatDateForStorage(subDates.subscriptionStart);
-      const endDateFormatted = formatDateForStorage(subDates.subscriptionEnd);
-      const isEndValid = parseDateToYYYYMMDD(subDates.subscriptionEnd).ymd >= getTodayISTYMD();
+      const syncedSub = buildSyncedSubscriptionPayload(startInputYmd, endInputYmd);
 
-      await databaseService.update('users', targetUserId, {
-        subscriptionStart: startDateFormatted,
-        subscriptionStartDate: startDateFormatted,
-        subscriptionEnd: endDateFormatted,
-        subscriptionEndDate: endDateFormatted,
-        subscriptionStatus: isEndValid ? 'Active' : 'Expired',
-      });
+      await databaseService.update('users', targetUserId, syncedSub);
 
       // Also save to member_subscriptions table
       const { error: subTableErr } = await subscriptionService.upsertSubscription({
@@ -610,9 +609,9 @@ export function Members() {
         chapter_id: selectedMember.chapter_id || (selectedMember as any).chapterId,
         chapter_name: selectedMember.chapter_name || (selectedMember as any).chapterName,
         position_name: selectedMember.position || selectedMember.role || 'Member',
-        subscription_start: startDateFormatted,
-        subscription_end: endDateFormatted,
-        membership_status: isEndValid ? 'Active' : 'Expired',
+        subscription_start: syncedSub.subscription_start,
+        subscription_end: syncedSub.subscription_end,
+        membership_status: syncedSub.subscriptionStatus,
         account_status: 'Active'
       });
 
@@ -905,7 +904,7 @@ export function Members() {
                         { header: 'Subscription End', key: 'subEnd' },
                       ],
                       rows: filteredMembers.map((m) => {
-                        const { startDateStr, endDateStr } = getSubscriptionDates(m);
+                        const { startDisplay, endDisplay } = getSubscriptionDates(m);
                         const chapId = String(m.chapter_id || (m as any).chapterId || '').trim();
                         const chapName = m.chapter_name || (m as any).chapterName || chapters.find((c) => c.id === chapId)?.chapter_name || '-';
                         return {
@@ -918,8 +917,8 @@ export function Members() {
                           position: m.position || m.role || 'Member',
                           city: m.city || '-',
                           status: m.membershipStatus || (m as any).status || 'ACTIVE',
-                          subStart: startDateStr || '-',
-                          subEnd: endDateStr || '-',
+                          subStart: startDisplay || '-',
+                          subEnd: endDisplay || '-',
                         };
                       }),
                     },

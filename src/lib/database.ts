@@ -1,6 +1,7 @@
 import { supabase } from './supabaseClient';
 import { getCleanFullName } from '../utils/authUtils';
 import { withTimeout, fetchWithTimeout, invalidateDirectoryCache } from '../utils/directoryCache';
+import { formatDateForStorageDMY, getSubscriptionDates } from '../utils/memberStatus';
 
 export interface QueryConstraint {
   type: string;
@@ -96,6 +97,10 @@ export function keysToSnake(obj: any): any {
   return obj;
 }
 
+function isEmptyMappedValue(v: any): boolean {
+  return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');
+}
+
 export function keysToCamel(obj: any): any {
   if (obj === null || obj === undefined || typeof obj !== 'object') return obj;
   if (Array.isArray(obj)) {
@@ -112,7 +117,11 @@ export function keysToCamel(obj: any): any {
     if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
     const camelKey = snakeToCamel(k);
     const val = keysToCamel(obj[k]);
-    n[camelKey] = val;
+    // Do not let a null/empty sibling column (e.g. subscription_start: null)
+    // overwrite an already populated alias (e.g. subscriptionStart: "23-08-2026").
+    if (!(camelKey in n) || !isEmptyMappedValue(val) || isEmptyMappedValue(n[camelKey])) {
+      n[camelKey] = val;
+    }
     if (k !== camelKey) {
       n[k] = val;
     }
@@ -452,11 +461,23 @@ export async function getDocs(queryRef: any) {
           merged[k] = v;
         }
       });
-      return {
+      const hydrated: any = {
         ...merged,
         name: getCleanFullName(merged.name || r.name),
         photoURL: photo
       };
+      const subDates = getSubscriptionDates(hydrated);
+      if (subDates.startDisplay) {
+        hydrated.subscriptionStart = subDates.startDisplay;
+        hydrated.subscriptionStartDate = subDates.startDisplay;
+        hydrated.subscription_start = subDates.startDisplay;
+      }
+      if (subDates.endDisplay) {
+        hydrated.subscriptionEnd = subDates.endDisplay;
+        hydrated.subscriptionEndDate = subDates.endDisplay;
+        hydrated.subscription_end = subDates.endDisplay;
+      }
+      return hydrated;
     });
   }
 
@@ -689,6 +710,35 @@ function prepareUserPayload(partialData: any, existingPhoto: string = '') {
     cleanData.category = preservedCategory;
   }
 
+  // Normalize & sync subscription start/end columns in canonical DD-MM-YYYY across all users columns
+  const rawSubStart =
+    cleanData.subscriptionStartDate ??
+    cleanData.subscriptionStart ??
+    cleanData.subscription_start ??
+    cleanData.subscription_start_date;
+  const rawSubEnd =
+    cleanData.subscriptionEndDate ??
+    cleanData.subscriptionEnd ??
+    cleanData.subscription_end ??
+    cleanData.subscription_end_date;
+
+  delete cleanData.subscription_start_date;
+  delete cleanData.subscription_end_date;
+
+  if (rawSubStart !== undefined && rawSubStart !== null && String(rawSubStart).trim() !== '') {
+    const normalizedStart = formatDateForStorageDMY(rawSubStart) || String(rawSubStart).trim();
+    cleanData.subscription_start = normalizedStart;
+    cleanData.subscriptionStart = normalizedStart;
+    cleanData.subscriptionStartDate = normalizedStart;
+  }
+
+  if (rawSubEnd !== undefined && rawSubEnd !== null && String(rawSubEnd).trim() !== '') {
+    const normalizedEnd = formatDateForStorageDMY(rawSubEnd) || String(rawSubEnd).trim();
+    cleanData.subscription_end = normalizedEnd;
+    cleanData.subscriptionEnd = normalizedEnd;
+    cleanData.subscriptionEndDate = normalizedEnd;
+  }
+
   if (Object.keys(extraToSave).length > 0 || photo) {
     cleanData.profile_photo = `${photo || ''}|||${JSON.stringify(extraToSave)}`;
   }
@@ -739,6 +789,17 @@ export async function getDoc(docRef: any) {
     camelData.name = getCleanFullName(camelData.name || camelExtra.name);
     if (camelData.displayName) {
       camelData.displayName = getCleanFullName(camelData.displayName);
+    }
+    const subDates = getSubscriptionDates(camelData);
+    if (subDates.startDisplay) {
+      camelData.subscriptionStart = subDates.startDisplay;
+      camelData.subscriptionStartDate = subDates.startDisplay;
+      camelData.subscription_start = subDates.startDisplay;
+    }
+    if (subDates.endDisplay) {
+      camelData.subscriptionEnd = subDates.endDisplay;
+      camelData.subscriptionEndDate = subDates.endDisplay;
+      camelData.subscription_end = subDates.endDisplay;
     }
   }
   
@@ -984,6 +1045,24 @@ export async function addDoc(collectionRef: any, data: any) {
         throw new Error("This mobile number is already registered to a member.");
       }
       throw new Error(userError.message || 'Database insert failed');
+    }
+    if (userResult?.id && (preparedSnake.subscription_start || preparedSnake.subscription_end)) {
+      try {
+        await supabase.from('member_subscriptions').upsert({
+          user_id: userResult.id,
+          member_name: userResult.name || preparedSnake.name || null,
+          chapter_id: userResult.chapter_id || preparedSnake.chapter_id || null,
+          chapter_name: userResult.chapter_name || preparedSnake.chapter_name || null,
+          position_name: userResult.position || preparedSnake.position || 'member',
+          subscription_start: preparedSnake.subscription_start || null,
+          subscription_end: preparedSnake.subscription_end || null,
+          membership_status: preparedSnake.subscriptionStatus || 'Active',
+          account_status: 'Active',
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id' });
+      } catch (subErr) {
+        console.warn("Fallback member_subscriptions upsert warning:", subErr);
+      }
     }
     invalidateDocsCache(collectionPath);
     return { id: userResult?.id || Math.random().toString(36).substring(2, 15) };
@@ -1301,6 +1380,34 @@ export async function updateDoc(docRef: any, partialData: any) {
       if (userUpdateError) {
         console.error("updateDoc error:", userUpdateError);
         throw new Error(userUpdateError.message || 'Database update failed');
+      }
+      if (preparedSnake.subscription_start || preparedSnake.subscription_end) {
+        try {
+          const { data: existingSub } = await supabase
+            .from('member_subscriptions')
+            .select('subscription_start, subscription_end, member_name, chapter_id, chapter_name, position_name')
+            .eq('user_id', id)
+            .maybeSingle();
+          const { data: userRow } = await supabase
+            .from('users')
+            .select('name, chapter_id, chapter_name, position, subscription_start, subscription_end, subscriptionStatus')
+            .eq('id', id)
+            .maybeSingle();
+          await supabase.from('member_subscriptions').upsert({
+            user_id: id,
+            member_name: userRow?.name || existingSub?.member_name || null,
+            chapter_id: userRow?.chapter_id || existingSub?.chapter_id || null,
+            chapter_name: userRow?.chapter_name || existingSub?.chapter_name || null,
+            position_name: userRow?.position || existingSub?.position_name || 'member',
+            subscription_start: preparedSnake.subscription_start || userRow?.subscription_start || existingSub?.subscription_start || null,
+            subscription_end: preparedSnake.subscription_end || userRow?.subscription_end || existingSub?.subscription_end || null,
+            membership_status: preparedSnake.subscriptionStatus || userRow?.subscriptionStatus || 'Active',
+            account_status: 'Active',
+            updated_at: new Date().toISOString()
+          }, { onConflict: 'user_id' });
+        } catch (subErr) {
+          console.warn("Direct fallback member_subscriptions upsert warning:", subErr);
+        }
       }
     }
     invalidateDocsCache('users');

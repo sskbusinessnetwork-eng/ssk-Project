@@ -40,8 +40,15 @@ import { isValid } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
 import { MemberTestimonials } from '../components/MemberTestimonials';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
-import { getTodayISTYMD, parseDateToYYYYMMDD } from '../utils/memberStatus';
+import {
+  buildSyncedSubscriptionPayload,
+  formatDateDDMMYYYY,
+  formatDateForInputYMD,
+  getSubscriptionDates,
+  getSubscriptionStatus,
+} from '../utils/memberStatus';
 import { invalidateDocsCache } from '../lib/database';
+import { subscriptionService } from '../services/subscriptionService';
 
 export function Profile() {
   const { profile: currentUserProfile, refreshProfile } = useAuth();
@@ -59,6 +66,7 @@ export function Profile() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isUpdatingSubscription, setIsUpdatingSubscription] = useState(false);
+  const [newSubscriptionStart, setNewSubscriptionStart] = useState<string>('');
   const [newSubscriptionEnd, setNewSubscriptionEnd] = useState<string>('');
   const [resolvedChapterName, setResolvedChapterName] = useState<string>('');
   
@@ -107,6 +115,9 @@ export function Profile() {
           const fetchedProfile = await databaseService.get<UserProfile>('users', targetUserId);
           if (fetchedProfile) {
             setTargetProfile(fetchedProfile);
+            const subDates = getSubscriptionDates(fetchedProfile);
+            setNewSubscriptionStart(subDates.startDateStr || '');
+            setNewSubscriptionEnd(subDates.endDateStr || '');
             chapterId = fetchedProfile.chapter_id || fetchedProfile.adminId || '';
             const targetAdminId = fetchedProfile.chapter_id || fetchedProfile.adminId;
             if (fetchedProfile.role === 'MEMBER' && targetAdminId) {
@@ -457,39 +468,70 @@ export function Profile() {
 
   const handleUpdateSubscription = async () => {
     if (!targetProfile || !newSubscriptionEnd) return;
+
+    const currentDates = getSubscriptionDates(targetProfile);
+    const startYmd = formatDateForInputYMD(newSubscriptionStart) || currentDates.startDateStr;
+    const endYmd = formatDateForInputYMD(newSubscriptionEnd);
+    if (!endYmd) {
+      showError("Please select a valid Subscription End Date.");
+      return;
+    }
+    if (startYmd && endYmd <= startYmd) {
+      showError("Subscription End Date must be after Start Date.");
+      return;
+    }
     
     try {
       setIsUpdatingSubscription(true);
       const targetId = targetProfile.uid || targetProfile.id;
-      const parsedEnd = parseDateToYYYYMMDD(newSubscriptionEnd);
-      const isEndValid = parsedEnd.ymd ? parsedEnd.ymd >= getTodayISTYMD() : false;
-      const endToSave = parsedEnd.date ? newSubscriptionEnd : targetProfile.subscriptionEnd;
-      const nextStatus = parsedEnd.ymd ? (isEndValid ? 'ACTIVE' : 'EXPIRED') : targetProfile.membershipStatus;
+      const syncedSub = buildSyncedSubscriptionPayload(startYmd || endYmd, endYmd);
+      const updateFields: Record<string, any> = {
+        subscription_end: syncedSub.subscription_end,
+        subscriptionEnd: syncedSub.subscriptionEnd,
+        subscriptionEndDate: syncedSub.subscriptionEndDate,
+        subscriptionStatus: syncedSub.subscriptionStatus,
+        membershipStatus: syncedSub.membershipStatus,
+        renewedAt: new Date().toISOString(),
+        renewedBy: currentUserProfile?.uid || currentUserProfile?.id || null,
+        renewalRequested: false,
+      };
+      if (startYmd) {
+        updateFields.subscription_start = syncedSub.subscription_start;
+        updateFields.subscriptionStart = syncedSub.subscriptionStart;
+        updateFields.subscriptionStartDate = syncedSub.subscriptionStartDate;
+      }
 
-      await databaseService.update('users', targetId, {
-        subscriptionEnd: endToSave,
-        subscriptionEndDate: endToSave,
-        membershipStatus: nextStatus,
-        subscriptionStatus: isEndValid ? 'Active' : 'Expired'
+      await databaseService.update('users', targetId, updateFields);
+      await subscriptionService.upsertSubscription({
+        user_id: targetId,
+        member_name: targetProfile.name || '',
+        chapter_id: targetProfile.chapter_id || (targetProfile as any).chapterId || null,
+        chapter_name: targetProfile.chapter_name || targetProfile.chapterName || null,
+        position_name: targetProfile.position || targetProfile.role || 'Member',
+        subscription_start: startYmd ? syncedSub.subscription_start : (currentDates.startDisplay || null),
+        subscription_end: syncedSub.subscription_end,
+        membership_status: syncedSub.subscriptionStatus,
+        account_status: 'Active',
+        created_by: currentUserProfile?.uid || currentUserProfile?.id || null,
       });
       invalidateDocsCache('users');
+      window.dispatchEvent(new Event('members-refresh'));
+      window.dispatchEvent(new Event('dashboard-refresh'));
       
       // Notify the member
       await notificationService.createNotification(
         targetId,
         'MEMBER',
         'UPGRADE',
-        "Your subscription has been successfully upgraded by the Chapter Admin"
+        `Your subscription has been updated (valid until ${syncedSub.subscriptionEnd}).`
       );
       
       setTargetProfile(prev => prev ? {
         ...prev,
-        subscriptionEnd: endToSave,
-        membershipStatus: nextStatus
+        ...updateFields
       } : null);
       
       triggerSuccessToast("Subscription updated successfully.");
-      setNewSubscriptionEnd('');
     } catch (error) {
       console.error("Error updating subscription:", error);
       showError("Failed to update subscription.");
@@ -902,38 +944,55 @@ export function Profile() {
             <div className="space-y-3">
               <h3 className="text-xs font-bold text-neutral-400 uppercase tracking-widest ml-1">Subscription Management</h3>
               <div className="bg-[#111827] rounded-[20px] border border-white/5 overflow-hidden p-4 space-y-4">
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Current Start Date</p>
-                    <p className="text-sm font-bold text-white">
-                      {targetProfile.subscriptionStart ? format(targetProfile.subscriptionStart, 'dd MMM yyyy') : 'Not set'}
-                    </p>
+                {(() => {
+                  const subDates = getSubscriptionDates(targetProfile);
+                  return (
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Current Start Date</p>
+                        <p className="text-sm font-bold text-white">
+                          {subDates.startDisplay || 'Not set'}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Current End Date</p>
+                        <p className="text-sm font-bold text-white">
+                          {subDates.endDisplay || 'Not set'}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
+                <div className="space-y-3 pt-2 border-t border-white/5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider ml-1">Start Date</label>
+                      <input
+                        type="date"
+                        value={newSubscriptionStart}
+                        onChange={(e) => setNewSubscriptionStart(e.target.value)}
+                        className="w-full h-11 px-4 bg-[#151C2E] border border-white/5 rounded-[12px] text-white focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none transition-all font-bold text-sm"
+                        style={{ colorScheme: 'dark' }}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider ml-1">End Date</label>
+                      <input
+                        type="date"
+                        value={newSubscriptionEnd}
+                        onChange={(e) => setNewSubscriptionEnd(e.target.value)}
+                        className="w-full h-11 px-4 bg-[#151C2E] border border-white/5 rounded-[12px] text-white focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none transition-all font-bold text-sm"
+                        style={{ colorScheme: 'dark' }}
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Current End Date</p>
-                    <p className="text-sm font-bold text-white">
-                      {targetProfile.subscriptionEnd ? format(targetProfile.subscriptionEnd, 'dd MMM yyyy') : 'Not set'}
-                    </p>
-                  </div>
-                </div>
-                <div className="space-y-1 pt-2 border-t border-white/5">
-                  <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider ml-1">Update End Date</label>
-                  <div className="flex gap-2">
-                    <input
-                      type="date"
-                      value={newSubscriptionEnd}
-                      onChange={(e) => setNewSubscriptionEnd(e.target.value)}
-                      className="flex-1 h-11 px-4 bg-[#151C2E] border border-white/5 rounded-[12px] text-white focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none transition-all font-bold text-sm"
-                      style={{ colorScheme: 'dark' }}
-                    />
-                    <button
-                      onClick={handleUpdateSubscription}
-                      disabled={!newSubscriptionEnd || isUpdatingSubscription}
-                      className="h-11 px-6 bg-primary text-white rounded-[12px] font-bold uppercase tracking-widest shadow-[0_2px_10px_rgba(0,0,0,0.02)] active:scale-95 transition-all disabled:opacity-50"
-                    >
-                      {isUpdatingSubscription ? 'Updating...' : 'Update'}
-                    </button>
-                  </div>
+                  <button
+                    onClick={handleUpdateSubscription}
+                    disabled={!newSubscriptionEnd || isUpdatingSubscription}
+                    className="w-full h-11 px-6 bg-primary text-white rounded-[12px] font-bold uppercase tracking-widest shadow-[0_2px_10px_rgba(0,0,0,0.02)] active:scale-95 transition-all disabled:opacity-50"
+                  >
+                    {isUpdatingSubscription ? 'Updating...' : 'Update Subscription'}
+                  </button>
                 </div>
               </div>
             </div>
@@ -1268,7 +1327,7 @@ export function Profile() {
                 <input
                   readOnly
                   type="text"
-                  value={currentUserProfile?.membershipStatus || 'PENDING'}
+                  value={getSubscriptionStatus(currentUserProfile)}
                   className="w-full h-11 px-4 bg-[#151C2E]/60 border border-white/5 rounded-[12px] text-neutral-400 outline-none font-bold text-sm cursor-not-allowed"
                 />
               </div>
@@ -1277,11 +1336,37 @@ export function Profile() {
                 <input
                   readOnly
                   type="text"
-                  value={currentUserProfile?.createdAt ? format(new Date(currentUserProfile.createdAt), 'dd MMM yyyy') : 'N/A'}
+                  value={formatDateDDMMYYYY(currentUserProfile?.createdAt || (currentUserProfile as any)?.created_at, 'N/A')}
                   className="w-full h-11 px-4 bg-[#151C2E]/60 border border-white/5 rounded-[12px] text-neutral-400 outline-none font-bold text-sm cursor-not-allowed"
                 />
               </div>
             </div>
+
+            {currentUserProfile?.role !== 'MASTER_ADMIN' && (() => {
+              const mySubDates = getSubscriptionDates(currentUserProfile);
+              return (
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider ml-1">Subscription Start Date</label>
+                    <input
+                      readOnly
+                      type="text"
+                      value={mySubDates.startDisplay || 'Not set'}
+                      className="w-full h-11 px-4 bg-[#151C2E]/60 border border-white/5 rounded-[12px] text-neutral-300 outline-none font-bold text-sm cursor-not-allowed"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider ml-1">Subscription End Date</label>
+                    <input
+                      readOnly
+                      type="text"
+                      value={mySubDates.endDisplay || 'Not set'}
+                      className="w-full h-11 px-4 bg-[#151C2E]/60 border border-white/5 rounded-[12px] text-neutral-300 outline-none font-bold text-sm cursor-not-allowed"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <button

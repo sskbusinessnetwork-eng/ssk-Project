@@ -2,7 +2,13 @@ import { databaseService } from './databaseService';
 import type { UserRole, Notification } from '../types';
 import { where, doc, updateDoc, deleteDoc, db } from '../lib/database';
 import { supabase } from '../lib/supabaseClient';
-import { parseDateToYYYYMMDD, getTodayISTYMD, diffDaysBetweenYMD } from '../utils/memberStatus';
+import {
+  diffDaysBetweenYMD,
+  formatDateDDMMYYYY,
+  getSubscriptionDates,
+  getTodayISTYMD,
+  parseDateToYYYYMMDD,
+} from '../utils/memberStatus';
 import { getISTDateString } from '../utils/growthScore';
 import { getMeetingTimestampInIST } from '../utils/recurringMeetingUtils';
 import { SSK_OFFICIAL_LOGO } from '../constants/brand';
@@ -41,17 +47,6 @@ export interface TaskChecklistItem {
   link: string;
   statusText?: string;
   urgent?: boolean;
-}
-
-function getSubscriptionDates(user: any): { startDate: Date | null; endDate: Date | null; endDateStr: string } {
-  if (!user) return { startDate: null, endDate: null, endDateStr: '' };
-  const startVal = user.subscriptionEnd !== undefined && user.subscriptionStart !== undefined ? user.subscriptionStart : (user.subscription_start || user.subscription_start_date || user.subscriptionStartDate || user.subscriptionStart);
-  const endVal = user.subscriptionEnd !== undefined ? user.subscriptionEnd : (user.subscription_end || user.subscription_end_date || user.subscriptionEndDate || user.subscriptionEnd);
-  
-  const startParsed = parseDateToYYYYMMDD(startVal);
-  const endParsed = parseDateToYYYYMMDD(endVal);
-  
-  return { startDate: startParsed.date, endDate: endParsed.date, endDateStr: endParsed.ymd };
 }
 
 export interface PushCapability {
@@ -894,7 +889,7 @@ export const notificationService = {
       }
 
       // 6. Subscription Renewal Check
-      const { endDateStr } = getSubscriptionDates(userProfile);
+      const { endDateStr, endDisplay } = getSubscriptionDates(userProfile);
       const diffDays = endDateStr ? diffDaysBetweenYMD(todayStr, endDateStr) : null;
       if (diffDays !== null && diffDays <= 30) {
         items.push({
@@ -902,7 +897,7 @@ export const notificationService = {
           title: diffDays < 0 ? `Subscription Expired!` : diffDays === 0 ? `Subscription Expires Today!` : `Subscription Renewal (${diffDays} days left)`,
           type: 'subscription',
           link: '/subscriptions',
-          statusText: diffDays < 0 ? 'Your subscription has expired. Please renew now.' : `Expiring on ${endDateStr}`,
+          statusText: diffDays < 0 ? 'Your subscription has expired. Please renew now.' : `Expiring on ${endDisplay || formatDateDDMMYYYY(endDateStr)}`,
           urgent: diffDays <= 7
         });
       }

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
-import { ChevronLeft, Activity, Trophy, Users, UserCheck, Building2, Filter, FileText, Download, FileSpreadsheet, FileIcon, MessageCircle } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Activity, Trophy, Users, UserCheck, Building2, Filter, FileText, Download, FileSpreadsheet, FileIcon, MessageCircle } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { supabase } from '../lib/supabaseClient';
 import StatGrid from '../components/StatGrid';
@@ -15,7 +15,12 @@ import {
   resolveSlipAmount,
   buildBusinessTransactions,
 } from '../utils/referralAnalytics';
-import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
+import { ChapterReportDrilldownModal } from '../components/modals/ChapterReportDrilldownModal';
+import {
+  buildChapterReportDrilldownDataset,
+  ChapterDrilldownCategoryKey,
+  mapCardLabelToDrilldownKey,
+} from '../utils/chapterReportDrilldown';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { isNormalReferral } from '../types';
 import { getDirectorySnapshot, withTimeout } from '../utils/directoryCache';
@@ -43,6 +48,7 @@ export function MyReport() {
   
   const [loading, setLoading] = useState(true);
   const [allUsersList, setAllUsersList] = useState<any[]>([]);
+  const [chaptersList, setChaptersList] = useState<any[]>([]);
   const [allReferrals, setAllReferrals] = useState<any[]>([]);
   const [allSlips, setAllSlips] = useState<any[]>([]);
   const [oneToOnes, setOneToOnes] = useState<any[]>([]);
@@ -62,8 +68,7 @@ export function MyReport() {
   const [reportEndDate, setReportEndDate] = useState<string>('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [reportData, setReportData] = useState<any>(null);
-  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
-  const [businessDetailsDirection, setBusinessDetailsDirection] = useState<'all' | 'given' | 'received'>('all');
+  const [drilldownCategory, setDrilldownCategory] = useState<ChapterDrilldownCategoryKey | null>(null);
 
 
 
@@ -87,6 +92,7 @@ export function MyReport() {
 
         if (isMounted) {
           setAllUsersList(snapshot.users || []);
+          setChaptersList(snapshot.chapters || []);
           setAllReferrals(deduplicateReferrals(refsRes.data || []));
           const mappedSlips = (slipsRes.data || []).map((s: any) => {
             const from = String(s.from_user_id || s.fromUserId || s.submitted_by || '');
@@ -939,22 +945,36 @@ export function MyReport() {
         </div>
 
         <div className="relative z-10 grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div className="bg-[#0B1220]/80 border border-white/5 rounded-2xl p-4 flex flex-col justify-center">
-            <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider flex items-center gap-1.5 mb-1">
-              <Users size={12} className="text-indigo-400" />
-              Active Members
-            </span>
+          <button
+            type="button"
+            onClick={() => setDrilldownCategory('active_members')}
+            className="bg-[#0B1220]/80 hover:bg-[#0B1220] border border-white/5 hover:border-indigo-400/40 rounded-2xl p-4 flex flex-col justify-center text-left transition-all cursor-pointer group active:scale-[0.99]"
+          >
+            <div className="flex items-center justify-between w-full mb-1">
+              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider flex items-center gap-1.5">
+                <Users size={12} className="text-indigo-400" />
+                Active Members
+              </span>
+              <ChevronRight size={14} className="text-neutral-500 group-hover:text-indigo-400 group-hover:translate-x-0.5 transition-all" />
+            </div>
             <div className="text-2xl font-black text-white">{activePartnersCount}</div>
-            <span className="text-[10px] text-[#9CA3AF] font-semibold mt-0.5">out of {totalMembersCount} total</span>
-          </div>
-          <div className="bg-[#0B1220]/80 border border-white/5 rounded-2xl p-4 flex flex-col justify-center">
-            <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider flex items-center gap-1.5 mb-1">
-              <Users size={12} className="text-red-400" />
-              Inactive Members
-            </span>
+            <span className="text-[10px] text-[#9CA3AF] font-semibold mt-0.5">out of {totalMembersCount} total • Click to view</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrilldownCategory('inactive_members')}
+            className="bg-[#0B1220]/80 hover:bg-[#0B1220] border border-white/5 hover:border-red-400/40 rounded-2xl p-4 flex flex-col justify-center text-left transition-all cursor-pointer group active:scale-[0.99]"
+          >
+            <div className="flex items-center justify-between w-full mb-1">
+              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider flex items-center gap-1.5">
+                <Users size={12} className="text-red-400" />
+                Inactive Members
+              </span>
+              <ChevronRight size={14} className="text-neutral-500 group-hover:text-red-400 group-hover:translate-x-0.5 transition-all" />
+            </div>
             <div className="text-2xl font-black text-white">{inactiveMembersCount}</div>
-            <span className="text-[10px] text-[#9CA3AF] font-semibold mt-0.5">out of {totalMembersCount} total</span>
-          </div>
+            <span className="text-[10px] text-[#9CA3AF] font-semibold mt-0.5">out of {totalMembersCount} total • Click to view</span>
+          </button>
         </div>
       </motion.div>
 
@@ -990,10 +1010,9 @@ export function MyReport() {
           testimonialsGivenCount={testimonialsGivenCount}
           testimonialsReceivedCount={testimonialsReceivedCount}
           onCardClick={(label) => {
-            const norm = label.toLowerCase();
-            if (norm.includes('business') && !norm.includes('thank')) {
-              setBusinessDetailsDirection('all');
-              setIsBusinessDetailsOpen(true);
+            const key = mapCardLabelToDrilldownKey(label);
+            if (key) {
+              setDrilldownCategory(key);
             }
           }}
         />
@@ -1155,19 +1174,32 @@ export function MyReport() {
         </div>
       </Modal>
 
-      <BusinessValueDetailsModal
-        isOpen={isBusinessDetailsOpen}
-        onClose={() => setIsBusinessDetailsOpen(false)}
-        title={`${formattedChapterCardName} — Business Value Details`}
-        transactions={buildBusinessTransactions({
-          slips: chapterSlips,
-          referrals: allReferrals,
-          users: allUsersList,
-          viewerProfile: profile,
-          scopedChapterId: userChapterId ? String(userChapterId) : undefined,
-        })}
-        initialDirection={businessDetailsDirection}
-        showDirectionFilter={false}
+      <ChapterReportDrilldownModal
+        isOpen={Boolean(drilldownCategory)}
+        onClose={() => setDrilldownCategory(null)}
+        dataset={
+          drilldownCategory
+            ? buildChapterReportDrilldownDataset({
+                category: drilldownCategory,
+                userChapterId,
+                chapterNameFallback: formattedChapterCardName,
+                allUsersList,
+                chapters: chaptersList,
+                allReferrals,
+                allSlips,
+                oneToOnes,
+                meetings,
+                guestInvitations,
+                activeDateRange,
+              })
+            : null
+        }
+        onSelectCategory={setDrilldownCategory}
+        activeDateLabel={
+          activeDateRange && filterStartDate && filterEndDate
+            ? `${filterStartDate} to ${filterEndDate}`
+            : 'All Time'
+        }
       />
 
     </div>

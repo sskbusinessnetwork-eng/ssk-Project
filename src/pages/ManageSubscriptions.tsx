@@ -5,24 +5,25 @@ import { where, invalidateDocsCache } from '../lib/database';
 import { supabase } from '../lib/supabaseClient';
 import { Search, Filter, Shield, Calendar, CreditCard, ChevronDown, Check, X, Building, AlertTriangle, PhoneCall } from 'lucide-react';
 import { UserProfile, Chapter } from '../types';
-import { addYears, isValid } from 'date-fns';
-import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
+import { parseSafeDate } from '../utils/dateUtils';
 import { Modal } from '../components/Modal';
 import { notificationService } from '../services/notificationService';
-import { isMemberActive, getSubscriptionStatus, getSubscriptionDates, getTodayISTYMD, diffDaysBetweenYMD } from '../utils/memberStatus';
+import {
+  addCalendarYearsYMD,
+  computeSubscriptionStatusFromDates,
+  diffDaysBetweenYMD,
+  formatDateDDMMYYYY,
+  formatDateForInputYMD,
+  formatDateForStorageDMY,
+  getSubscriptionDates,
+  getSubscriptionStatus,
+  getTodayISTYMD,
+  isMemberActive,
+} from '../utils/memberStatus';
 import { subscriptionService } from '../services/subscriptionService';
 import { showError, showSuccess, scrollToError } from '../services/toastService';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ReportExportPayload } from '../utils/reportExport';
-
-const formatDateForStorage = (dateStr: string) => {
-  if (!dateStr) return '';
-  const parts = dateStr.split('-');
-  if (parts.length === 3 && parts[0].length === 4) {
-    return `${parts[2]}-${parts[1]}-${parts[0]}`;
-  }
-  return dateStr;
-};
 
 export function ManageSubscriptions() {
   const { profile } = useAuth();
@@ -209,12 +210,16 @@ export function ManageSubscriptions() {
 
   const openEditModal = (user: UserProfile) => {
     setSelectedUser(user);
-    const { startDate, endDate } = getSubscriptionDates(user);
+    const { startDateStr, endDateStr } = getSubscriptionDates(user);
+    const todayYMD = getTodayISTYMD();
+    const initialStart = startDateStr || todayYMD;
+    const initialEnd = endDateStr || addCalendarYearsYMD(initialStart, 1);
+    const computedStatus = computeSubscriptionStatusFromDates(initialStart, initialEnd);
     setEditForm({
-      subscriptionStart: startDate ? format(startDate, 'yyyy-MM-dd') : format(new Date(), 'yyyy-MM-dd'),
-      subscriptionEnd: endDate ? format(endDate, 'yyyy-MM-dd') : format(addYears(new Date(), 1), 'yyyy-MM-dd'),
-      subscriptionStatus: user.subscriptionStatus || 'Active',
-      membershipStatus: user.membershipStatus || 'ACTIVE'
+      subscriptionStart: initialStart,
+      subscriptionEnd: initialEnd,
+      subscriptionStatus: user.subscriptionStatus || (computedStatus === 'Inactive / Expired' ? 'Expired' : 'Active'),
+      membershipStatus: user.membershipStatus || (computedStatus === 'Inactive / Expired' ? 'SUSPENDED' : 'ACTIVE')
     });
     setError('');
     setEditModalOpen(true);
@@ -222,18 +227,35 @@ export function ManageSubscriptions() {
 
   const handleSave = async () => {
     if (!selectedUser) return;
+
+    const startYmd = formatDateForInputYMD(editForm.subscriptionStart);
+    const endYmd = formatDateForInputYMD(editForm.subscriptionEnd);
+    if (!startYmd || !endYmd) {
+      const msg = 'Valid subscription start and end dates are required.';
+      setError(msg);
+      showError(msg);
+      return;
+    }
+    if (endYmd <= startYmd) {
+      const msg = 'Subscription end date must be after start date.';
+      setError(msg);
+      showError(msg);
+      return;
+    }
     
     setSaving(true);
     setError('');
     
     try {
-      const startDateFormatted = formatDateForStorage(editForm.subscriptionStart);
-      const endDateFormatted = formatDateForStorage(editForm.subscriptionEnd);
+      const startDateFormatted = formatDateForStorageDMY(startYmd);
+      const endDateFormatted = formatDateForStorageDMY(endYmd);
       
       const userId = selectedUser.uid || selectedUser.id;
-      const { error: subSaveError } = await supabase.from('users').update({
+      await databaseService.update('users', userId, {
+        subscription_start: startDateFormatted,
         subscriptionStart: startDateFormatted,
         subscriptionStartDate: startDateFormatted,
+        subscription_end: endDateFormatted,
         subscriptionEnd: endDateFormatted,
         subscriptionEndDate: endDateFormatted,
         subscriptionStatus: editForm.subscriptionStatus,
@@ -241,12 +263,7 @@ export function ManageSubscriptions() {
         renewedAt: new Date().toISOString(),
         renewedBy: profile?.uid,
         renewalRequested: false
-      }).eq('id', userId);
-
-      if (subSaveError) {
-        console.error("Failed to save subscription dates to Supabase users table:", subSaveError);
-        throw new Error("Failed to save subscription details. Please try again.");
-      }
+      });
 
       // Upsert to member_subscriptions table
       const userChapterId = selectedUser.chapter_id || (selectedUser as any).chapterId || null;
@@ -271,18 +288,6 @@ export function ManageSubscriptions() {
         throw new Error("Failed to save subscription details. Please try again.");
       }
 
-      await databaseService.update('users', userId, {
-        subscriptionStart: startDateFormatted,
-        subscriptionStartDate: startDateFormatted,
-        subscriptionEnd: endDateFormatted,
-        subscriptionEndDate: endDateFormatted,
-        subscriptionStatus: editForm.subscriptionStatus,
-        membershipStatus: editForm.membershipStatus,
-        renewedAt: new Date().toISOString(),
-        renewedBy: profile?.uid,
-        renewalRequested: false
-      });
-
       try {
         const isApproved = editForm.subscriptionStatus === 'Active';
         await notificationService.sendNotification({
@@ -291,7 +296,7 @@ export function ManageSubscriptions() {
           type: 'SUBSCRIPTION',
           title: isApproved ? 'Subscription Approved' : 'Subscription Status Updated',
           message: isApproved 
-            ? `Your membership subscription has been approved and extended until ${editForm.subscriptionEnd}.`
+            ? `Your membership subscription has been approved and extended until ${endDateFormatted}.`
             : `Your membership subscription status was updated to ${editForm.subscriptionStatus}.`,
           link: '/subscriptions'
         });
@@ -369,7 +374,7 @@ export function ManageSubscriptions() {
                     { header: 'Last Renewal', key: 'lastRenewal' },
                   ],
                   rows: filteredUsers.map((user) => {
-                    const { startDate, endDate, endDateStr } = getSubscriptionDates(user);
+                    const { startDisplay, endDisplay, endDateStr } = getSubscriptionDates(user);
                     const daysLeft = endDateStr ? diffDaysBetweenYMD(todayYMD, endDateStr) : null;
                     const subStatus = getSubscriptionStatus(user);
                     const statusLabel =
@@ -388,8 +393,8 @@ export function ManageSubscriptions() {
                       phone: user.phone || '-',
                       chapter: user.chapterName || chap?.chapter_name || 'N/A',
                       position: user.position?.replace('_', ' ') || user.role || 'Member',
-                      startDate: startDate ? format(startDate, 'MMM d, yyyy') : 'N/A',
-                      endDate: endDate ? format(endDate, 'MMM d, yyyy') : 'N/A',
+                      startDate: startDisplay || 'N/A',
+                      endDate: endDisplay || 'N/A',
                       daysLeft:
                         endDateStr && daysLeft !== null
                           ? daysLeft >= 0
@@ -398,10 +403,7 @@ export function ManageSubscriptions() {
                           : 'N/A',
                       status: statusLabel,
                       defaultPwd: (user as any).must_change_password ? 'Not Changed' : 'Changed',
-                      lastRenewal:
-                        user.renewedAt || (user as any).renewed_at
-                          ? format(user.renewedAt || (user as any).renewed_at, 'MMM d, yyyy')
-                          : 'N/A',
+                      lastRenewal: formatDateDDMMYYYY(user.renewedAt || (user as any).renewed_at, 'N/A'),
                     };
                   }),
                 },
@@ -562,21 +564,11 @@ export function ManageSubscriptions() {
                       {user.position?.replace('_', ' ') || user.role}
                     </td>
                     <td className="px-4 py-3 text-sm text-neutral-300">
-                      {
-                        (function(){
-                          const { startDate } = getSubscriptionDates(user);
-                          return startDate ? format(startDate, 'MMM d, yyyy') : 'N/A';
-                        })()
-                      }
+                      {getSubscriptionDates(user).startDisplay || 'N/A'}
                     </td>
                     <td className="px-4 py-3">
                       <div className="text-sm text-neutral-300">
-                        {
-                        (function(){
-                          const { endDate } = getSubscriptionDates(user);
-                          return endDate ? format(endDate, 'MMM d, yyyy') : 'N/A';
-                        })()
-                      }
+                        {getSubscriptionDates(user).endDisplay || 'N/A'}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-sm text-neutral-300">
@@ -597,7 +589,7 @@ export function ManageSubscriptions() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-sm text-neutral-300">
-                      {user.renewedAt || (user as any).renewed_at ? format(user.renewedAt || (user as any).renewed_at, 'MMM d, yyyy') : 'N/A'}
+                      {formatDateDDMMYYYY(user.renewedAt || (user as any).renewed_at, 'N/A')}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <button 
@@ -696,9 +688,11 @@ export function ManageSubscriptions() {
             <div className="pt-4 flex gap-3">
               <button
                 onClick={() => {
+                  const baseEnd = formatDateForInputYMD(editForm.subscriptionEnd) || getTodayISTYMD();
+                  const nextEnd = addCalendarYearsYMD(baseEnd, 1);
                   setEditForm({
                     ...editForm,
-                    subscriptionEnd: (editForm.subscriptionEnd && !isNaN(new Date(editForm.subscriptionEnd).getTime())) ? format(addYears(new Date(editForm.subscriptionEnd), 1), 'yyyy-MM-dd') : format(addYears(new Date(), 1), 'yyyy-MM-dd'),
+                    subscriptionEnd: nextEnd,
                     subscriptionStatus: 'Active',
                     membershipStatus: 'ACTIVE'
                   });

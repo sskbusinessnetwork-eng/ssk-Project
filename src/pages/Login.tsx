@@ -11,6 +11,7 @@ import { databaseService } from '../services/databaseService';
 import {  db, doc, setDoc, serverTimestamp, getDoc, collection, query, where, getDocs, limit  } from '../lib/database';
 import { UserProfile } from '../types';
 import { BrandLogo } from '../components/BrandLogo';
+import { formatDateForStorageDMY, getTodayISTYMD, parseCalendarDateParts } from '../utils/memberStatus';
 
 export function Login() {
   const { user, profile, loading: authLoading, login } = useAuth();
@@ -228,8 +229,10 @@ export function Login() {
           throw new Error("Your account has been disabled.");
         }
 
-        let subscriptionEnd = null;
-        let subscriptionStart = null;
+        let subscriptionEnd: string | null =
+          user.subscriptionEndDate || user.subscriptionEnd || user.subscription_end || null;
+        let subscriptionStart: string | null =
+          user.subscriptionStartDate || user.subscriptionStart || user.subscription_start || null;
         let memStatus = user.membership_status || user.membershipStatus || user.status || '';
         let accStatus = user.account_status;
 
@@ -242,8 +245,8 @@ export function Login() {
           .maybeSingle();
 
         if (subData) {
-          subscriptionEnd = subData.subscription_end;
-          subscriptionStart = subData.subscription_start;
+          if (subData.subscription_end) subscriptionEnd = subData.subscription_end;
+          if (subData.subscription_start) subscriptionStart = subData.subscription_start;
           if (subData.membership_status) memStatus = subData.membership_status;
           if (subData.account_status) accStatus = subData.account_status;
         }
@@ -258,41 +261,16 @@ export function Login() {
            throw new Error("Your membership has expired.");
         }
 
-        if (subscriptionEnd) {
-          // Parse DD/MM/YYYY or YYYY-MM-DD
-          const strVal = String(subscriptionEnd).trim();
-          let y = 0, m = 0, d = 0;
-          const matchDDMMYYYY = strVal.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
-          if (matchDDMMYYYY) {
-            d = parseInt(matchDDMMYYYY[1], 10);
-            m = parseInt(matchDDMMYYYY[2], 10);
-            y = parseInt(matchDDMMYYYY[3], 10);
-          } else {
-            const matchYYYYMMDD = strVal.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-            if (matchYYYYMMDD) {
-              y = parseInt(matchYYYYMMDD[1], 10);
-              m = parseInt(matchYYYYMMDD[2], 10);
-              d = parseInt(matchYYYYMMDD[3], 10);
-            } else {
-              const dateObj = new Date(strVal);
-              if (!isNaN(dateObj.getTime())) {
-                y = dateObj.getFullYear();
-                m = dateObj.getMonth() + 1;
-                d = dateObj.getDate();
-              }
-            }
-          }
-          
-          if (y > 0) {
-            const ymd = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-            const now = new Date();
-            const todayYMD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-            
-            if (todayYMD > ymd) {
-              throw new Error("Subscription Expired");
-            }
+        const endParts = parseCalendarDateParts(subscriptionEnd);
+        if (endParts) {
+          const todayYMD = getTodayISTYMD();
+          if (todayYMD > endParts.ymd) {
+            throw new Error("Subscription Expired");
           }
         }
+
+        const canonicalStart = formatDateForStorageDMY(subscriptionStart) || subscriptionStart || undefined;
+        const canonicalEnd = formatDateForStorageDMY(subscriptionEnd) || subscriptionEnd || undefined;
 
         login({
           ...user,
@@ -308,10 +286,12 @@ export function Login() {
           createdAt: user.created_at,
           chapter_id: user.chapter_id,
           must_change_password: user.must_change_password,
-          subscription_start: subscriptionStart || user.subscription_start,
-          subscription_end: subscriptionEnd || user.subscription_end,
-          subscriptionStart: subscriptionStart || user.subscription_start,
-          subscriptionEnd: subscriptionEnd || user.subscription_end
+          subscription_start: canonicalStart,
+          subscription_end: canonicalEnd,
+          subscriptionStart: canonicalStart,
+          subscriptionEnd: canonicalEnd,
+          subscriptionStartDate: canonicalStart,
+          subscriptionEndDate: canonicalEnd
         } as any);
 
         if (user.must_change_password) {

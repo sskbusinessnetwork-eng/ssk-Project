@@ -27,7 +27,7 @@ import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import { isValid } from 'date-fns';
 import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { getISTDayBounds } from '../utils/growthScore';
-import { getTodayISTYMD, parseDateToYYYYMMDD } from '../utils/memberStatus';
+import { getSubscriptionDates, getTodayISTYMD } from '../utils/memberStatus';
 import { cn } from '../lib/utils';
 import { normalizePhoneNumber } from '../utils/phoneUtils';
 import { notificationService } from '../services/notificationService';
@@ -504,10 +504,9 @@ export function Referrals() {
             }
 
             // Subscription end date check (IST)
-            const endDateStr = m.subscription_end || m.subscription_end_date || m.subscriptionEndDate;
+            const { endDateStr } = getSubscriptionDates(m);
             if (endDateStr && subStatusStr !== 'ACTIVE') {
-              const parsedEnd = parseDateToYYYYMMDD(endDateStr);
-              if (parsedEnd.ymd && parsedEnd.ymd < getTodayISTYMD()) {
+              if (endDateStr < getTodayISTYMD()) {
                 return false;
               }
             }

@@ -3,6 +3,7 @@ import { calculateProfileCompletion } from './profileUtils';
 import { parseSafeDate } from './dateUtils';
 import { isNormalReferral } from '../types';
 import { isExcludedAdminMember } from './adminExclusion';
+import { getSubscriptionDates } from './memberStatus';
 
 const IST_OFFSET_MS = 19_800_000; // Asia/Kolkata is fixed UTC+05:30 (no DST)
 
@@ -776,8 +777,9 @@ export function calculateMemberGrowthScoreData(input: {
   const userId = profile.uid || profile.id;
 
   // Calculate max possible score based on subscription date range
-  let subStartStr = profile.subscriptionStart || profile.subscriptionStartDate || profile.created_at || profile.createdAt;
-  let subEndStr = profile.subscriptionEnd || profile.subscriptionEndDate || profile.current_subscription_end_date;
+  const { startDateStr: resolvedSubStart, endDateStr: resolvedSubEnd } = getSubscriptionDates(profile);
+  let subStartStr = resolvedSubStart || profile.created_at || profile.createdAt;
+  let subEndStr = resolvedSubEnd || profile.current_subscription_end_date;
   const parsedSubStart = parseSafeDate(subStartStr);
   let parsedSubEnd = parseSafeDate(subEndStr);
   if (parsedSubStart && !parsedSubEnd) {
@@ -1122,15 +1124,16 @@ export function calculateChapterGrowthScoreData(input: {
 
   for (const m of applicableMembers) {
     const mIdKey = String(m.uid || m.id || '').trim();
+    const mSubDates = getSubscriptionDates(m);
     // 2. Member subscription start
-    let subStart = parseSafeDate(m.subscriptionStart || m.subscriptionStartDate || m.created_at || m.createdAt);
+    let subStart = parseSafeDate(mSubDates.startDateStr || m.created_at || m.createdAt);
     if (!subStart) subStart = chapterCreatedAt;
 
     // MAX(chapter_created_at, subscription_start)
     const startDate = new Date(Math.max(chapterCreatedAt.getTime(), subStart.getTime()));
 
     // 3. Member subscription end
-    const subEnd = parseSafeDate(m.subscriptionEnd || m.subscriptionEndDate || m.current_subscription_end_date);
+    const subEnd = parseSafeDate(mSubDates.endDateStr || m.current_subscription_end_date);
 
     // MIN(today, subscription_end)
     let endDate = todayUTC;

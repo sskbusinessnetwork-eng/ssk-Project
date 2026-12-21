@@ -6,7 +6,7 @@ import { useNavigate } from 'react-router-dom';
 import { databaseService } from '../services/databaseService';
 import { notificationService } from '../services/notificationService';
 import { supabase } from '../lib/supabaseClient';
-import { isMemberActive } from '../utils/memberStatus';
+import { getSubscriptionDates, isMemberActive } from '../utils/memberStatus';
 
 export function SubscriptionExpired() {
   const navigate = useNavigate();
@@ -140,8 +140,8 @@ export function SubscriptionExpired() {
             DEBUG INFO:<br/>
             Account Status: {profile?.account_status || profile?.accountStatus || 'N/A'}<br/>
             Membership Status: {profile?.membership_status || profile?.membershipStatus || profile?.status || 'N/A'}<br/>
-            Sub Start: {profile?.subscription_start || profile?.subscriptionStart || 'N/A'}<br/>
-            Sub End: {profile?.subscription_end || profile?.subscriptionEnd || 'N/A'}<br/>
+            Sub Start: {getSubscriptionDates(profile).startDisplay || 'N/A'}<br/>
+            Sub End: {getSubscriptionDates(profile).endDisplay || 'N/A'}<br/>
             Role: {profile?.role}<br/>
             Is Locked: {profile?.is_locked || profile?.locked ? 'Yes' : 'No'}
           </div>

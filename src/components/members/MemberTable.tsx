@@ -8,7 +8,7 @@ import {
 import { UserProfile } from '../../types';
 import { cn } from '../../lib/utils';
 import { useNavigate } from 'react-router-dom';
-import { isMemberActive } from '../../utils/memberStatus';
+import { getSubscriptionDates, isMemberActive } from '../../utils/memberStatus';
 import { getDisplayPosition, getCleanFullName } from '../../utils/authUtils';
 
 interface MemberTableProps {
@@ -105,6 +105,15 @@ const MemberCard = memo(function MemberCard({
               </a>
             )}
           </div>
+          {(() => {
+            const { startDisplay, endDisplay } = getSubscriptionDates(member);
+            if (!startDisplay && !endDisplay) return null;
+            return (
+              <p className="text-[11px] text-neutral-400 font-medium mt-1">
+                Sub: {startDisplay || 'N/A'} to {endDisplay || 'N/A'}
+              </p>
+            );
+          })()}
         </div>
       </div>
 

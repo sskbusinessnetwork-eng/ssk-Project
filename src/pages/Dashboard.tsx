@@ -25,7 +25,18 @@ import { calculateSubscriptionDetails } from '../utils/timeUtils';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import { calculateProfileCompletion } from '../utils/profileUtils';
 import { calculateMemberGrowthScore, isDateInRange, calculateMemberGrowthScoreData, calculateChapterGrowthScoreData, getWorkspaceChecklistTasks, syncGrowthScoreToDatabase, getISTDayBounds, getISTDateString } from '../utils/growthScore';
-import { isMemberActive, getMemberInactiveReasons, getSubscriptionStatus, getTodayISTYMD } from '../utils/memberStatus';
+import {
+  addCalendarYearsYMD,
+  buildSyncedSubscriptionPayload,
+  diffDaysBetweenYMD,
+  formatDateDDMMYYYY,
+  getMemberInactiveReasons,
+  getSubscriptionDates,
+  getSubscriptionStatus,
+  getTodayISTYMD,
+  isMemberActive,
+  parseCalendarDateParts,
+} from '../utils/memberStatus';
 import { isOfflineReferral, isNormalReferral } from '../types';
 import { parseMeetingDateParts, isSameMeetingDate, isMeetingDone, isMeetingInPastInIST, isMeetingUpcomingInIST, getISTNow, getMeetingExactDateTime } from '../utils/recurringMeetingUtils';
 import { isExcludedAdminMember } from '../utils/adminExclusion';
@@ -336,18 +347,26 @@ export function Analytics() {
     processingRenewalIdsRef.current.add(requestId);
     try {
       const todayYMD = getTodayISTYMD();
-      const [y, m, d] = todayYMD.split('-').map(Number);
-      const endYMD = new Date(Date.UTC(y + 1, m - 1, d)).toISOString().split('T')[0];
+      const endYMD = addCalendarYearsYMD(todayYMD, 1);
+      const syncedSub = buildSyncedSubscriptionPayload(todayYMD, endYMD);
 
       await databaseService.update('users', memberId, {
-        subscriptionStart: todayYMD,
-        subscriptionStartDate: todayYMD,
-        subscriptionEnd: endYMD,
-        subscriptionEndDate: endYMD,
-        subscriptionStatus: 'Active',
-        membershipStatus: 'ACTIVE',
-        renewalRequested: false
+        ...syncedSub,
+        renewalRequested: false,
+        renewedAt: new Date().toISOString(),
+        renewedBy: profile?.uid || profile?.id || null
       });
+
+      try {
+        await supabase.from('member_subscriptions').upsert({
+          user_id: memberId,
+          subscription_start: syncedSub.subscription_start,
+          subscription_end: syncedSub.subscription_end,
+          membership_status: syncedSub.subscriptionStatus,
+          account_status: 'Active',
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id' });
+      } catch {}
 
       try {
         await supabase.from('subscription_requests').update({
@@ -1494,7 +1513,7 @@ export function Analytics() {
   }, [allChapters]);
 
   const subscriptionStats = useMemo(() => {
-    const now = new Date();
+    const todayYMD = getTodayISTYMD();
     const members = chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters));
     
     const active = members.filter(u => isMemberActive(u)).length;
@@ -1502,12 +1521,10 @@ export function Analytics() {
     const expired = members.filter(u => !isMemberActive(u)).length;
 
     const renewalsDue = members.filter(u => {
-      const endDateStr = u.subscriptionEndDate || u.subscriptionEnd || u.subscription_end_date || u.subscription_end;
+      const { endDateStr } = getSubscriptionDates(u);
       if (!endDateStr) return false;
-      const endDate = new Date(endDateStr);
-      const diffTime = endDate.getTime() - now.getTime();
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-      return diffDays >= 0 && diffDays <= 30;
+      const diffDays = diffDaysBetweenYMD(todayYMD, endDateStr);
+      return diffDays !== null && diffDays >= 0 && diffDays <= 30;
     }).length;
 
     const renewed = members.filter(u => !!u.renewedAt || !!u.renewed_at || !!u.renewedBy || !!u.renewed_by).length;
@@ -2155,9 +2172,9 @@ export function Analytics() {
     }
 
     const expiringAdmins = chapterAdmins.filter(u => {
-      const endStr = u.subscriptionEndDate || u.subscriptionEnd || u.subscription_end_date || u.subscription_end;
-      if (!endStr) return false;
-      const { daysRemaining } = calculateSubscriptionDetails(endStr);
+      const { endDateStr } = getSubscriptionDates(u);
+      if (!endDateStr) return false;
+      const { daysRemaining } = calculateSubscriptionDetails(endDateStr);
       return daysRemaining >= 0 && daysRemaining <= 30;
     });
     if (expiringAdmins.length > 0) {
@@ -2175,9 +2192,9 @@ export function Analytics() {
     }
 
     const expiredAdmins = chapterAdmins.filter(u => {
-      const endStr = u.subscriptionEndDate || u.subscriptionEnd || u.subscription_end_date || u.subscription_end;
-      if (!endStr) return true;
-      const { daysRemaining } = calculateSubscriptionDetails(endStr);
+      const { endDateStr } = getSubscriptionDates(u);
+      if (!endDateStr) return true;
+      const { daysRemaining } = calculateSubscriptionDetails(endDateStr);
       return daysRemaining < 0;
     });
     if (expiredAdmins.length > 0) {
@@ -2239,7 +2256,7 @@ export function Analytics() {
            phone: member.phone || 'N/A',
            position: member.position || member.role || 'Member',
            chapterName: resolvedChapterName || 'Chapter',
-           endDate: req.current_subscription_end_date ? format(new Date(req.current_subscription_end_date), 'MMM d, yyyy') : 'N/A',
+           endDate: req.current_subscription_end_date ? formatDateDDMMYYYY(req.current_subscription_end_date, 'N/A') : 'N/A',
            requestDate: format(new Date(req.request_date), 'MMM d, yyyy h:mm a'),
            status: 'Pending'
          },
@@ -2252,9 +2269,9 @@ export function Analytics() {
     });
 
     const expiringMembers = members.filter(u => {
-      const endStr = u.subscriptionEndDate || u.subscriptionEnd || u.subscription_end_date || u.subscription_end;
-      if (!endStr) return false;
-      const { daysRemaining } = calculateSubscriptionDetails(endStr);
+      const { endDateStr } = getSubscriptionDates(u);
+      if (!endDateStr) return false;
+      const { daysRemaining } = calculateSubscriptionDetails(endDateStr);
       return daysRemaining >= 0 && daysRemaining <= 30;
     });
     if (expiringMembers.length > 0) {
@@ -2272,9 +2289,9 @@ export function Analytics() {
     }
 
     const expiredMembers = members.filter(u => {
-      const endStr = u.subscriptionEndDate || u.subscriptionEnd || u.subscription_end_date || u.subscription_end;
-      if (!endStr) return true;
-      const { daysRemaining } = calculateSubscriptionDetails(endStr);
+      const { endDateStr } = getSubscriptionDates(u);
+      if (!endDateStr) return true;
+      const { daysRemaining } = calculateSubscriptionDetails(endDateStr);
       return daysRemaining < 0;
     });
     if (expiredMembers.length > 0) {
@@ -2291,7 +2308,7 @@ export function Analytics() {
       });
     }
 
-    const myEndStr = profile.subscriptionEndDate || profile.subscriptionEnd || profile.subscription_end_date || profile.subscription_end;
+    const myEndStr = getSubscriptionDates(profile).endDateStr;
     if (myEndStr) {
       const { daysRemaining } = calculateSubscriptionDetails(myEndStr);
       if (daysRemaining <= 30) {
@@ -2317,21 +2334,14 @@ export function Analytics() {
 
   const growthScoreDateRange = useMemo(() => {
     if (!profile) return undefined;
-    let startStr = profile.subscriptionStart || profile.subscriptionStartDate || profile.created_at || profile.createdAt;
-    let endStr = profile.subscriptionEnd || profile.subscriptionEndDate || profile.current_subscription_end_date;
-    
-    if (startStr && !endStr) {
-       const sDate = new Date(startStr);
-       if (!isNaN(sDate.getTime())) {
-       sDate.setFullYear(sDate.getFullYear() + 1);
-       endStr = sDate.toISOString();
-       }
-    }
-    
-    if (startStr && endStr) {
-      const start = new Date(startStr);
-      const end = new Date(endStr);
-      if (!isNaN(start.getTime()) && !isNaN(end.getTime())) { return { start, end }; }
+    const subDates = getSubscriptionDates(profile);
+    const startYmd = subDates.startDateStr || parseCalendarDateParts(profile.created_at || profile.createdAt)?.ymd || '';
+    const endYmd = subDates.endDateStr || (startYmd ? addCalendarYearsYMD(startYmd, 1) : '');
+    if (!startYmd || !endYmd) return undefined;
+    const start = parseSafeDate(startYmd);
+    const end = parseSafeDate(endYmd);
+    if (start && end) {
+      return { start, end };
     }
     return undefined;
   }, [profile]);
