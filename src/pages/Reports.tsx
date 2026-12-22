@@ -291,10 +291,17 @@ export function Reports() {
     memberId?: string | null;
     memberName?: string | null;
   } | null>(null);
-  const [selectedContributorDrilldown, setSelectedContributorDrilldown] = useState<{
-    type: 'referrals' | 'business_given' | 'visitors';
-    memberId?: string | null;
-  } | null>(null);
+  // Single selectedMemberId state for Last Month Contribution expand/collapse
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+  const [selectedContributorSlot, setSelectedContributorSlot] = useState<
+    'referrals' | 'business_given' | 'visitors' | 'list' | null
+  >(null);
+  const [selectedContributorTab, setSelectedContributorTab] = useState<
+    'referrals' | 'business_given' | 'visitors'
+  >('referrals');
+  const [selectedContributorCategoryAll, setSelectedContributorCategoryAll] = useState<
+    'referrals' | 'business_given' | 'visitors' | null
+  >(null);
   const [selectedEntireBizTab, setSelectedEntireBizTab] = useState<
     'referrals' | 'business_given' | 'visitors' | null
   >(null);
@@ -1473,6 +1480,35 @@ export function Reports() {
     }
   }, []);
 
+  const selectContributorMember = useCallback(
+    (
+      memberId: string,
+      slot: 'referrals' | 'business_given' | 'visitors' | 'list',
+      defaultTab: 'referrals' | 'business_given' | 'visitors',
+      forcedTab?: 'referrals' | 'business_given' | 'visitors'
+    ) => {
+      setSelectedContributorCategoryAll(null);
+      if (!forcedTab && selectedMemberId === memberId && selectedContributorSlot === slot) {
+        setSelectedMemberId(null);
+        setSelectedContributorSlot(null);
+        return;
+      }
+      setSelectedMemberId(memberId);
+      setSelectedContributorSlot(slot);
+      setSelectedContributorTab(forcedTab || defaultTab);
+    },
+    [selectedMemberId, selectedContributorSlot]
+  );
+
+  const toggleContributorCategoryAll = useCallback(
+    (category: 'referrals' | 'business_given' | 'visitors') => {
+      setSelectedMemberId(null);
+      setSelectedContributorSlot(null);
+      setSelectedContributorCategoryAll((prev) => (prev === category ? null : category));
+    },
+    []
+  );
+
   // Build inline drilldown datasets matching exact summary counts
   const attendanceDrilldownDataset = useMemo<PerformanceDetailDataset | null>(() => {
     if (!selectedAttendanceDrilldown) return null;
@@ -1567,89 +1603,273 @@ export function Reports() {
     };
   }, [selectedAttendanceDrilldown, meetingSummaryStats, meetingDateFilter, meetingDateRangeInfo.label, chapterDisplayName]);
 
-  const contributorDrilldownDataset = useMemo<PerformanceDetailDataset | null>(() => {
-    if (!selectedContributorDrilldown) return null;
-    const { type, memberId } = selectedContributorDrilldown;
-    const period = `${getEntireBizFilterLabel(contributorsDateFilter)} (${contributorsDateRangeInfo.label})`;
-    const memberName = memberId ? resolveMemberName(memberId) : null;
+  const buildContributorDataset = useCallback(
+    (
+      type: 'referrals' | 'business_given' | 'visitors',
+      memberId: string | null
+    ): PerformanceDetailDataset => {
+      const period = `${getEntireBizFilterLabel(contributorsDateFilter)} (${contributorsDateRangeInfo.label})`;
+      const memberName = memberId ? resolveMemberName(memberId) : null;
 
-    const filterList = (list: typeof lastMonthContributors.referralRecords) =>
-      memberId ? list.filter((r) => r.memberId === memberId) : list;
+      const filterList = (list: typeof lastMonthContributors.referralRecords) =>
+        memberId ? list.filter((r) => r.memberId === memberId) : list;
 
-    const scopedRefs = filterList(lastMonthContributors.referralRecords);
-    const scopedSlips = filterList(lastMonthContributors.businessSlipRecords);
-    const scopedVisitors = filterList(lastMonthContributors.visitorRecords);
-    const scopedBizSum = scopedSlips.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+      const scopedRefs = filterList(lastMonthContributors.referralRecords);
+      const scopedSlips = filterList(lastMonthContributors.businessSlipRecords);
+      const scopedVisitors = filterList(lastMonthContributors.visitorRecords);
+      const scopedBizSum = scopedSlips.reduce((s, r) => s + (Number(r.amount) || 0), 0);
 
-    const tabs = [
-      { key: 'referrals' as PerformanceMetricTabKey, label: 'Top Referral', count: scopedRefs.length },
-      {
-        key: 'business_given' as PerformanceMetricTabKey,
-        label: 'Top Business Given',
-        count: scopedSlips.length,
-        totalAmount: scopedBizSum,
-      },
-      { key: 'visitors' as PerformanceMetricTabKey, label: 'Top Visitor Got In', count: scopedVisitors.length },
-    ];
+      const tabs = [
+        { key: 'referrals' as PerformanceMetricTabKey, label: 'Top Referral', count: scopedRefs.length },
+        {
+          key: 'business_given' as PerformanceMetricTabKey,
+          label: 'Top Business Given',
+          count: scopedSlips.length,
+          totalAmount: scopedBizSum,
+        },
+        { key: 'visitors' as PerformanceMetricTabKey, label: 'Top Visitor Got In', count: scopedVisitors.length },
+      ];
 
-    if (type === 'referrals') {
+      if (type === 'referrals') {
+        return {
+          key: `contrib-ref-${memberId || 'all'}`,
+          activeTab: 'referrals',
+          title: memberName ? `${memberName} — Referral Records` : 'Top Referral — Complete Referral Records',
+          subtitle: `Chapter: ${chapterDisplayName} • Normal referrals given (Admin Member excluded)`,
+          performancePeriod: period,
+          records: scopedRefs,
+          totalCount: scopedRefs.length,
+          totalAmount: null,
+          showAmountColumn: scopedRefs.some((r) => r.amount !== null && r.amount > 0),
+          showTotalAmount: false,
+          showDirectionColumn: true,
+          memberColumnLabel: 'Given By (Member)',
+          detailsColumnLabel: 'Referral Details',
+          selectedMemberFilterName: memberName,
+          tabs,
+        };
+      }
+
+      if (type === 'business_given') {
+        return {
+          key: `contrib-biz-${memberId || 'all'}`,
+          activeTab: 'business_given',
+          title: memberName ? `${memberName} — Business Given Records` : 'Top Business Given — Verified Slips',
+          subtitle: `Chapter: ${chapterDisplayName} • Verified Thank You Slips & transaction amounts`,
+          performancePeriod: period,
+          records: scopedSlips,
+          totalCount: scopedSlips.length,
+          totalAmount: scopedBizSum,
+          showAmountColumn: true,
+          showTotalAmount: true,
+          showDirectionColumn: true,
+          memberColumnLabel: 'Generated By (Member)',
+          detailsColumnLabel: 'Business / Slip Details',
+          selectedMemberFilterName: memberName,
+          tabs,
+        };
+      }
+
       return {
-        key: `contrib-ref-${memberId || 'all'}`,
-        activeTab: 'referrals',
-        title: memberName ? `${memberName} — Referral Records` : 'Top Referral — Complete Referral Records',
-        subtitle: `Chapter: ${chapterDisplayName} • Normal referrals given (Admin Member excluded)`,
+        key: `contrib-vis-${memberId || 'all'}`,
+        activeTab: 'visitors',
+        title: memberName ? `${memberName} — Visitor Records` : 'Top Visitor Got In — Present Visitors',
+        subtitle: `Chapter: ${chapterDisplayName} • Confirmed present visitors invited by chapter members`,
         performancePeriod: period,
-        records: scopedRefs,
-        totalCount: scopedRefs.length,
+        records: scopedVisitors,
+        totalCount: scopedVisitors.length,
         totalAmount: null,
-        showAmountColumn: scopedRefs.some((r) => r.amount !== null && r.amount > 0),
+        showAmountColumn: false,
         showTotalAmount: false,
         showDirectionColumn: true,
-        memberColumnLabel: 'Given By (Member)',
-        detailsColumnLabel: 'Referral Details',
+        memberColumnLabel: 'Invited By (Member)',
+        detailsColumnLabel: 'Visitor & Meeting Details',
         selectedMemberFilterName: memberName,
         tabs,
       };
-    }
+    },
+    [lastMonthContributors, contributorsDateFilter, contributorsDateRangeInfo.label, chapterDisplayName, resolveMemberName]
+  );
 
-    if (type === 'business_given') {
-      return {
-        key: `contrib-biz-${memberId || 'all'}`,
-        activeTab: 'business_given',
-        title: memberName ? `${memberName} — Business Given Records` : 'Top Business Given — Verified Slips',
-        subtitle: `Chapter: ${chapterDisplayName} • Verified Thank You Slips & transaction amounts`,
-        performancePeriod: period,
-        records: scopedSlips,
-        totalCount: scopedSlips.length,
-        totalAmount: scopedBizSum,
-        showAmountColumn: true,
-        showTotalAmount: true,
-        showDirectionColumn: true,
-        memberColumnLabel: 'Generated By (Member)',
-        detailsColumnLabel: 'Business / Slip Details',
-        selectedMemberFilterName: memberName,
-        tabs,
-      };
-    }
-
+  const selectedContributorSummary = useMemo(() => {
+    if (!selectedMemberId) return null;
+    const refs = lastMonthContributors.referralRecords.filter((r) => r.memberId === selectedMemberId);
+    const slips = lastMonthContributors.businessSlipRecords.filter((r) => r.memberId === selectedMemberId);
+    const visitors = lastMonthContributors.visitorRecords.filter((r) => r.memberId === selectedMemberId);
+    const bizAmount = slips.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const rowMeta = lastMonthContributors.allMemberContributions.find(
+      (r) => r.memberId === selectedMemberId
+    );
     return {
-      key: `contrib-vis-${memberId || 'all'}`,
-      activeTab: 'visitors',
-      title: memberName ? `${memberName} — Visitor Records` : 'Top Visitor Got In — Present Visitors',
-      subtitle: `Chapter: ${chapterDisplayName} • Confirmed present visitors invited by chapter members`,
-      performancePeriod: period,
-      records: scopedVisitors,
-      totalCount: scopedVisitors.length,
-      totalAmount: null,
-      showAmountColumn: false,
-      showTotalAmount: false,
-      showDirectionColumn: true,
-      memberColumnLabel: 'Invited By (Member)',
-      detailsColumnLabel: 'Visitor & Meeting Details',
-      selectedMemberFilterName: memberName,
-      tabs,
+      memberId: selectedMemberId,
+      name: rowMeta?.name || resolveMemberName(selectedMemberId),
+      companyName: rowMeta?.companyName || '',
+      businessCategory: rowMeta?.businessCategory || '',
+      rank: rowMeta?.rank || 0,
+      latestDate: rowMeta?.latestDate || '',
+      referralsCount: refs.length,
+      slipsCount: slips.length,
+      businessAmount: bizAmount,
+      visitorsCount: visitors.length,
     };
-  }, [selectedContributorDrilldown, lastMonthContributors, contributorsDateFilter, contributorsDateRangeInfo.label, chapterDisplayName, resolveMemberName]);
+  }, [selectedMemberId, lastMonthContributors, resolveMemberName]);
+
+  const contributorMemberDataset = useMemo<PerformanceDetailDataset | null>(() => {
+    if (!selectedMemberId) return null;
+    return buildContributorDataset(selectedContributorTab, selectedMemberId);
+  }, [selectedMemberId, selectedContributorTab, buildContributorDataset]);
+
+  const contributorCategoryAllDataset = useMemo<PerformanceDetailDataset | null>(() => {
+    if (!selectedContributorCategoryAll || selectedMemberId) return null;
+    return buildContributorDataset(selectedContributorCategoryAll, null);
+  }, [selectedContributorCategoryAll, selectedMemberId, buildContributorDataset]);
+
+  const renderContributorMemberExpandedPanel = () => {
+    if (!selectedMemberId || !selectedContributorSummary || !contributorMemberDataset) {
+      return null;
+    }
+    const accentColor =
+      selectedContributorTab === 'business_given'
+        ? 'emerald'
+        : selectedContributorTab === 'visitors'
+          ? 'blue'
+          : 'red';
+    return (
+      <div className="border-t border-white/10 p-4 sm:p-5 space-y-4 bg-[#0B1220]">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-white/5">
+          <div className="flex items-center gap-3 min-w-0">
+            {selectedContributorSummary.rank > 0 && (
+              <span
+                className={cn(
+                  'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                  getRankBadgeStyle(selectedContributorSummary.rank)
+                )}
+              >
+                #{selectedContributorSummary.rank}
+              </span>
+            )}
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-white/5 text-neutral-300 border border-white/10">
+                  Member Contribution Details
+                </span>
+                {selectedContributorSummary.latestDate && (
+                  <span className="text-[10px] font-semibold text-[#9CA3AF]">
+                    Latest: {selectedContributorSummary.latestDate}
+                  </span>
+                )}
+              </div>
+              <h4 className="text-base sm:text-lg font-black text-white mt-1 truncate">
+                {selectedContributorSummary.name}
+              </h4>
+              <p className="text-[11px] font-semibold text-[#9CA3AF] truncate">
+                {[
+                  selectedContributorSummary.companyName,
+                  selectedContributorSummary.businessCategory,
+                  `Chapter: ${chapterDisplayName}`,
+                ]
+                  .filter(Boolean)
+                  .join(' • ')}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedMemberId(null);
+              setSelectedContributorSlot(null);
+            }}
+            className="inline-flex items-center gap-1.5 self-start sm:self-center px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer shrink-0"
+          >
+            <X size={14} />
+            <span>Close</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <button
+            type="button"
+            onClick={() => setSelectedContributorTab('referrals')}
+            className={cn(
+              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+              selectedContributorTab === 'referrals'
+                ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
+                : 'border-white/5 hover:border-[#E53935]/35'
+            )}
+          >
+            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
+              Referrals Given
+            </span>
+            <span className="text-lg sm:text-xl font-black text-[#E53935] mt-1 block">
+              {selectedContributorSummary.referralsCount}
+            </span>
+            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+              Click to view referrals
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSelectedContributorTab('business_given')}
+            className={cn(
+              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+              selectedContributorTab === 'business_given'
+                ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
+                : 'border-white/5 hover:border-emerald-500/35'
+            )}
+          >
+            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
+              Business Given
+            </span>
+            <span className="text-lg sm:text-xl font-black text-emerald-400 mt-1 block">
+              ₹{Math.round(selectedContributorSummary.businessAmount).toLocaleString('en-IN')}
+            </span>
+            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+              {selectedContributorSummary.slipsCount}{' '}
+              {selectedContributorSummary.slipsCount === 1 ? 'Slip' : 'Slips'} • Click to view slips
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSelectedContributorTab('visitors')}
+            className={cn(
+              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+              selectedContributorTab === 'visitors'
+                ? 'border-blue-500/60 ring-1 ring-blue-500/30'
+                : 'border-white/5 hover:border-blue-500/35'
+            )}
+          >
+            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
+              Visitors Got In
+            </span>
+            <span className="text-lg sm:text-xl font-black text-blue-400 mt-1 block">
+              {selectedContributorSummary.visitorsCount}
+            </span>
+            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+              Click to view visitors
+            </span>
+          </button>
+        </div>
+
+        <InlinePerformanceDrilldown
+          dataset={contributorMemberDataset}
+          onClose={() => {
+            setSelectedMemberId(null);
+            setSelectedContributorSlot(null);
+          }}
+          onSelectTab={(tab) => {
+            if (tab === 'referrals' || tab === 'business_given' || tab === 'visitors') {
+              setSelectedContributorTab(tab);
+            }
+          }}
+          accentColor={accentColor}
+          generatedBy={profile?.name || 'Member'}
+        />
+      </div>
+    );
+  };
 
   const entireBizDrilldownDataset = useMemo<PerformanceDetailDataset | null>(() => {
     if (!selectedEntireBizTab) return null;
@@ -2873,325 +3093,365 @@ export function Reports() {
           <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
             {/* A. TOP REFERRAL */}
-            <div
-              className={cn(
-                'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
-                selectedContributorDrilldown?.type === 'referrals'
-                  ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
-                  : 'border-white/5 hover:border-[#E53935]/30'
-              )}
-            >
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedContributorDrilldown(prev =>
-                    prev?.type === 'referrals' && !prev.memberId
-                      ? null
-                      : { type: 'referrals', memberId: null }
-                  )
-                }
-                className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
-              >
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-[#E53935]/15 border border-[#E53935]/30 flex items-center justify-center text-[#E53935]">
-                    <Share2 size={16} />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-[#E53935] transition-colors">
-                      Top Referral
-                    </h3>
-                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                      Total: {lastMonthContributors.totals.totalReferrals} • Click to view all
+            {(() => {
+              const isCardExpanded =
+                selectedContributorCategoryAll === 'referrals' ||
+                selectedContributorSlot === 'referrals';
+              return (
+                <div
+                  className={cn(
+                    'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                    isCardExpanded
+                      ? 'lg:col-span-3 border-[#E53935]/60 ring-1 ring-[#E53935]/30'
+                      : 'border-white/5 hover:border-[#E53935]/30'
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={selectedContributorCategoryAll === 'referrals'}
+                    onClick={() => toggleContributorCategoryAll('referrals')}
+                    className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-[#E53935]/15 border border-[#E53935]/30 flex items-center justify-center text-[#E53935]">
+                        <Share2 size={16} />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-[#E53935] transition-colors">
+                          Top Referral
+                        </h3>
+                        <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                          Total: {lastMonthContributors.totals.totalReferrals} • Click to view all
+                        </span>
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-lg bg-[#E53935]/10 border border-[#E53935]/25 text-[10px] font-black text-[#E53935] uppercase tracking-wider shrink-0">
+                      {lastMonthContributors.totals.totalReferrals}
                     </span>
-                  </div>
-                </div>
-                <span className="px-2 py-0.5 rounded-lg bg-[#E53935]/10 border border-[#E53935]/25 text-[10px] font-black text-[#E53935] uppercase tracking-wider shrink-0">
-                  {lastMonthContributors.totals.totalReferrals}
-                </span>
-              </button>
+                  </button>
 
-              {lastMonthContributors.topReferrals.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
-                  <p className="text-xs font-semibold text-[#9CA3AF]">
-                    No referrals recorded for selected period
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {lastMonthContributors.topReferrals.map(item => {
-                    const isItemSelected =
-                      selectedContributorDrilldown?.type === 'referrals' &&
-                      selectedContributorDrilldown.memberId === item.memberId;
-                    return (
-                      <button
-                        key={item.memberId}
-                        type="button"
-                        onClick={() =>
-                          setSelectedContributorDrilldown(prev =>
-                            prev?.type === 'referrals' && prev.memberId === item.memberId
-                              ? null
-                              : { type: 'referrals', memberId: item.memberId }
-                          )
-                        }
-                        className={cn(
-                          'w-full text-left flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border transition-all cursor-pointer',
-                          isItemSelected
-                            ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
-                            : 'border-white/5 hover:border-[#E53935]/30'
-                        )}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <span
+                  {selectedContributorCategoryAll === 'referrals' && contributorCategoryAllDataset && (
+                    <div className="mb-4">
+                      <InlinePerformanceDrilldown
+                        dataset={contributorCategoryAllDataset}
+                        onClose={() => setSelectedContributorCategoryAll(null)}
+                        onSelectTab={(tab) => {
+                          if (tab === 'referrals' || tab === 'business_given' || tab === 'visitors') {
+                            setSelectedContributorCategoryAll(tab);
+                          }
+                        }}
+                        accentColor="red"
+                        generatedBy={profile?.name || 'Member'}
+                      />
+                    </div>
+                  )}
+
+                  {lastMonthContributors.topReferrals.length === 0 ? (
+                    <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
+                      <p className="text-xs font-semibold text-[#9CA3AF]">
+                        No referrals recorded for selected period
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {lastMonthContributors.topReferrals.map(item => {
+                        const isItemSelected =
+                          selectedContributorSlot === 'referrals' &&
+                          selectedMemberId === item.memberId;
+                        return (
+                          <div
+                            key={item.memberId}
                             className={cn(
-                              'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
-                              getRankBadgeStyle(item.rank)
+                              'w-full rounded-xl bg-[#111827] border overflow-hidden transition-all',
+                              isItemSelected
+                                ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
+                                : 'border-white/5 hover:border-[#E53935]/30'
                             )}
                           >
-                            {item.rank > 0 ? `#${item.rank}` : '—'}
-                          </span>
-                          <div className="min-w-0">
-                            <span className="text-sm font-bold text-white truncate block">
-                              {item.name}
-                            </span>
-                            <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
-                              {item.companyName} • {item.businessCategory}
-                            </span>
+                            <button
+                              type="button"
+                              aria-expanded={isItemSelected}
+                              onClick={() =>
+                                selectContributorMember(item.memberId, 'referrals', 'referrals')
+                              }
+                              className={cn(
+                                'w-full text-left flex items-center justify-between gap-3 p-3.5 transition-colors cursor-pointer',
+                                isItemSelected && 'bg-[#E53935]/[0.05]'
+                              )}
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <span
+                                  className={cn(
+                                    'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                                    getRankBadgeStyle(item.rank)
+                                  )}
+                                >
+                                  {item.rank > 0 ? `#${item.rank}` : '—'}
+                                </span>
+                                <div className="min-w-0">
+                                  <span className="text-sm font-bold text-white truncate block">
+                                    {item.name}
+                                  </span>
+                                  <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                                    {item.companyName} • {item.businessCategory}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="text-xs sm:text-sm font-extrabold text-[#E53935] shrink-0 underline decoration-[#E53935]/40 underline-offset-2">
+                                {item.count} {item.count === 1 ? 'Referral' : 'Referrals'}
+                              </span>
+                            </button>
+                            {isItemSelected && renderContributorMemberExpandedPanel()}
                           </div>
-                        </div>
-                        <span className="text-xs sm:text-sm font-extrabold text-[#E53935] shrink-0 underline decoration-[#E53935]/40 underline-offset-2">
-                          {item.count} {item.count === 1 ? 'Referral' : 'Referrals'}
-                        </span>
-                      </button>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
 
             {/* B. TOP BUSINESS GIVEN */}
-            <div
-              className={cn(
-                'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
-                selectedContributorDrilldown?.type === 'business_given'
-                  ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
-                  : 'border-white/5 hover:border-emerald-500/30'
-              )}
-            >
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedContributorDrilldown(prev =>
-                    prev?.type === 'business_given' && !prev.memberId
-                      ? null
-                      : { type: 'business_given', memberId: null }
-                  )
-                }
-                className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
-              >
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                    <Handshake size={16} />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-emerald-400 transition-colors">
-                      Top Business Given
-                    </h3>
-                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                      {lastMonthContributors.totals.totalSlips} Slips • Click to view all
+            {(() => {
+              const isCardExpanded =
+                selectedContributorCategoryAll === 'business_given' ||
+                selectedContributorSlot === 'business_given';
+              return (
+                <div
+                  className={cn(
+                    'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                    isCardExpanded
+                      ? 'lg:col-span-3 border-emerald-500/60 ring-1 ring-emerald-500/30'
+                      : 'border-white/5 hover:border-emerald-500/30'
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={selectedContributorCategoryAll === 'business_given'}
+                    onClick={() => toggleContributorCategoryAll('business_given')}
+                    className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                        <Handshake size={16} />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-emerald-400 transition-colors">
+                          Top Business Given
+                        </h3>
+                        <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                          {lastMonthContributors.totals.totalSlips} Slips • Click to view all
+                        </span>
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-black text-emerald-400 uppercase tracking-wider shrink-0">
+                      ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
                     </span>
-                  </div>
-                </div>
-                <span className="px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-black text-emerald-400 uppercase tracking-wider shrink-0">
-                  ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
-                </span>
-              </button>
+                  </button>
 
-              {lastMonthContributors.topBusinessGiven.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
-                  <p className="text-xs font-semibold text-[#9CA3AF]">
-                    No business given recorded for selected period
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {lastMonthContributors.topBusinessGiven.map(item => {
-                    const isItemSelected =
-                      selectedContributorDrilldown?.type === 'business_given' &&
-                      selectedContributorDrilldown.memberId === item.memberId;
-                    return (
-                      <button
-                        key={item.memberId}
-                        type="button"
-                        onClick={() =>
-                          setSelectedContributorDrilldown(prev =>
-                            prev?.type === 'business_given' && prev.memberId === item.memberId
-                              ? null
-                              : { type: 'business_given', memberId: item.memberId }
-                          )
-                        }
-                        className={cn(
-                          'w-full text-left flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border transition-all cursor-pointer',
-                          isItemSelected
-                            ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
-                            : 'border-white/5 hover:border-emerald-500/30'
-                        )}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <span
+                  {selectedContributorCategoryAll === 'business_given' && contributorCategoryAllDataset && (
+                    <div className="mb-4">
+                      <InlinePerformanceDrilldown
+                        dataset={contributorCategoryAllDataset}
+                        onClose={() => setSelectedContributorCategoryAll(null)}
+                        onSelectTab={(tab) => {
+                          if (tab === 'referrals' || tab === 'business_given' || tab === 'visitors') {
+                            setSelectedContributorCategoryAll(tab);
+                          }
+                        }}
+                        accentColor="emerald"
+                        generatedBy={profile?.name || 'Member'}
+                      />
+                    </div>
+                  )}
+
+                  {lastMonthContributors.topBusinessGiven.length === 0 ? (
+                    <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
+                      <p className="text-xs font-semibold text-[#9CA3AF]">
+                        No business given recorded for selected period
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {lastMonthContributors.topBusinessGiven.map(item => {
+                        const isItemSelected =
+                          selectedContributorSlot === 'business_given' &&
+                          selectedMemberId === item.memberId;
+                        return (
+                          <div
+                            key={item.memberId}
                             className={cn(
-                              'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
-                              getRankBadgeStyle(item.rank)
+                              'w-full rounded-xl bg-[#111827] border overflow-hidden transition-all',
+                              isItemSelected
+                                ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
+                                : 'border-white/5 hover:border-emerald-500/30'
                             )}
                           >
-                            {item.rank > 0 ? `#${item.rank}` : '—'}
-                          </span>
-                          <div className="min-w-0">
-                            <span className="text-sm font-bold text-white truncate block">
-                              {item.name}
-                            </span>
-                            <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
-                              {item.companyName} • {item.businessCategory}
-                            </span>
-                            <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                              {item.count} {item.count === 1 ? 'Business Slip' : 'Business Slips'}
-                            </span>
+                            <button
+                              type="button"
+                              aria-expanded={isItemSelected}
+                              onClick={() =>
+                                selectContributorMember(item.memberId, 'business_given', 'business_given')
+                              }
+                              className={cn(
+                                'w-full text-left flex items-center justify-between gap-3 p-3.5 transition-colors cursor-pointer',
+                                isItemSelected && 'bg-emerald-500/[0.05]'
+                              )}
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <span
+                                  className={cn(
+                                    'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                                    getRankBadgeStyle(item.rank)
+                                  )}
+                                >
+                                  {item.rank > 0 ? `#${item.rank}` : '—'}
+                                </span>
+                                <div className="min-w-0">
+                                  <span className="text-sm font-bold text-white truncate block">
+                                    {item.name}
+                                  </span>
+                                  <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                                    {item.companyName} • {item.businessCategory}
+                                  </span>
+                                  <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                                    {item.count} {item.count === 1 ? 'Business Slip' : 'Business Slips'}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="text-xs sm:text-sm font-extrabold text-emerald-400 shrink-0 underline decoration-emerald-400/40 underline-offset-2">
+                                ₹{item.amount.toLocaleString('en-IN')}
+                              </span>
+                            </button>
+                            {isItemSelected && renderContributorMemberExpandedPanel()}
                           </div>
-                        </div>
-                        <span className="text-xs sm:text-sm font-extrabold text-emerald-400 shrink-0 underline decoration-emerald-400/40 underline-offset-2">
-                          ₹{item.amount.toLocaleString('en-IN')}
-                        </span>
-                      </button>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
 
             {/* C. TOP VISITOR GOT IN */}
-            <div
-              className={cn(
-                'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
-                selectedContributorDrilldown?.type === 'visitors'
-                  ? 'border-blue-500/60 ring-1 ring-blue-500/30'
-                  : 'border-white/5 hover:border-blue-500/30'
-              )}
-            >
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedContributorDrilldown(prev =>
-                    prev?.type === 'visitors' && !prev.memberId
-                      ? null
-                      : { type: 'visitors', memberId: null }
-                  )
-                }
-                className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
-              >
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
-                    <UserPlus size={16} />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-blue-400 transition-colors">
-                      Top Visitor Got In
-                    </h3>
-                    <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                      Total: {lastMonthContributors.totals.totalVisitors} • Click to view all
+            {(() => {
+              const isCardExpanded =
+                selectedContributorCategoryAll === 'visitors' ||
+                selectedContributorSlot === 'visitors';
+              return (
+                <div
+                  className={cn(
+                    'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                    isCardExpanded
+                      ? 'lg:col-span-3 border-blue-500/60 ring-1 ring-blue-500/30'
+                      : 'border-white/5 hover:border-blue-500/30'
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={selectedContributorCategoryAll === 'visitors'}
+                    onClick={() => toggleContributorCategoryAll('visitors')}
+                    className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
+                        <UserPlus size={16} />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-blue-400 transition-colors">
+                          Top Visitor Got In
+                        </h3>
+                        <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                          Total: {lastMonthContributors.totals.totalVisitors} • Click to view all
+                        </span>
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-lg bg-blue-500/10 border border-blue-500/25 text-[10px] font-black text-blue-400 uppercase tracking-wider shrink-0">
+                      {lastMonthContributors.totals.totalVisitors}
                     </span>
-                  </div>
-                </div>
-                <span className="px-2 py-0.5 rounded-lg bg-blue-500/10 border border-blue-500/25 text-[10px] font-black text-blue-400 uppercase tracking-wider shrink-0">
-                  {lastMonthContributors.totals.totalVisitors}
-                </span>
-              </button>
+                  </button>
 
-              {lastMonthContributors.topVisitors.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
-                  <p className="text-xs font-semibold text-[#9CA3AF]">
-                    No visitors recorded for selected period
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {lastMonthContributors.topVisitors.map(item => {
-                    const isItemSelected =
-                      selectedContributorDrilldown?.type === 'visitors' &&
-                      selectedContributorDrilldown.memberId === item.memberId;
-                    return (
-                      <button
-                        key={item.memberId}
-                        type="button"
-                        onClick={() =>
-                          setSelectedContributorDrilldown(prev =>
-                            prev?.type === 'visitors' && prev.memberId === item.memberId
-                              ? null
-                              : { type: 'visitors', memberId: item.memberId }
-                          )
-                        }
-                        className={cn(
-                          'w-full text-left flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#111827] border transition-all cursor-pointer',
-                          isItemSelected
-                            ? 'border-blue-500/60 ring-1 ring-blue-500/30'
-                            : 'border-white/5 hover:border-blue-500/30'
-                        )}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <span
+                  {selectedContributorCategoryAll === 'visitors' && contributorCategoryAllDataset && (
+                    <div className="mb-4">
+                      <InlinePerformanceDrilldown
+                        dataset={contributorCategoryAllDataset}
+                        onClose={() => setSelectedContributorCategoryAll(null)}
+                        onSelectTab={(tab) => {
+                          if (tab === 'referrals' || tab === 'business_given' || tab === 'visitors') {
+                            setSelectedContributorCategoryAll(tab);
+                          }
+                        }}
+                        accentColor="blue"
+                        generatedBy={profile?.name || 'Member'}
+                      />
+                    </div>
+                  )}
+
+                  {lastMonthContributors.topVisitors.length === 0 ? (
+                    <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
+                      <p className="text-xs font-semibold text-[#9CA3AF]">
+                        No visitors recorded for selected period
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {lastMonthContributors.topVisitors.map(item => {
+                        const isItemSelected =
+                          selectedContributorSlot === 'visitors' &&
+                          selectedMemberId === item.memberId;
+                        return (
+                          <div
+                            key={item.memberId}
                             className={cn(
-                              'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
-                              getRankBadgeStyle(item.rank)
+                              'w-full rounded-xl bg-[#111827] border overflow-hidden transition-all',
+                              isItemSelected
+                                ? 'border-blue-500/60 ring-1 ring-blue-500/30'
+                                : 'border-white/5 hover:border-blue-500/30'
                             )}
                           >
-                            {item.rank > 0 ? `#${item.rank}` : '—'}
-                          </span>
-                          <div className="min-w-0">
-                            <span className="text-sm font-bold text-white truncate block">
-                              {item.name}
-                            </span>
-                            <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
-                              {item.companyName} • {item.businessCategory}
-                            </span>
+                            <button
+                              type="button"
+                              aria-expanded={isItemSelected}
+                              onClick={() =>
+                                selectContributorMember(item.memberId, 'visitors', 'visitors')
+                              }
+                              className={cn(
+                                'w-full text-left flex items-center justify-between gap-3 p-3.5 transition-colors cursor-pointer',
+                                isItemSelected && 'bg-blue-500/[0.05]'
+                              )}
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <span
+                                  className={cn(
+                                    'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                                    getRankBadgeStyle(item.rank)
+                                  )}
+                                >
+                                  {item.rank > 0 ? `#${item.rank}` : '—'}
+                                </span>
+                                <div className="min-w-0">
+                                  <span className="text-sm font-bold text-white truncate block">
+                                    {item.name}
+                                  </span>
+                                  <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                                    {item.companyName} • {item.businessCategory}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="text-xs sm:text-sm font-extrabold text-blue-400 shrink-0 underline decoration-blue-400/40 underline-offset-2">
+                                {item.count} {item.count === 1 ? 'Visitor' : 'Visitors'}
+                              </span>
+                            </button>
+                            {isItemSelected && renderContributorMemberExpandedPanel()}
                           </div>
-                        </div>
-                        <span className="text-xs sm:text-sm font-extrabold text-blue-400 shrink-0 underline decoration-blue-400/40 underline-offset-2">
-                          {item.count} {item.count === 1 ? 'Visitor' : 'Visitors'}
-                        </span>
-                      </button>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
           </div>
-
-          {/* Inline Detailed Data Table directly below Top Referral / Top Business Given / Top Visitor Got In */}
-          {contributorDrilldownDataset && (
-            <InlinePerformanceDrilldown
-              dataset={contributorDrilldownDataset}
-              onClose={() => setSelectedContributorDrilldown(null)}
-              onSelectTab={(tab) => {
-                if (tab === 'referrals' || tab === 'business_given' || tab === 'visitors') {
-                  setSelectedContributorDrilldown(prev => ({
-                    type: tab,
-                    memberId: prev?.memberId || null,
-                  }));
-                }
-              }}
-              onClearMemberFilter={() =>
-                setSelectedContributorDrilldown(prev =>
-                  prev ? { type: prev.type, memberId: null } : null
-                )
-              }
-              accentColor={
-                selectedContributorDrilldown?.type === 'business_given'
-                  ? 'emerald'
-                  : selectedContributorDrilldown?.type === 'visitors'
-                    ? 'blue'
-                    : 'red'
-              }
-              generatedBy={profile?.name || 'Member'}
-            />
-          )}
 
           {/* Complete Contribution List & Totals */}
           {lastMonthContributors.allMemberContributions.length > 0 && (
@@ -3202,14 +3462,19 @@ export function Reports() {
                     Complete Member Contribution List ({lastMonthContributors.allMemberContributions.length} Members)
                   </h3>
                   <p className="text-[11px] text-[#9CA3AF] font-medium">
-                    Click any member name or count below to view underlying records • Total Business: ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                    Click any member name or count below to expand their details inline • Total Business: ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
                   </p>
                 </div>
                 <span className="text-[11px] font-bold text-emerald-400">
                   {lastMonthContributors.totals.totalSlips} Slips • {lastMonthContributors.totals.totalReferrals} Referrals • {lastMonthContributors.totals.totalVisitors} Visitors
                 </span>
               </div>
-              <div className="max-h-72 overflow-auto custom-scrollbar">
+              <div
+                className={cn(
+                  'overflow-auto custom-scrollbar',
+                  selectedContributorSlot === 'list' && selectedMemberId ? '' : 'max-h-72'
+                )}
+              >
                 <table className="w-full text-left border-collapse min-w-[820px]">
                   <thead className="bg-[#111827] sticky top-0 z-10">
                     <tr className="border-b border-white/10 text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider">
@@ -3227,83 +3492,96 @@ export function Reports() {
                   <tbody className="divide-y divide-white/5 text-xs">
                     {lastMonthContributors.allMemberContributions.map((row) => {
                       const isRowMemberSelected =
-                        selectedContributorDrilldown?.memberId === row.memberId;
+                        selectedContributorSlot === 'list' && selectedMemberId === row.memberId;
+                      const defaultTab: 'referrals' | 'business_given' | 'visitors' =
+                        row.contributionAmount > 0
+                          ? 'business_given'
+                          : row.referralsCount > 0
+                            ? 'referrals'
+                            : 'visitors';
                       return (
-                        <tr
-                          key={row.memberId}
-                          className={cn(
-                            'transition-colors',
-                            isRowMemberSelected ? 'bg-white/[0.06]' : 'hover:bg-white/[0.02]'
+                        <React.Fragment key={row.memberId}>
+                          <tr
+                            onClick={() => selectContributorMember(row.memberId, 'list', defaultTab)}
+                            className={cn(
+                              'transition-colors cursor-pointer',
+                              isRowMemberSelected ? 'bg-white/[0.06]' : 'hover:bg-white/[0.02]'
+                            )}
+                          >
+                            <td className="px-4 py-2.5 text-center font-black text-amber-400">#{row.rank}</td>
+                            <td className="px-4 py-2.5">
+                              <button
+                                type="button"
+                                aria-expanded={isRowMemberSelected}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectContributorMember(row.memberId, 'list', defaultTab);
+                                }}
+                                className="font-bold text-white hover:text-amber-300 underline decoration-white/20 underline-offset-2 cursor-pointer text-left"
+                              >
+                                {row.name}
+                              </button>
+                            </td>
+                            <td className="px-4 py-2.5 text-neutral-300">{row.companyName}</td>
+                            <td className="px-4 py-2.5 text-[#9CA3AF]">{row.businessCategory}</td>
+                            <td className="px-4 py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectContributorMember(row.memberId, 'list', defaultTab, 'referrals');
+                                }}
+                                className="font-semibold text-[#E53935] hover:underline cursor-pointer"
+                              >
+                                {row.referralsCount}
+                              </button>
+                            </td>
+                            <td className="px-4 py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectContributorMember(row.memberId, 'list', defaultTab, 'business_given');
+                                }}
+                                className="font-semibold text-neutral-200 hover:underline cursor-pointer"
+                              >
+                                {row.slipsCount}
+                              </button>
+                            </td>
+                            <td className="px-4 py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectContributorMember(row.memberId, 'list', defaultTab, 'business_given');
+                                }}
+                                className="font-extrabold text-emerald-400 hover:underline cursor-pointer"
+                              >
+                                ₹{Math.round(row.contributionAmount).toLocaleString('en-IN')}
+                              </button>
+                            </td>
+                            <td className="px-4 py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectContributorMember(row.memberId, 'list', defaultTab, 'visitors');
+                                }}
+                                className="font-semibold text-blue-400 hover:underline cursor-pointer"
+                              >
+                                {row.visitorsCount}
+                              </button>
+                            </td>
+                            <td className="px-4 py-2.5 text-neutral-400 whitespace-nowrap">{row.latestDate}</td>
+                          </tr>
+                          {isRowMemberSelected && (
+                            <tr className="bg-[#0B1220]">
+                              <td colSpan={9} className="p-0 border-b border-white/10">
+                                {renderContributorMemberExpandedPanel()}
+                              </td>
+                            </tr>
                           )}
-                        >
-                          <td className="px-4 py-2.5 text-center font-black text-amber-400">#{row.rank}</td>
-                          <td className="px-4 py-2.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSelectedContributorDrilldown({
-                                  type:
-                                    row.contributionAmount > 0
-                                      ? 'business_given'
-                                      : row.referralsCount > 0
-                                        ? 'referrals'
-                                        : 'visitors',
-                                  memberId: row.memberId,
-                                })
-                              }
-                              className="font-bold text-white hover:text-amber-300 underline decoration-white/20 underline-offset-2 cursor-pointer text-left"
-                            >
-                              {row.name}
-                            </button>
-                          </td>
-                          <td className="px-4 py-2.5 text-neutral-300">{row.companyName}</td>
-                          <td className="px-4 py-2.5 text-[#9CA3AF]">{row.businessCategory}</td>
-                          <td className="px-4 py-2.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSelectedContributorDrilldown({ type: 'referrals', memberId: row.memberId })
-                              }
-                              className="font-semibold text-[#E53935] hover:underline cursor-pointer"
-                            >
-                              {row.referralsCount}
-                            </button>
-                          </td>
-                          <td className="px-4 py-2.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSelectedContributorDrilldown({ type: 'business_given', memberId: row.memberId })
-                              }
-                              className="font-semibold text-neutral-200 hover:underline cursor-pointer"
-                            >
-                              {row.slipsCount}
-                            </button>
-                          </td>
-                          <td className="px-4 py-2.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSelectedContributorDrilldown({ type: 'business_given', memberId: row.memberId })
-                              }
-                              className="font-extrabold text-emerald-400 hover:underline cursor-pointer"
-                            >
-                              ₹{Math.round(row.contributionAmount).toLocaleString('en-IN')}
-                            </button>
-                          </td>
-                          <td className="px-4 py-2.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSelectedContributorDrilldown({ type: 'visitors', memberId: row.memberId })
-                              }
-                              className="font-semibold text-blue-400 hover:underline cursor-pointer"
-                            >
-                              {row.visitorsCount}
-                            </button>
-                          </td>
-                          <td className="px-4 py-2.5 text-neutral-400 whitespace-nowrap">{row.latestDate}</td>
-                        </tr>
+                        </React.Fragment>
                       );
                     })}
                   </tbody>
@@ -3316,7 +3594,7 @@ export function Reports() {
                       <td className="px-4 py-3 text-right">
                         <button
                           type="button"
-                          onClick={() => setSelectedContributorDrilldown({ type: 'referrals', memberId: null })}
+                          onClick={() => toggleContributorCategoryAll('referrals')}
                           className="text-[#E53935] hover:underline cursor-pointer"
                         >
                           {lastMonthContributors.totals.totalReferrals}
@@ -3325,7 +3603,7 @@ export function Reports() {
                       <td className="px-4 py-3 text-right">
                         <button
                           type="button"
-                          onClick={() => setSelectedContributorDrilldown({ type: 'business_given', memberId: null })}
+                          onClick={() => toggleContributorCategoryAll('business_given')}
                           className="text-white hover:underline cursor-pointer"
                         >
                           {lastMonthContributors.totals.totalSlips}
@@ -3334,7 +3612,7 @@ export function Reports() {
                       <td className="px-4 py-3 text-right">
                         <button
                           type="button"
-                          onClick={() => setSelectedContributorDrilldown({ type: 'business_given', memberId: null })}
+                          onClick={() => toggleContributorCategoryAll('business_given')}
                           className="text-emerald-400 hover:underline cursor-pointer"
                         >
                           ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
@@ -3343,7 +3621,7 @@ export function Reports() {
                       <td className="px-4 py-3 text-right">
                         <button
                           type="button"
-                          onClick={() => setSelectedContributorDrilldown({ type: 'visitors', memberId: null })}
+                          onClick={() => toggleContributorCategoryAll('visitors')}
                           className="text-blue-400 hover:underline cursor-pointer"
                         >
                           {lastMonthContributors.totals.totalVisitors}
