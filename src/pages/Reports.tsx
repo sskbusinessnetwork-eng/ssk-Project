@@ -1735,21 +1735,21 @@ export function Reports() {
           ? 'blue'
           : 'red';
     return (
-      <div className="border-t border-white/10 p-4 sm:p-5 space-y-4 bg-[#0B1220]">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-white/5">
-          <div className="flex items-center gap-3 min-w-0">
+      <div className="border-t border-white/10 p-3 sm:p-5 space-y-3.5 sm:space-y-4 bg-[#0B1220]">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-3.5 border-b border-white/5">
+          <div className="flex items-start gap-3 min-w-0">
             {selectedContributorSummary.rank > 0 && (
               <span
                 className={cn(
-                  'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                  'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0 mt-0.5',
                   getRankBadgeStyle(selectedContributorSummary.rank)
                 )}
               >
                 #{selectedContributorSummary.rank}
               </span>
             )}
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-white/5 text-neutral-300 border border-white/10">
                   Member Contribution Details
                 </span>
@@ -1759,10 +1759,10 @@ export function Reports() {
                   </span>
                 )}
               </div>
-              <h4 className="text-base sm:text-lg font-black text-white mt-1 truncate">
+              <h4 className="text-base sm:text-lg font-black text-white mt-1.5 leading-snug break-words">
                 {selectedContributorSummary.name}
               </h4>
-              <p className="text-[11px] font-semibold text-[#9CA3AF] truncate">
+              <p className="text-[11px] font-semibold text-[#9CA3AF] leading-relaxed mt-0.5 break-words">
                 {[
                   selectedContributorSummary.companyName,
                   selectedContributorSummary.businessCategory,
@@ -1780,19 +1780,19 @@ export function Reports() {
               setSelectedMemberId(null);
               setSelectedContributorSlot(null);
             }}
-            className="inline-flex items-center gap-1.5 self-start sm:self-center px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer shrink-0"
+            className="inline-flex items-center justify-center gap-1.5 w-full sm:w-auto min-h-[40px] sm:min-h-0 px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer shrink-0"
           >
             <X size={14} />
             <span>Close</span>
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3">
           <button
             type="button"
             onClick={() => setSelectedContributorTab('referrals')}
             className={cn(
-              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
               selectedContributorTab === 'referrals'
                 ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
                 : 'border-white/5 hover:border-[#E53935]/35'
@@ -1801,11 +1801,11 @@ export function Reports() {
             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
               Referrals Given
             </span>
-            <span className="text-lg sm:text-xl font-black text-[#E53935] mt-1 block">
+            <span className="text-lg sm:text-xl font-black text-[#E53935] mt-1 block tabular-nums">
               {selectedContributorSummary.referralsCount}
             </span>
-            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-              Click to view referrals
+            <span className="text-[11px] font-semibold text-[#9CA3AF] block mt-0.5">
+              Tap to view referrals
             </span>
           </button>
 
@@ -1813,7 +1813,7 @@ export function Reports() {
             type="button"
             onClick={() => setSelectedContributorTab('business_given')}
             className={cn(
-              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
               selectedContributorTab === 'business_given'
                 ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
                 : 'border-white/5 hover:border-emerald-500/35'
@@ -1822,12 +1822,12 @@ export function Reports() {
             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
               Business Given
             </span>
-            <span className="text-lg sm:text-xl font-black text-emerald-400 mt-1 block">
+            <span className="text-lg sm:text-xl font-black text-emerald-400 mt-1 block tabular-nums break-words">
               ₹{Math.round(selectedContributorSummary.businessAmount).toLocaleString('en-IN')}
             </span>
-            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+            <span className="text-[11px] font-semibold text-[#9CA3AF] block mt-0.5">
               {selectedContributorSummary.slipsCount}{' '}
-              {selectedContributorSummary.slipsCount === 1 ? 'Slip' : 'Slips'} • Click to view slips
+              {selectedContributorSummary.slipsCount === 1 ? 'Slip' : 'Slips'} • Tap to view slips
             </span>
           </button>
 
@@ -1835,7 +1835,7 @@ export function Reports() {
             type="button"
             onClick={() => setSelectedContributorTab('visitors')}
             className={cn(
-              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
               selectedContributorTab === 'visitors'
                 ? 'border-blue-500/60 ring-1 ring-blue-500/30'
                 : 'border-white/5 hover:border-blue-500/35'
@@ -1844,16 +1844,17 @@ export function Reports() {
             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
               Visitors Got In
             </span>
-            <span className="text-lg sm:text-xl font-black text-blue-400 mt-1 block">
+            <span className="text-lg sm:text-xl font-black text-blue-400 mt-1 block tabular-nums">
               {selectedContributorSummary.visitorsCount}
             </span>
-            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-              Click to view visitors
+            <span className="text-[11px] font-semibold text-[#9CA3AF] block mt-0.5">
+              Tap to view visitors
             </span>
           </button>
         </div>
 
         <InlinePerformanceDrilldown
+          embedded
           dataset={contributorMemberDataset}
           onClose={() => {
             setSelectedMemberId(null);
@@ -2896,7 +2897,7 @@ export function Reports() {
       {/* ====================================================
           2. LAST MONTH CONTRIBUTION (LOGGED-IN USER'S CHAPTER ONLY)
          ==================================================== */}
-      <section className="bg-[#111827] border border-white/5 rounded-[24px] p-5 sm:p-7 shadow-[0_8px_32px_rgba(0,0,0,0.45)] space-y-6">
+      <section className="bg-[#111827] border border-white/5 rounded-[24px] p-3.5 sm:p-6 lg:p-7 shadow-[0_8px_32px_rgba(0,0,0,0.45)] space-y-5 sm:space-y-6">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-white/5 pb-5">
           <div>
             <div className="flex items-center gap-2.5">
@@ -3091,7 +3092,7 @@ export function Reports() {
           </div>
         ) : (
           <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-5">
             {/* A. TOP REFERRAL */}
             {(() => {
               const isCardExpanded =
@@ -3100,7 +3101,7 @@ export function Reports() {
               return (
                 <div
                   className={cn(
-                    'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                    'bg-[#0B1220] border rounded-2xl p-3.5 sm:p-5 flex flex-col transition-all',
                     isCardExpanded
                       ? 'lg:col-span-3 border-[#E53935]/60 ring-1 ring-[#E53935]/30'
                       : 'border-white/5 hover:border-[#E53935]/30'
@@ -3110,22 +3111,22 @@ export function Reports() {
                     type="button"
                     aria-expanded={selectedContributorCategoryAll === 'referrals'}
                     onClick={() => toggleContributorCategoryAll('referrals')}
-                    className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+                    className="w-full text-left flex items-center justify-between gap-2.5 pb-3.5 mb-3.5 sm:mb-4 border-b border-white/5 cursor-pointer group min-h-[48px]"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-8 h-8 rounded-lg bg-[#E53935]/15 border border-[#E53935]/30 flex items-center justify-center text-[#E53935]">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-[#E53935]/15 border border-[#E53935]/30 flex items-center justify-center text-[#E53935] shrink-0">
                         <Share2 size={16} />
                       </div>
-                      <div>
-                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-[#E53935] transition-colors">
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-[#E53935] transition-colors break-words">
                           Top Referral
                         </h3>
-                        <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                          Total: {lastMonthContributors.totals.totalReferrals} • Click to view all
+                        <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block break-words">
+                          Total: {lastMonthContributors.totals.totalReferrals} • Tap to view all
                         </span>
                       </div>
                     </div>
-                    <span className="px-2 py-0.5 rounded-lg bg-[#E53935]/10 border border-[#E53935]/25 text-[10px] font-black text-[#E53935] uppercase tracking-wider shrink-0">
+                    <span className="px-2.5 py-1 rounded-lg bg-[#E53935]/10 border border-[#E53935]/25 text-xs sm:text-[10px] font-black text-[#E53935] uppercase tracking-wider shrink-0 tabular-nums">
                       {lastMonthContributors.totals.totalReferrals}
                     </span>
                   </button>
@@ -3133,6 +3134,7 @@ export function Reports() {
                   {selectedContributorCategoryAll === 'referrals' && contributorCategoryAllDataset && (
                     <div className="mb-4">
                       <InlinePerformanceDrilldown
+                        embedded
                         dataset={contributorCategoryAllDataset}
                         onClose={() => setSelectedContributorCategoryAll(null)}
                         onSelectTab={(tab) => {
@@ -3175,11 +3177,11 @@ export function Reports() {
                                 selectContributorMember(item.memberId, 'referrals', 'referrals')
                               }
                               className={cn(
-                                'w-full text-left flex items-center justify-between gap-3 p-3.5 transition-colors cursor-pointer',
+                                'w-full text-left flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 p-3.5 min-h-[56px] transition-colors cursor-pointer',
                                 isItemSelected && 'bg-[#E53935]/[0.05]'
                               )}
                             >
-                              <div className="flex items-center gap-3 min-w-0">
+                              <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                                 <span
                                   className={cn(
                                     'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
@@ -3188,16 +3190,16 @@ export function Reports() {
                                 >
                                   {item.rank > 0 ? `#${item.rank}` : '—'}
                                 </span>
-                                <div className="min-w-0">
-                                  <span className="text-sm font-bold text-white truncate block">
+                                <div className="min-w-0 flex-1">
+                                  <span className="text-sm font-bold text-white leading-snug break-words block">
                                     {item.name}
                                   </span>
-                                  <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                                  <span className="text-[11px] font-medium text-[#9CA3AF] leading-snug mt-0.5 break-words block">
                                     {item.companyName} • {item.businessCategory}
                                   </span>
                                 </div>
                               </div>
-                              <span className="text-xs sm:text-sm font-extrabold text-[#E53935] shrink-0 underline decoration-[#E53935]/40 underline-offset-2">
+                              <span className="text-xs sm:text-sm font-extrabold text-[#E53935] shrink-0 underline decoration-[#E53935]/40 underline-offset-2 self-start sm:self-center pl-[52px] sm:pl-0 tabular-nums whitespace-nowrap">
                                 {item.count} {item.count === 1 ? 'Referral' : 'Referrals'}
                               </span>
                             </button>
@@ -3219,7 +3221,7 @@ export function Reports() {
               return (
                 <div
                   className={cn(
-                    'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                    'bg-[#0B1220] border rounded-2xl p-3.5 sm:p-5 flex flex-col transition-all',
                     isCardExpanded
                       ? 'lg:col-span-3 border-emerald-500/60 ring-1 ring-emerald-500/30'
                       : 'border-white/5 hover:border-emerald-500/30'
@@ -3229,22 +3231,22 @@ export function Reports() {
                     type="button"
                     aria-expanded={selectedContributorCategoryAll === 'business_given'}
                     onClick={() => toggleContributorCategoryAll('business_given')}
-                    className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+                    className="w-full text-left flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 pb-3.5 mb-3.5 sm:mb-4 border-b border-white/5 cursor-pointer group min-h-[48px]"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
                         <Handshake size={16} />
                       </div>
-                      <div>
-                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-emerald-400 transition-colors">
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-emerald-400 transition-colors break-words">
                           Top Business Given
                         </h3>
-                        <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                          {lastMonthContributors.totals.totalSlips} Slips • Click to view all
+                        <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block break-words">
+                          {lastMonthContributors.totals.totalSlips} Slips • Tap to view all
                         </span>
                       </div>
                     </div>
-                    <span className="px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-black text-emerald-400 uppercase tracking-wider shrink-0">
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs sm:text-[10px] font-black text-emerald-400 uppercase tracking-wider shrink-0 tabular-nums whitespace-nowrap">
                       ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
                     </span>
                   </button>
@@ -3252,6 +3254,7 @@ export function Reports() {
                   {selectedContributorCategoryAll === 'business_given' && contributorCategoryAllDataset && (
                     <div className="mb-4">
                       <InlinePerformanceDrilldown
+                        embedded
                         dataset={contributorCategoryAllDataset}
                         onClose={() => setSelectedContributorCategoryAll(null)}
                         onSelectTab={(tab) => {
@@ -3294,11 +3297,11 @@ export function Reports() {
                                 selectContributorMember(item.memberId, 'business_given', 'business_given')
                               }
                               className={cn(
-                                'w-full text-left flex items-center justify-between gap-3 p-3.5 transition-colors cursor-pointer',
+                                'w-full text-left flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 p-3.5 min-h-[56px] transition-colors cursor-pointer',
                                 isItemSelected && 'bg-emerald-500/[0.05]'
                               )}
                             >
-                              <div className="flex items-center gap-3 min-w-0">
+                              <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                                 <span
                                   className={cn(
                                     'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
@@ -3307,19 +3310,19 @@ export function Reports() {
                                 >
                                   {item.rank > 0 ? `#${item.rank}` : '—'}
                                 </span>
-                                <div className="min-w-0">
-                                  <span className="text-sm font-bold text-white truncate block">
+                                <div className="min-w-0 flex-1">
+                                  <span className="text-sm font-bold text-white leading-snug break-words block">
                                     {item.name}
                                   </span>
-                                  <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                                  <span className="text-[11px] font-medium text-[#9CA3AF] leading-snug mt-0.5 break-words block">
                                     {item.companyName} • {item.businessCategory}
                                   </span>
-                                  <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                                  <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] mt-0.5 block">
                                     {item.count} {item.count === 1 ? 'Business Slip' : 'Business Slips'}
                                   </span>
                                 </div>
                               </div>
-                              <span className="text-xs sm:text-sm font-extrabold text-emerald-400 shrink-0 underline decoration-emerald-400/40 underline-offset-2">
+                              <span className="text-sm font-extrabold text-emerald-400 shrink-0 underline decoration-emerald-400/40 underline-offset-2 self-start sm:self-center pl-[52px] sm:pl-0 tabular-nums whitespace-nowrap">
                                 ₹{item.amount.toLocaleString('en-IN')}
                               </span>
                             </button>
@@ -3341,7 +3344,7 @@ export function Reports() {
               return (
                 <div
                   className={cn(
-                    'bg-[#0B1220] border rounded-2xl p-5 flex flex-col transition-all',
+                    'bg-[#0B1220] border rounded-2xl p-3.5 sm:p-5 flex flex-col transition-all',
                     isCardExpanded
                       ? 'lg:col-span-3 border-blue-500/60 ring-1 ring-blue-500/30'
                       : 'border-white/5 hover:border-blue-500/30'
@@ -3351,22 +3354,22 @@ export function Reports() {
                     type="button"
                     aria-expanded={selectedContributorCategoryAll === 'visitors'}
                     onClick={() => toggleContributorCategoryAll('visitors')}
-                    className="w-full text-left flex items-center justify-between pb-3.5 mb-4 border-b border-white/5 cursor-pointer group"
+                    className="w-full text-left flex items-center justify-between gap-2.5 pb-3.5 mb-3.5 sm:mb-4 border-b border-white/5 cursor-pointer group min-h-[48px]"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-8 h-8 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
                         <UserPlus size={16} />
                       </div>
-                      <div>
-                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-blue-400 transition-colors">
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-black text-white uppercase tracking-wider group-hover:text-blue-400 transition-colors break-words">
                           Top Visitor Got In
                         </h3>
-                        <span className="text-[10px] font-semibold text-[#9CA3AF] block">
-                          Total: {lastMonthContributors.totals.totalVisitors} • Click to view all
+                        <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block break-words">
+                          Total: {lastMonthContributors.totals.totalVisitors} • Tap to view all
                         </span>
                       </div>
                     </div>
-                    <span className="px-2 py-0.5 rounded-lg bg-blue-500/10 border border-blue-500/25 text-[10px] font-black text-blue-400 uppercase tracking-wider shrink-0">
+                    <span className="px-2.5 py-1 rounded-lg bg-blue-500/10 border border-blue-500/25 text-xs sm:text-[10px] font-black text-blue-400 uppercase tracking-wider shrink-0 tabular-nums">
                       {lastMonthContributors.totals.totalVisitors}
                     </span>
                   </button>
@@ -3374,6 +3377,7 @@ export function Reports() {
                   {selectedContributorCategoryAll === 'visitors' && contributorCategoryAllDataset && (
                     <div className="mb-4">
                       <InlinePerformanceDrilldown
+                        embedded
                         dataset={contributorCategoryAllDataset}
                         onClose={() => setSelectedContributorCategoryAll(null)}
                         onSelectTab={(tab) => {
@@ -3416,11 +3420,11 @@ export function Reports() {
                                 selectContributorMember(item.memberId, 'visitors', 'visitors')
                               }
                               className={cn(
-                                'w-full text-left flex items-center justify-between gap-3 p-3.5 transition-colors cursor-pointer',
+                                'w-full text-left flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 p-3.5 min-h-[56px] transition-colors cursor-pointer',
                                 isItemSelected && 'bg-blue-500/[0.05]'
                               )}
                             >
-                              <div className="flex items-center gap-3 min-w-0">
+                              <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                                 <span
                                   className={cn(
                                     'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
@@ -3429,16 +3433,16 @@ export function Reports() {
                                 >
                                   {item.rank > 0 ? `#${item.rank}` : '—'}
                                 </span>
-                                <div className="min-w-0">
-                                  <span className="text-sm font-bold text-white truncate block">
+                                <div className="min-w-0 flex-1">
+                                  <span className="text-sm font-bold text-white leading-snug break-words block">
                                     {item.name}
                                   </span>
-                                  <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                                  <span className="text-[11px] font-medium text-[#9CA3AF] leading-snug mt-0.5 break-words block">
                                     {item.companyName} • {item.businessCategory}
                                   </span>
                                 </div>
                               </div>
-                              <span className="text-xs sm:text-sm font-extrabold text-blue-400 shrink-0 underline decoration-blue-400/40 underline-offset-2">
+                              <span className="text-xs sm:text-sm font-extrabold text-blue-400 shrink-0 underline decoration-blue-400/40 underline-offset-2 self-start sm:self-center pl-[52px] sm:pl-0 tabular-nums whitespace-nowrap">
                                 {item.count} {item.count === 1 ? 'Visitor' : 'Visitors'}
                               </span>
                             </button>
@@ -3456,22 +3460,193 @@ export function Reports() {
           {/* Complete Contribution List & Totals */}
           {lastMonthContributors.allMemberContributions.length > 0 && (
             <div className="bg-[#0B1220] border border-white/5 rounded-2xl overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-white/5">
-                <div>
-                  <h3 className="text-xs sm:text-sm font-black text-white uppercase tracking-wider">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3.5 sm:px-5 py-3.5 border-b border-white/5">
+                <div className="min-w-0">
+                  <h3 className="text-xs sm:text-sm font-black text-white uppercase tracking-wider break-words">
                     Complete Member Contribution List ({lastMonthContributors.allMemberContributions.length} Members)
                   </h3>
-                  <p className="text-[11px] text-[#9CA3AF] font-medium">
-                    Click any member name or count below to expand their details inline • Total Business: ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                  <p className="text-[11px] text-[#9CA3AF] font-medium leading-relaxed mt-0.5 break-words">
+                    Tap any member card or count below to expand their details inline • Total Business: ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
                   </p>
                 </div>
-                <span className="text-[11px] font-bold text-emerald-400">
+                <span className="text-[11px] font-bold text-emerald-400 shrink-0 tabular-nums">
                   {lastMonthContributors.totals.totalSlips} Slips • {lastMonthContributors.totals.totalReferrals} Referrals • {lastMonthContributors.totals.totalVisitors} Visitors
                 </span>
               </div>
+
+              {/* Mobile Single-Column Card List (< 640px) — Zero Horizontal Scroll */}
+              <div className="sm:hidden p-3 space-y-2.5">
+                {lastMonthContributors.allMemberContributions.map((row) => {
+                  const isRowMemberSelected =
+                    selectedContributorSlot === 'list' && selectedMemberId === row.memberId;
+                  const defaultTab: 'referrals' | 'business_given' | 'visitors' =
+                    row.contributionAmount > 0
+                      ? 'business_given'
+                      : row.referralsCount > 0
+                        ? 'referrals'
+                        : 'visitors';
+                  return (
+                    <div
+                      key={row.memberId}
+                      className={cn(
+                        'rounded-xl bg-[#111827] border overflow-hidden transition-all',
+                        isRowMemberSelected
+                          ? 'border-amber-500/50 ring-1 ring-amber-500/25'
+                          : 'border-white/10'
+                      )}
+                    >
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={isRowMemberSelected}
+                        onClick={() => selectContributorMember(row.memberId, 'list', defaultTab)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            selectContributorMember(row.memberId, 'list', defaultTab);
+                          }
+                        }}
+                        className={cn(
+                          'p-3.5 space-y-3 cursor-pointer transition-colors',
+                          isRowMemberSelected && 'bg-white/[0.04]'
+                        )}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <span
+                            className={cn(
+                              'px-2.5 py-1 rounded-lg text-xs font-black border shrink-0',
+                              getRankBadgeStyle(row.rank)
+                            )}
+                          >
+                            #{row.rank}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-bold text-white leading-snug break-words">
+                              {row.name}
+                            </p>
+                            <p className="text-[11px] font-medium text-[#9CA3AF] leading-snug mt-0.5 break-words">
+                              {row.companyName} • {row.businessCategory}
+                            </p>
+                            {row.latestDate && (
+                              <p className="text-[10px] font-semibold text-neutral-400 mt-1">
+                                Latest: {row.latestDate}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 pt-2.5 border-t border-white/5">
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                selectContributorMember(row.memberId, 'list', defaultTab, 'referrals');
+                              }}
+                              className="text-left rounded-lg bg-[#0B1220] border border-white/5 hover:border-[#E53935]/40 px-3 py-2 min-h-[48px] transition-colors cursor-pointer"
+                            >
+                              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase block">
+                                Referrals
+                              </span>
+                              <span className="text-sm font-extrabold text-[#E53935] tabular-nums block mt-0.5">
+                                {row.referralsCount}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                selectContributorMember(row.memberId, 'list', defaultTab, 'visitors');
+                              }}
+                              className="text-left rounded-lg bg-[#0B1220] border border-white/5 hover:border-blue-500/40 px-3 py-2 min-h-[48px] transition-colors cursor-pointer"
+                            >
+                              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase block">
+                                Visitors
+                              </span>
+                              <span className="text-sm font-extrabold text-blue-400 tabular-nums block mt-0.5">
+                                {row.visitorsCount}
+                              </span>
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectContributorMember(row.memberId, 'list', defaultTab, 'business_given');
+                            }}
+                            className="w-full text-left rounded-lg bg-[#0B1220] border border-white/5 hover:border-emerald-500/40 px-3 py-2.5 min-h-[48px] flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                          >
+                            <div>
+                              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase block">
+                                Contribution (INR)
+                              </span>
+                              <span className="text-[11px] font-semibold text-neutral-300 block">
+                                {row.slipsCount} {row.slipsCount === 1 ? 'Slip' : 'Slips'}
+                              </span>
+                            </div>
+                            <span className="text-sm font-black text-emerald-400 tabular-nums whitespace-nowrap">
+                              ₹{Math.round(row.contributionAmount).toLocaleString('en-IN')}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                      {isRowMemberSelected && renderContributorMemberExpandedPanel()}
+                    </div>
+                  );
+                })}
+
+                {/* Mobile Totals Summary Card */}
+                <div className="rounded-xl bg-[#111827] border border-white/10 p-3.5 space-y-2.5">
+                  <p className="text-xs font-black text-white uppercase tracking-wider">
+                    TOTAL ({lastMonthContributors.totals.totalMembers} Members)
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleContributorCategoryAll('referrals')}
+                      className="text-left rounded-lg bg-[#0B1220] border border-white/5 px-3 py-2 min-h-[44px] cursor-pointer"
+                    >
+                      <span className="text-[10px] font-bold text-[#9CA3AF] uppercase block">
+                        Referrals
+                      </span>
+                      <span className="text-sm font-black text-[#E53935] tabular-nums">
+                        {lastMonthContributors.totals.totalReferrals}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleContributorCategoryAll('visitors')}
+                      className="text-left rounded-lg bg-[#0B1220] border border-white/5 px-3 py-2 min-h-[44px] cursor-pointer"
+                    >
+                      <span className="text-[10px] font-bold text-[#9CA3AF] uppercase block">
+                        Visitors
+                      </span>
+                      <span className="text-sm font-black text-blue-400 tabular-nums">
+                        {lastMonthContributors.totals.totalVisitors}
+                      </span>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => toggleContributorCategoryAll('business_given')}
+                    className="w-full text-left rounded-lg bg-[#0B1220] border border-emerald-500/20 px-3 py-2.5 min-h-[44px] flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="text-[11px] font-bold text-neutral-200">
+                      {lastMonthContributors.totals.totalSlips} Business Slips
+                    </span>
+                    <span className="text-sm font-black text-emerald-400 tabular-nums whitespace-nowrap">
+                      ₹{Math.round(lastMonthContributors.totals.totalAmount).toLocaleString('en-IN')}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Desktop / Tablet Table View (>= 640px) */}
               <div
                 className={cn(
-                  'overflow-auto custom-scrollbar',
+                  'hidden sm:block overflow-auto custom-scrollbar',
                   selectedContributorSlot === 'list' && selectedMemberId ? '' : 'max-h-72'
                 )}
               >
@@ -4248,7 +4423,7 @@ export function Reports() {
       {/* ====================================================
           5. TOP PERFORMANCE OF THE WEEK (LAST COMPLETED WEEK — LOGGED-IN CHAPTER)
          ==================================================== */}
-      <section className="bg-[#111827] border border-white/5 rounded-[24px] p-5 sm:p-7 shadow-[0_8px_32px_rgba(0,0,0,0.45)] space-y-6">
+      <section className="bg-[#111827] border border-white/5 rounded-[24px] p-3.5 sm:p-6 lg:p-7 shadow-[0_8px_32px_rgba(0,0,0,0.45)] space-y-5 sm:space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/5 pb-5">
           <div>
             <div className="flex items-center gap-2.5">
@@ -4474,40 +4649,39 @@ export function Reports() {
                         }
                       }}
                       className={cn(
-                        'w-full text-left p-4 flex items-center justify-between gap-3 transition-colors cursor-pointer',
+                        'w-full text-left p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors cursor-pointer',
                         isSelected && 'bg-amber-500/[0.04]'
                       )}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                         <span className={cn('px-2.5 py-1 rounded-lg text-xs font-black border shrink-0', getRankBadgeStyle(performer.rank))}>
                           #{performer.rank}
                         </span>
-                        <div className="min-w-0">
-                          <span className="text-sm font-bold text-white hover:text-amber-300 truncate block">
+                        <div className="min-w-0 flex-1">
+                          <span className="text-sm font-bold text-white hover:text-amber-300 leading-snug break-words block">
                             {performer.name}
                           </span>
-                          <span className="text-[11px] font-medium text-[#9CA3AF] truncate block">
+                          <span className="text-[11px] font-medium text-[#9CA3AF] leading-snug mt-0.5 break-words block">
                             {performer.businessName} • {performer.category}
                           </span>
-                          <div className="flex flex-wrap items-center gap-2 mt-1">
+                          <div className="flex flex-wrap items-center gap-2 mt-2">
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 selectTopPerformerSmart(performer, 'tasks');
                               }}
-                              className="text-[10px] font-bold text-amber-400 hover:underline cursor-pointer"
+                              className="inline-flex items-center min-h-[28px] px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/20 text-[11px] sm:text-[10px] font-bold text-amber-400 hover:underline cursor-pointer tabular-nums"
                             >
                               Tasks: {performer.completedTasks}/{performer.totalTasks}
                             </button>
-                            <span className="text-[10px] text-[#9CA3AF]">•</span>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 selectTopPerformerSmart(performer, 'referrals');
                               }}
-                              className="text-[10px] font-bold text-[#E53935] hover:underline cursor-pointer"
+                              className="inline-flex items-center min-h-[28px] px-2 py-0.5 rounded-md bg-[#E53935]/10 border border-[#E53935]/20 text-[11px] sm:text-[10px] font-bold text-[#E53935] hover:underline cursor-pointer tabular-nums"
                             >
                               Refs: {performer.referralsCount}
                             </button>
@@ -4520,31 +4694,34 @@ export function Reports() {
                           e.stopPropagation();
                           selectTopPerformerSmart(performer, 'tasks');
                         }}
-                        className="text-right shrink-0 cursor-pointer"
+                        className="flex sm:block items-center justify-between w-full sm:w-auto pt-2.5 sm:pt-0 border-t sm:border-t-0 border-white/5 text-left sm:text-right shrink-0 cursor-pointer"
                       >
-                        <span className="text-sm font-black text-emerald-400 block">
+                        <span className="text-[10px] font-semibold text-[#9CA3AF] uppercase sm:hidden">
+                          Growth Score
+                        </span>
+                        <span className="text-sm font-black text-emerald-400 block tabular-nums">
                           {performer.growthScore}%
                         </span>
-                        <span className="text-[10px] font-semibold text-[#9CA3AF] uppercase">
+                        <span className="hidden sm:block text-[10px] font-semibold text-[#9CA3AF] uppercase">
                           Growth Score
                         </span>
                       </button>
                     </div>
 
                     {isSelected && performerDataset && (
-                      <div className="border-t border-amber-500/20 p-5 sm:p-6 space-y-5 bg-[#0B1220]">
-                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-white/5">
-                          <div className="flex items-center gap-4 min-w-0">
+                      <div className="border-t border-amber-500/20 p-3.5 sm:p-5 md:p-6 space-y-4 sm:space-y-5 bg-[#0B1220]">
+                        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-white/5">
+                          <div className="flex items-start gap-3 sm:gap-4 min-w-0 flex-1">
                             <div className="relative shrink-0">
                               {performer.photoURL ? (
                                 <img
                                   src={performer.photoURL}
                                   alt={performer.name}
-                                  className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover border-2 border-amber-500/40"
+                                  className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl object-cover border-2 border-amber-500/40"
                                   referrerPolicy="no-referrer"
                                 />
                               ) : (
-                                <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/15 border-2 border-amber-500/30 flex items-center justify-center text-amber-400 text-lg sm:text-xl font-black">
+                                <div className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/15 border-2 border-amber-500/30 flex items-center justify-center text-amber-400 text-base sm:text-xl font-black">
                                   {performer.name
                                     .split(' ')
                                     .filter(Boolean)
@@ -4553,13 +4730,13 @@ export function Reports() {
                                     .join('')}
                                 </div>
                               )}
-                              <span className="absolute -top-2 -right-2 px-2 py-0.5 rounded-lg bg-amber-500 text-neutral-950 text-[10px] font-black shadow">
+                              <span className="absolute -top-1.5 -right-1.5 sm:-top-2 sm:-right-2 px-1.5 sm:px-2 py-0.5 rounded-lg bg-amber-500 text-neutral-950 text-[10px] font-black shadow">
                                 #{performer.rank}
                               </span>
                             </div>
 
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/15 text-amber-400 border border-amber-500/30">
                                   Top Performer of the Week
                                 </span>
@@ -4572,10 +4749,10 @@ export function Reports() {
                                   {performer.status}
                                 </span>
                               </div>
-                              <h3 className="text-lg sm:text-2xl font-black text-white mt-1.5 truncate">
+                              <h3 className="text-lg sm:text-2xl font-black text-white mt-1.5 leading-snug break-words">
                                 {performer.name}
                               </h3>
-                              <p className="text-xs font-semibold text-[#9CA3AF] truncate mt-0.5">
+                              <p className="text-xs font-semibold text-[#9CA3AF] leading-relaxed mt-1 break-words">
                                 {performer.businessName
                                   ? `${performer.businessName} • `
                                   : ''}
@@ -4584,22 +4761,22 @@ export function Reports() {
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-3 shrink-0">
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 w-full md:w-auto shrink-0">
                             {/* Growth Score Badge */}
-                            <div className="bg-[#111827] border border-emerald-500/30 rounded-2xl px-5 py-3.5 flex items-center justify-between md:justify-end gap-4">
-                              <div>
+                            <div className="bg-[#111827] border border-emerald-500/30 rounded-2xl px-4 sm:px-5 py-3 sm:py-3.5 flex items-center justify-between gap-4 flex-1 sm:flex-none">
+                              <div className="min-w-0">
                                 <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                                   Growth Score
                                 </span>
-                                <span className="text-2xl sm:text-3xl font-black text-emerald-400 mt-0.5 block">
+                                <span className="text-2xl sm:text-3xl font-black text-emerald-400 mt-0.5 block tabular-nums">
                                   {performer.growthScore}%
                                 </span>
-                                <span className="text-[10px] font-semibold text-[#9CA3AF] block">
+                                <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block">
                                   Tasks: {performer.completedTasks} /{' '}
                                   {performer.totalTasks} completed
                                 </span>
                               </div>
-                              <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                              <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
                                 <TrendingUp size={22} />
                               </div>
                             </div>
@@ -4607,7 +4784,7 @@ export function Reports() {
                             <button
                               type="button"
                               onClick={() => setSelectedTopPerformerId(null)}
-                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer"
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer shrink-0"
                             >
                               <X size={14} />
                               <span>Close</span>
@@ -4615,13 +4792,13 @@ export function Reports() {
                           </div>
                         </div>
 
-                        {/* Clickable Weekly Metric Counts */}
-                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                        {/* Clickable Weekly Metric Counts — Single Column on Mobile */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3">
                           <button
                             type="button"
                             onClick={() => setSelectedTopPerformerTab('tasks')}
                             className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
                               selectedTopPerformerTab === 'tasks'
                                 ? 'border-amber-500/60 ring-1 ring-amber-500/30'
                                 : 'border-white/5 hover:border-amber-500/35'
@@ -4630,11 +4807,11 @@ export function Reports() {
                             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                               Tasks Completed
                             </span>
-                            <span className="text-lg sm:text-xl font-black text-amber-400 mt-1 block">
+                            <span className="text-lg sm:text-xl font-black text-amber-400 mt-1 block tabular-nums">
                               {performer.completedTasks} / {performer.totalTasks}
                             </span>
-                            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Click to view tasks
+                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+                              Tap to view tasks
                             </span>
                           </button>
 
@@ -4642,7 +4819,7 @@ export function Reports() {
                             type="button"
                             onClick={() => setSelectedTopPerformerTab('referrals')}
                             className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
                               selectedTopPerformerTab === 'referrals'
                                 ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
                                 : 'border-white/5 hover:border-[#E53935]/35'
@@ -4651,11 +4828,11 @@ export function Reports() {
                             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                               Referrals Given
                             </span>
-                            <span className="text-lg sm:text-xl font-black text-[#E53935] mt-1 block">
+                            <span className="text-lg sm:text-xl font-black text-[#E53935] mt-1 block tabular-nums">
                               {performer.referralsCount}
                             </span>
-                            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Click to view referrals
+                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+                              Tap to view referrals
                             </span>
                           </button>
 
@@ -4663,7 +4840,7 @@ export function Reports() {
                             type="button"
                             onClick={() => setSelectedTopPerformerTab('business_given')}
                             className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
                               selectedTopPerformerTab === 'business_given'
                                 ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
                                 : 'border-white/5 hover:border-emerald-500/35'
@@ -4672,11 +4849,11 @@ export function Reports() {
                             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                               Business Given
                             </span>
-                            <span className="text-lg sm:text-xl font-black text-emerald-400 mt-1 block">
+                            <span className="text-lg sm:text-xl font-black text-emerald-400 mt-1 block tabular-nums break-words">
                               ₹{performer.businessAmount.toLocaleString('en-IN')}
                             </span>
-                            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              {performer.businessSlipsCount} {performer.businessSlipsCount === 1 ? 'slip' : 'slips'} • Click
+                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+                              {performer.businessSlipsCount} {performer.businessSlipsCount === 1 ? 'slip' : 'slips'} • Tap to view
                             </span>
                           </button>
 
@@ -4684,7 +4861,7 @@ export function Reports() {
                             type="button"
                             onClick={() => setSelectedTopPerformerTab('one_to_ones')}
                             className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 transition-all cursor-pointer',
+                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
                               selectedTopPerformerTab === 'one_to_ones'
                                 ? 'border-purple-500/60 ring-1 ring-purple-500/30'
                                 : 'border-white/5 hover:border-purple-500/35'
@@ -4693,11 +4870,11 @@ export function Reports() {
                             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                               1-to-1 Meetings
                             </span>
-                            <span className="text-lg sm:text-xl font-black text-purple-400 mt-1 block">
+                            <span className="text-lg sm:text-xl font-black text-purple-400 mt-1 block tabular-nums">
                               {performer.oneToOnesCount}
                             </span>
-                            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Click to view 1-to-1s
+                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+                              Tap to view 1-to-1s
                             </span>
                           </button>
 
@@ -4705,7 +4882,7 @@ export function Reports() {
                             type="button"
                             onClick={() => setSelectedTopPerformerTab('visitors')}
                             className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 col-span-2 sm:col-span-1 transition-all cursor-pointer',
+                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] sm:col-span-2 md:col-span-1 transition-all cursor-pointer',
                               selectedTopPerformerTab === 'visitors'
                                 ? 'border-blue-500/60 ring-1 ring-blue-500/30'
                                 : 'border-white/5 hover:border-blue-500/35'
@@ -4714,17 +4891,18 @@ export function Reports() {
                             <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
                               Visitors (Present)
                             </span>
-                            <span className="text-lg sm:text-xl font-black text-blue-400 mt-1 block">
+                            <span className="text-lg sm:text-xl font-black text-blue-400 mt-1 block tabular-nums">
                               {performer.visitorsCount}
                             </span>
-                            <span className="text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Click to view visitors
+                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
+                              Tap to view visitors
                             </span>
                           </button>
                         </div>
 
                         {/* Detailed Weekly Activity Table for Selected Member */}
                         <InlinePerformanceDrilldown
+                          embedded
                           dataset={performerDataset}
                           onClose={() => setSelectedTopPerformerId(null)}
                           onSelectTab={(tab) => {

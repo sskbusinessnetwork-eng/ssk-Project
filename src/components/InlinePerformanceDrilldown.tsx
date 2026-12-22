@@ -25,6 +25,7 @@ interface InlinePerformanceDrilldownProps {
   onClearMemberFilter?: () => void;
   accentColor?: 'red' | 'emerald' | 'blue' | 'amber' | 'purple' | 'indigo';
   generatedBy?: string;
+  embedded?: boolean;
 }
 
 const PAGE_SIZE = 12;
@@ -94,6 +95,7 @@ export function InlinePerformanceDrilldown({
   onClearMemberFilter,
   accentColor = 'emerald',
   generatedBy = 'Member',
+  embedded = false,
 }: InlinePerformanceDrilldownProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -202,24 +204,27 @@ export function InlinePerformanceDrilldown({
   return (
     <div
       className={cn(
-        'bg-[#0B1220] border rounded-2xl p-4 sm:p-5 space-y-4 shadow-[0_12px_32px_rgba(0,0,0,0.45)] transition-all',
+        'bg-[#0B1220] border transition-all',
+        embedded
+          ? 'rounded-xl sm:rounded-2xl p-3 sm:p-5 space-y-3.5 sm:space-y-4 sm:shadow-[0_12px_32px_rgba(0,0,0,0.45)]'
+          : 'rounded-2xl p-4 sm:p-5 space-y-4 shadow-[0_12px_32px_rgba(0,0,0,0.45)]',
         getAccentBorder(accentColor)
       )}
     >
       {/* Header Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-white/10 pb-3.5">
-        <div className="space-y-1 min-w-0">
+        <div className="space-y-1.5 min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm sm:text-base font-black text-white tracking-tight">
+            <h3 className={cn('text-sm sm:text-base font-black text-white tracking-tight', embedded && 'break-words')}>
               {dataset.title}
             </h3>
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-white/5 border border-white/10 text-neutral-300">
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-white/5 border border-white/10 text-neutral-300 break-words">
               {dataset.performancePeriod}
             </span>
             {dataset.selectedMemberFilterName && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                <Users size={11} />
-                Member: {dataset.selectedMemberFilterName}
+              <span className="inline-flex items-center flex-wrap gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                <Users size={11} className="shrink-0" />
+                <span className="break-words">Member: {dataset.selectedMemberFilterName}</span>
                 {onClearMemberFilter && (
                   <button
                     type="button"
@@ -232,7 +237,9 @@ export function InlinePerformanceDrilldown({
               </span>
             )}
           </div>
-          <p className="text-xs font-medium text-[#9CA3AF]">{dataset.subtitle}</p>
+          <p className={cn('text-xs font-medium text-[#9CA3AF]', embedded && 'break-words leading-relaxed')}>
+            {dataset.subtitle}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -244,7 +251,10 @@ export function InlinePerformanceDrilldown({
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer"
+            className={cn(
+              'inline-flex items-center justify-center gap-1.5 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer',
+              embedded ? 'min-h-[40px] py-2 sm:min-h-0 sm:py-1.5' : 'py-1.5'
+            )}
             aria-label="Close detailed table"
           >
             <X size={14} />
@@ -264,18 +274,19 @@ export function InlinePerformanceDrilldown({
                 type="button"
                 onClick={() => onSelectTab(tab.key)}
                 className={cn(
-                  'inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer',
+                  'inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 px-3 rounded-xl text-xs font-bold border transition-colors cursor-pointer text-left',
+                  embedded ? 'min-h-[40px] py-2 sm:min-h-0 sm:py-1.5' : 'py-1.5',
                   isTabActive
                     ? 'bg-[#E53935]/15 text-[#E53935] border-[#E53935]/40'
                     : 'bg-[#111827] text-neutral-300 border-white/10 hover:bg-white/5 hover:text-white'
                 )}
               >
                 <span>{tab.label}</span>
-                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-white/10 text-white">
+                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-white/10 text-white tabular-nums">
                   {tab.count}
                 </span>
                 {typeof tab.totalAmount === 'number' && tab.totalAmount > 0 && (
-                  <span className="text-[10px] font-bold text-emerald-400">
+                  <span className="text-[10px] font-bold text-emerald-400 tabular-nums whitespace-nowrap">
                     ({formatINR(tab.totalAmount)})
                   </span>
                 )}
@@ -287,35 +298,41 @@ export function InlinePerformanceDrilldown({
 
       {/* Summary Verification Cards + Search */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="bg-[#111827] border border-white/10 rounded-xl px-3.5 py-2.5 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center text-neutral-300">
+        <div
+          className={cn(
+            embedded
+              ? 'grid grid-cols-1 sm:flex sm:flex-wrap sm:items-center gap-2.5 sm:gap-3 w-full md:w-auto'
+              : 'flex flex-wrap items-center gap-3'
+          )}
+        >
+          <div className="bg-[#111827] border border-white/10 rounded-xl px-3.5 py-2.5 flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center text-neutral-300 shrink-0">
               <FileText size={15} />
             </div>
-            <div>
-              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider block">
+            <div className="min-w-0">
+              <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider block break-words">
                 {hasSearchFilter
                   ? `Matching Records (of ${dataset.totalCount} Total)`
                   : 'Total Records (Matches Card Count)'}
               </span>
-              <span className="text-lg font-black text-white leading-tight block">
+              <span className="text-lg font-black text-white leading-tight block tabular-nums">
                 {totalCount}
               </span>
             </div>
           </div>
 
           {dataset.showTotalAmount && dataset.totalAmount !== null && (
-            <div className="bg-[#111827] border border-emerald-500/25 rounded-xl px-3.5 py-2.5 flex items-center gap-3">
-              <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center text-emerald-400">
+            <div className="bg-[#111827] border border-emerald-500/25 rounded-xl px-3.5 py-2.5 flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center text-emerald-400 shrink-0">
                 <IndianRupee size={15} />
               </div>
-              <div>
-                <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider block">
+              <div className="min-w-0">
+                <span className="text-[10px] font-bold text-[#9CA3AF] uppercase tracking-wider block break-words">
                   {hasSearchFilter
                     ? `Filtered Total (Card: ${formatINR(dataset.totalAmount)})`
                     : 'Calculated Total Amount'}
                 </span>
-                <span className="text-lg font-black text-emerald-400 leading-tight block">
+                <span className="text-lg font-black text-emerald-400 leading-tight block tabular-nums break-words">
                   {formatINR(hasSearchFilter ? filteredTotalAmount : dataset.totalAmount)}
                 </span>
               </div>
@@ -324,7 +341,7 @@ export function InlinePerformanceDrilldown({
         </div>
 
         {/* Search Box */}
-        <div className="relative w-full md:w-72">
+        <div className="relative w-full md:w-72 shrink-0">
           <Search
             size={14}
             className="absolute left-3 top-1/2 -translate-y-1/2 text-[#9CA3AF] pointer-events-none"
@@ -334,13 +351,16 @@ export function InlinePerformanceDrilldown({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search member, company, details..."
-            className="w-full h-9 pl-9 pr-8 rounded-xl bg-[#111827] border border-white/10 text-xs font-medium text-white placeholder-[#9CA3AF] focus:outline-none focus:border-[#E53935] transition-colors"
+            className={cn(
+              'w-full pl-9 pr-9 rounded-xl bg-[#111827] border border-white/10 text-xs font-medium text-white placeholder-[#9CA3AF] focus:outline-none focus:border-[#E53935] transition-colors',
+              embedded ? 'h-10 sm:h-9' : 'h-9'
+            )}
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#9CA3AF] hover:text-white cursor-pointer"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#9CA3AF] hover:text-white cursor-pointer"
               aria-label="Clear search"
             >
               <X size={13} />
@@ -365,15 +385,35 @@ export function InlinePerformanceDrilldown({
             {paginated.map((rec) => (
               <div
                 key={rec.id}
-                className="bg-[#111827] border border-white/10 rounded-xl p-3.5 space-y-2"
+                className={cn(
+                  'bg-[#111827] border border-white/10 rounded-xl space-y-2.5',
+                  embedded ? 'p-3' : 'p-3.5'
+                )}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-white truncate">{rec.memberName}</p>
-                    <p className="text-[11px] font-medium text-[#9CA3AF] truncate">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={cn(
+                        'text-sm font-bold text-white leading-snug',
+                        embedded ? 'break-words' : 'truncate'
+                      )}
+                    >
+                      {rec.memberName}
+                    </p>
+                    <p
+                      className={cn(
+                        'text-[11px] font-medium text-[#9CA3AF] leading-snug mt-0.5',
+                        embedded ? 'break-words' : 'truncate'
+                      )}
+                    >
                       {rec.companyName} • {rec.businessCategory}
                     </p>
-                    <p className="text-[10px] font-semibold text-neutral-400 truncate">
+                    <p
+                      className={cn(
+                        'text-[10px] font-semibold text-neutral-400 mt-0.5',
+                        embedded ? 'break-words' : 'truncate'
+                      )}
+                    >
                       Chapter: {rec.chapterName}
                     </p>
                   </div>
@@ -387,15 +427,15 @@ export function InlinePerformanceDrilldown({
                   </span>
                 </div>
 
-                <p className="text-xs text-neutral-200 leading-relaxed">{rec.details}</p>
+                <p className="text-xs text-neutral-200 leading-relaxed break-words">{rec.details}</p>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/5 text-[11px]">
-                  <span className="text-[#9CA3AF] font-semibold">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/5 text-[11px]">
+                  <span className="text-[#9CA3AF] font-semibold break-words">
                     {rec.dateStr}
                     {dataset.showDirectionColumn ? ` • ${rec.directionStatus}` : ''}
                   </span>
                   {dataset.showAmountColumn && rec.amount !== null && (
-                    <span className="font-extrabold text-emerald-400">
+                    <span className="font-extrabold text-emerald-400 tabular-nums whitespace-nowrap">
                       {formatINR(rec.amount)}
                     </span>
                   )}
@@ -500,24 +540,30 @@ export function InlinePerformanceDrilldown({
             </span>
 
             {totalPages > 1 && (
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   disabled={safePage <= 1}
                   onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#111827] border border-white/10 text-xs font-bold text-neutral-200 hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  className={cn(
+                    'inline-flex items-center gap-1 px-3 rounded-lg bg-[#111827] border border-white/10 text-xs font-bold text-neutral-200 hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer',
+                    embedded ? 'min-h-[40px] py-2 sm:min-h-0 sm:py-1' : 'py-1 px-2.5'
+                  )}
                 >
                   <ChevronLeft size={14} />
                   Prev
                 </button>
-                <span className="px-2.5 py-1 text-xs font-bold text-white">
+                <span className="px-2.5 py-1 text-xs font-bold text-white tabular-nums">
                   Page {safePage} / {totalPages}
                 </span>
                 <button
                   type="button"
                   disabled={safePage >= totalPages}
                   onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#111827] border border-white/10 text-xs font-bold text-neutral-200 hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  className={cn(
+                    'inline-flex items-center gap-1 px-3 rounded-lg bg-[#111827] border border-white/10 text-xs font-bold text-neutral-200 hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer',
+                    embedded ? 'min-h-[40px] py-2 sm:min-h-0 sm:py-1' : 'py-1 px-2.5'
+                  )}
                 >
                   Next
                   <ChevronRight size={14} />
