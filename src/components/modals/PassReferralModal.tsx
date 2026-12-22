@@ -8,7 +8,6 @@ import { Users, Building2, AlertCircle, CheckCircle2, Phone, User, FileText, Sea
 import { showError, showSuccess, scrollToError } from '../../services/toastService';
 import { cn } from '../../lib/utils';
 import { normalizePhoneNumber } from '../../utils/phoneUtils';
-import { ContactPickerButton } from '../PhoneInputWithPicker';
 import {
   extractMemberExtraData,
   buildCategoryLookup,
@@ -596,17 +595,7 @@ export function PassReferralModal({
                 value={formData.contactPhone}
                 onChange={(e) => setFormData({ ...formData, contactPhone: e.target.value })}
                 placeholder="Phone number"
-                className="w-full px-3.5 pr-11 py-3 bg-[#151C2E] border border-white/10 text-white placeholder-neutral-500 rounded-xl focus:ring-2 focus:ring-primary focus:border-transparent outline-none transition-all text-sm"
-              />
-              <ContactPickerButton
-                onSelect={(phone) => setFormData(prev => ({ ...prev, contactPhone: phone }))}
-                onContactSelect={({ phone, name }) =>
-                  setFormData(prev => ({
-                    ...prev,
-                    contactPhone: phone,
-                    contactName: !prev.contactName.trim() && name ? name : prev.contactName
-                  }))
-                }
+                className="w-full px-3.5 py-3 bg-[#151C2E] border border-white/10 text-white placeholder-neutral-500 rounded-xl focus:ring-2 focus:ring-primary focus:border-transparent outline-none transition-all text-sm"
               />
             </div>
           </div>

@@ -10,7 +10,6 @@ import { safeFormat as format } from '../../utils/dateUtils';
 import { invalidateDocsCache } from '../../lib/database';
 import { cn } from '../../lib/utils';
 import { isOfflineReferral } from '../../types';
-import { ContactPickerButton } from '../PhoneInputWithPicker';
 import {
   OfflineReferralMemberSelect,
   NormalizedMemberOption,
@@ -614,17 +613,7 @@ export function SubmitThankYouSlipModal({
                     value={formData.contactPhone}
                     onChange={(e) => setFormData({ ...formData, contactPhone: e.target.value })}
                     placeholder="e.g. +91 98765 43210"
-                    className="w-full px-3 pr-10 py-2 rounded-lg border border-white/10 bg-[#111827] text-white text-xs outline-none focus:border-primary"
-                  />
-                  <ContactPickerButton
-                    onSelect={(phone) => setFormData(prev => ({ ...prev, contactPhone: phone }))}
-                    onContactSelect={({ phone, name }) =>
-                      setFormData(prev => ({
-                        ...prev,
-                        contactPhone: phone,
-                        customerName: !prev.customerName.trim() && name ? name : prev.customerName
-                      }))
-                    }
+                    className="w-full px-3 py-2 rounded-lg border border-white/10 bg-[#111827] text-white text-xs outline-none focus:border-primary"
                   />
                 </div>
               </div>

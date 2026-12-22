@@ -322,130 +322,8 @@ interface ContactPickerButtonProps {
   className?: string;
 }
 
-export function ContactPickerButton({
-  onSelect,
-  onContactSelect,
-  onFallbackClose,
-  disabled = false,
-  className
-}: ContactPickerButtonProps) {
-  const [fallbackState, setFallbackState] = useState<{
-    open: boolean;
-    reason: ModalNoticeReason;
-    runtime: ContactPickerRuntimeInfo | null;
-    initialMultipleContact: ParsedVCardContact | null;
-  }>({
-    open: false,
-    reason: 'unsupported',
-    runtime: null,
-    initialMultipleContact: null
-  });
-  const isPickingRef = useRef(false);
-
-  useEffect(() => {
-    void primeContactPickerCapabilities();
-    return () => {
-      isPickingRef.current = false;
-    };
-  }, []);
-
-  const startContactSelection = () => {
-    if (disabled || isPickingRef.current) {
-      console.info('[ContactPicker] click_ignored', {
-        disabled,
-        isPickingInFlight: isPickingRef.current
-      });
-      return;
-    }
-
-    isPickingRef.current = true;
-    console.info('[ContactPicker] click_fired');
-    void pickPhoneFromContacts(
-      onSelect,
-      onContactSelect,
-      (reason, errorName, runtime) => {
-        console.warn('[ContactPicker] fallback_notice_opened', {
-          reason,
-          errorName,
-          isInIframe: runtime?.isInIframe,
-          isSecureContext: runtime?.isSecureContext,
-          isAndroid: runtime?.isAndroid,
-          isIOS: runtime?.isIOS,
-          isWebView: runtime?.isWebView,
-          hasWebContactPicker: runtime?.hasWebContactPicker
-        });
-        setFallbackState({
-          open: true,
-          reason,
-          runtime: runtime ?? null,
-          initialMultipleContact: null
-        });
-      },
-      (multiContact) => {
-        console.info('[ContactPicker] multiple_numbers_opened', {
-          phoneCount: multiContact.phones.length
-        });
-        setFallbackState({
-          open: true,
-          reason: 'multiple_numbers',
-          runtime: null,
-          initialMultipleContact: multiContact
-        });
-      }
-    ).finally(() => {
-      isPickingRef.current = false;
-    });
-  };
-
-  const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    startContactSelection();
-  };
-
-  return (
-    <>
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={handleClick}
-        className={cn(
-          'absolute right-3 top-1/2 -translate-y-1/2 p-1.5 rounded-lg transition-colors text-neutral-400 hover:text-primary hover:bg-white/5 z-10 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
-          className
-        )}
-        title="Select from device contacts"
-        aria-label="Select contact from device phonebook"
-      >
-        <BookUser size={17} />
-      </button>
-
-      <ContactPickerFallbackModal
-        isOpen={fallbackState.open}
-        reason={fallbackState.reason}
-        runtime={fallbackState.runtime}
-        initialMultipleContact={fallbackState.initialMultipleContact}
-        onClose={() => {
-          const wasUnavailableNotice = fallbackState.reason !== 'multiple_numbers';
-          setFallbackState((prev) => ({
-            ...prev,
-            open: false,
-            initialMultipleContact: null
-          }));
-          if (wasUnavailableNotice && onFallbackClose) {
-            onFallbackClose();
-          }
-        }}
-        onRetryNative={startContactSelection}
-        onPick={(contact) => {
-          if (onContactSelect) {
-            onContactSelect(contact);
-          } else {
-            onSelect(contact.phone);
-          }
-        }}
-      />
-    </>
-  );
+export function ContactPickerButton(_props: ContactPickerButtonProps) {
+  return null;
 }
 
 interface PhoneInputWithPickerProps {
@@ -466,7 +344,6 @@ interface PhoneInputWithPickerProps {
 export function PhoneInputWithPicker({
   value,
   onChange,
-  onContactSelect,
   onBlur,
   placeholder,
   className,
@@ -477,13 +354,10 @@ export function PhoneInputWithPicker({
   name,
   id
 }: PhoneInputWithPickerProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
-
   return (
     <div className="relative w-full">
       {icon && <div className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none">{icon}</div>}
       <input
-        ref={inputRef}
         id={id}
         name={name}
         required={required}
@@ -495,15 +369,7 @@ export function PhoneInputWithPicker({
         onChange={(e) => onChange(e.target.value)}
         onBlur={onBlur}
         placeholder={placeholder}
-        className={cn(icon ? 'pl-9' : 'pl-4', className, 'w-full pr-11')}
-      />
-      <ContactPickerButton
-        disabled={disabled || readOnly}
-        onSelect={(phone) => onChange(phone)}
-        onContactSelect={onContactSelect}
-        onFallbackClose={() => {
-          inputRef.current?.focus();
-        }}
+        className={cn(icon ? 'pl-9' : 'pl-4', className, 'w-full')}
       />
     </div>
   );

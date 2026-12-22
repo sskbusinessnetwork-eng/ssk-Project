@@ -29,7 +29,6 @@ import {
 } from '../utils/recurringMeetingUtils';
 import { normalizePhoneNumber, normalizePhoneDigits, isSamePhoneNumber } from '../utils/phoneUtils';
 import { cn } from '../lib/utils';
-import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { getDirectorySnapshot, withTimeout, fetchWithTimeout } from '../utils/directoryCache';
 import { extractMemberExtraData } from '../components/OfflineReferralMemberSelect';
@@ -827,32 +826,13 @@ SSK Business Network`;
                     }}
                     placeholder="e.g. +91 9876543210"
                     className={cn(
-                      "w-full px-4 pr-11 py-3 bg-[#151C2E] text-white border rounded-[12px] outline-none transition-all placeholder:text-neutral-600 font-medium text-sm",
+                      "w-full px-4 py-3 bg-[#151C2E] text-white border rounded-[12px] outline-none transition-all placeholder:text-neutral-600 font-medium text-sm",
                       matchedMember 
                         ? "border-red-500/60 focus:ring-2 focus:ring-red-500" 
                         : duplicateMeetingError
                           ? "border-amber-500/60 focus:ring-2 focus:ring-amber-500"
                           : "border-white/5 focus:ring-2 focus:ring-primary"
                     )}
-                  />
-                  <ContactPickerButton
-                    onSelect={(phone) => {
-                      setFormData(prev => ({
-                        ...prev,
-                        guestPhone: phone,
-                        guestWhatsapp: prev.guestWhatsapp === '' || prev.guestWhatsapp === prev.guestPhone ? phone : prev.guestWhatsapp
-                      }));
-                      validatePhone(phone, formData.meetingId);
-                    }}
-                    onContactSelect={({ phone, name }) => {
-                      setFormData(prev => ({
-                        ...prev,
-                        guestName: !prev.guestName.trim() && name ? name : prev.guestName,
-                        guestPhone: phone,
-                        guestWhatsapp: prev.guestWhatsapp === '' || prev.guestWhatsapp === prev.guestPhone ? phone : prev.guestWhatsapp
-                      }));
-                      validatePhone(phone, formData.meetingId);
-                    }}
                   />
                 </div>
               </div>
@@ -866,9 +846,8 @@ SSK Business Network`;
                     value={formData.guestWhatsapp}
                     onChange={(e) => setFormData({ ...formData, guestWhatsapp: e.target.value })}
                     placeholder="For invitation message"
-                    className="w-full px-4 pr-11 py-3 bg-[#151C2E] text-white border border-white/5 rounded-[12px] focus:ring-2 focus:ring-primary outline-none transition-all placeholder:text-neutral-600 font-medium text-sm"
+                    className="w-full px-4 py-3 bg-[#151C2E] text-white border border-white/5 rounded-[12px] focus:ring-2 focus:ring-primary outline-none transition-all placeholder:text-neutral-600 font-medium text-sm"
                   />
-                  <ContactPickerButton onSelect={(phone) => setFormData(prev => ({ ...prev, guestWhatsapp: phone }))} />
                 </div>
               </div>
             </div>

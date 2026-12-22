@@ -3,7 +3,6 @@ import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabaseClient';
 import { motion } from 'motion/react';
 import { CategorySelect } from '../components/CategorySelect';
-import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import { 
   User, 
   Briefcase, 
@@ -1024,17 +1023,7 @@ export function Profile() {
                   type="tel"
                   value={referralForm.mobileNumber}
                   onChange={(e) => setReferralForm(prev => ({ ...prev, mobileNumber: e.target.value }))}
-                  className="w-full h-11 px-4 pr-11 bg-[#151C2E] border border-white/5 rounded-[12px] text-white focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none transition-all font-bold text-sm"
-                />
-                <ContactPickerButton
-                  onSelect={(phone) => setReferralForm(prev => ({ ...prev, mobileNumber: phone }))}
-                  onContactSelect={({ phone, name }) =>
-                    setReferralForm(prev => ({
-                      ...prev,
-                      mobileNumber: phone,
-                      customerName: !prev.customerName.trim() && name ? name : prev.customerName
-                    }))
-                  }
+                  className="w-full h-11 px-4 bg-[#151C2E] border border-white/5 rounded-[12px] text-white focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none transition-all font-bold text-sm"
                 />
               </div>
             </div>
@@ -1193,9 +1182,8 @@ export function Profile() {
                   readOnly
                   type="tel"
                   value={formData.phone}
-                  className="w-full h-11 px-4 pr-11 bg-[#151C2E]/60 border border-white/5 rounded-[12px] text-neutral-400 outline-none font-bold text-sm cursor-not-allowed"
+                  className="w-full h-11 px-4 bg-[#151C2E]/60 border border-white/5 rounded-[12px] text-neutral-400 outline-none font-bold text-sm cursor-not-allowed"
                 />
-                <ContactPickerButton disabled onSelect={(phone) => setFormData({ ...formData, phone })} />
               </div>
             </div>
 

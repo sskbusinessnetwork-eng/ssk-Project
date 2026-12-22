@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo, useDeferredValue, useCallback, memo } from 'react';
 import { motion } from 'motion/react';
 import { CategorySelect } from '../components/CategorySelect';
-import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import { 
   Users, 
   Search, 
@@ -987,17 +986,7 @@ export function Connections() {
                 value={referralForm.mobileNumber}
                 onChange={(e) => setReferralForm(prev => ({ ...prev, mobileNumber: e.target.value }))}
                 placeholder="Enter mobile number"
-                className="w-full px-6 pr-12 py-4 bg-[#0F172A] border border-white/10 rounded-xl focus:border-primary outline-none transition-all text-white placeholder-neutral-500 text-sm"
-              />
-              <ContactPickerButton
-                onSelect={(phone) => setReferralForm(prev => ({ ...prev, mobileNumber: phone }))}
-                onContactSelect={({ phone, name }) =>
-                  setReferralForm(prev => ({
-                    ...prev,
-                    mobileNumber: phone,
-                    customerName: !prev.customerName.trim() && name ? name : prev.customerName
-                  }))
-                }
+                className="w-full px-6 py-4 bg-[#0F172A] border border-white/10 rounded-xl focus:border-primary outline-none transition-all text-white placeholder-neutral-500 text-sm"
               />
             </div>
           </div>

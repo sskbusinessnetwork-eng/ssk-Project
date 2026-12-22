@@ -19,7 +19,6 @@ import { databaseService } from '../services/databaseService';
 import { supabase } from '../lib/supabaseClient';
 import { ThankYouSlip, Referral, UserProfile, Category, isOfflineReferral, isNormalReferral } from '../types';
 import { Modal } from '../components/Modal';
-import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import {
@@ -1537,17 +1536,7 @@ export function ThankYouSlips() {
                         value={formData.contactPhone}
                         onChange={(e) => setFormData({ ...formData, contactPhone: e.target.value })}
                         placeholder="e.g. +91 98765 43210"
-                        className="w-full px-3 pr-10 py-2 rounded-[8px] border border-white/5 bg-[#111827] text-white text-xs outline-none focus:border-primary"
-                      />
-                      <ContactPickerButton
-                        onSelect={(phone) => setFormData(prev => ({ ...prev, contactPhone: phone }))}
-                        onContactSelect={({ phone, name }) =>
-                          setFormData(prev => ({
-                            ...prev,
-                            contactPhone: phone,
-                            customerName: !prev.customerName.trim() && name ? name : prev.customerName
-                          }))
-                        }
+                        className="w-full px-3 py-2 rounded-[8px] border border-white/5 bg-[#111827] text-white text-xs outline-none focus:border-primary"
                       />
                     </div>
                   </div>
@@ -1590,17 +1579,7 @@ export function ThankYouSlips() {
                         value={formData.contactPhone}
                         onChange={(e) => setFormData({ ...formData, contactPhone: e.target.value })}
                         placeholder="Customer Mobile Number"
-                        className="w-full px-3 pr-10 py-2 rounded-[8px] border border-white/5 bg-[#111827] text-white text-xs outline-none focus:border-primary"
-                      />
-                      <ContactPickerButton
-                        onSelect={(phone) => setFormData(prev => ({ ...prev, contactPhone: phone }))}
-                        onContactSelect={({ phone, name }) =>
-                          setFormData(prev => ({
-                            ...prev,
-                            contactPhone: phone,
-                            customerName: !prev.customerName.trim() && name ? name : prev.customerName
-                          }))
-                        }
+                        className="w-full px-3 py-2 rounded-[8px] border border-white/5 bg-[#111827] text-white text-xs outline-none focus:border-primary"
                       />
                     </div>
                   </div>

@@ -12,7 +12,6 @@ import { normalizePhoneNumber } from '../utils/phoneUtils';
 import { PositionManagement } from '../components/positions/PositionManagement';
 import { safeFetch } from '../utils/apiUtils';
 import { supabase } from '../lib/supabaseClient';
-import { ContactPickerButton } from '../components/PhoneInputWithPicker';
 import bcrypt from 'bcryptjs';
 import { invalidateDocsCache } from '../lib/database';
 import { invalidateDirectoryCache } from '../utils/directoryCache';
@@ -529,18 +528,7 @@ export function Admins() {
                     onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
                     placeholder="e.g. 9876543210"
                     disabled={!!editingAdmin && editingAdmin.uid !== profile?.uid}
-                    className={`w-full px-4 pr-11 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all ${!!editingAdmin && editingAdmin.uid !== profile?.uid ? "bg-neutral-100 text-neutral-500 cursor-not-allowed" : ""}`}
-                  />
-                  <ContactPickerButton
-                    disabled={!!editingAdmin && editingAdmin.uid !== profile?.uid}
-                    onSelect={(phone) => setFormData(prev => ({ ...prev, phone }))}
-                    onContactSelect={({ phone, name }) =>
-                      setFormData(prev => ({
-                        ...prev,
-                        phone,
-                        name: !prev.name.trim() && name ? name : prev.name
-                      }))
-                    }
+                    className={`w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all ${!!editingAdmin && editingAdmin.uid !== profile?.uid ? "bg-neutral-100 text-neutral-500 cursor-not-allowed" : ""}`}
                   />
                 </div>
               </div>
