@@ -16,7 +16,7 @@ import {
   normalizeMemberOption,
 } from '../OfflineReferralMemberSelect';
 import { getDirectorySnapshot, withTimeout } from '../../utils/directoryCache';
-import { idsMatch } from '../../utils/referralAnalytics';
+import { getCandidateUserIds, idsMatch, normalizeId } from '../../utils/referralAnalytics';
 import { isExcludedAdminMember } from '../../utils/adminExclusion';
 
 interface SubmitThankYouSlipModalProps {
@@ -25,6 +25,7 @@ interface SubmitThankYouSlipModalProps {
   onSuccess?: () => void;
   initialReferralId?: string;
   senderUser?: any | null;
+  editingSlip?: any | null;
 }
 
 export function SubmitThankYouSlipModal({
@@ -32,7 +33,8 @@ export function SubmitThankYouSlipModal({
   onClose,
   onSuccess,
   initialReferralId,
-  senderUser
+  senderUser,
+  editingSlip
 }: SubmitThankYouSlipModalProps) {
   const { profile } = useAuth();
   const effectiveSender = senderUser || profile;
@@ -62,10 +64,52 @@ export function SubmitThankYouSlipModal({
   const isSubmittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
+  const isEditMode = Boolean(editingSlip?.id);
+
   useEffect(() => {
     if (!isOpen) {
       setError(null);
       return;
+    }
+
+    if (editingSlip) {
+      const refId = String(editingSlip.referralId || editingSlip.referral_id || '').trim();
+      const rawToId = String(editingSlip.toUserId || editingSlip.to_user_id || editingSlip.receiver_id || '').trim();
+      const slipIsOffline =
+        !refId ||
+        refId === 'N/A' ||
+        refId.startsWith('offline_') ||
+        String(editingSlip.businessRequirement || editingSlip.business_requirement || '').toLowerCase() === 'offline referral';
+      setIsOffline(slipIsOffline);
+      setOfflineMemberId(slipIsOffline ? rawToId : '');
+      const createdAtVal = editingSlip.createdAt || editingSlip.created_at;
+      setFormData({
+        referralId: slipIsOffline ? '' : refId,
+        customerName: String(editingSlip.customerName || editingSlip.customer_name || editingSlip.contact_name || ''),
+        contactPhone: String(editingSlip.contactPhone || editingSlip.contact_phone || ''),
+        businessRequirement: String(editingSlip.businessRequirement || editingSlip.business_requirement || ''),
+        senderName: String(editingSlip.receiverName || editingSlip.toUserName || ''),
+        senderId: rawToId,
+        referralDate: createdAtVal ? format(createdAtVal, 'dd MMM yyyy') : '',
+        businessValue: String(
+          editingSlip.businessValue ?? editingSlip.business_value ?? editingSlip.amount ?? ''
+        ),
+        notes: String(editingSlip.notes || editingSlip.thank_you_message || '')
+      });
+    } else {
+      setIsOffline(false);
+      setOfflineMemberId('');
+      setFormData({
+        referralId: initialReferralId || '',
+        customerName: '',
+        contactPhone: '',
+        businessRequirement: '',
+        senderName: '',
+        senderId: '',
+        referralDate: '',
+        businessValue: '',
+        notes: ''
+      });
     }
 
     let isMounted = true;
@@ -119,6 +163,18 @@ export function SubmitThankYouSlipModal({
           });
         }
         if (isMounted) setUsersMap(uMap);
+
+        if (editingSlip) {
+          const rawToId = String(editingSlip.toUserId || editingSlip.to_user_id || editingSlip.receiver_id || '').trim();
+          const refObj = rawToId ? uMap[rawToId.toLowerCase()] : null;
+          if (isMounted && refObj) {
+            setFormData(prev => ({
+              ...prev,
+              senderName: refObj.name || refObj.displayName || refObj.full_name || prev.senderName || 'Member'
+            }));
+          }
+          return;
+        }
 
         const slipsData = slipsRes.data;
         const thankedRefIds = new Set<string>();
@@ -204,7 +260,7 @@ export function SubmitThankYouSlipModal({
 
     loadReferrals();
     return () => { isMounted = false; };
-  }, [isOpen, effectiveSenderId, initialReferralId]);
+  }, [isOpen, effectiveSenderId, initialReferralId, editingSlip]);
 
   const handleReferralSelect = (selectedId: string) => {
     const selected = referrals.find(r => String(r.id) === String(selectedId));
@@ -237,7 +293,7 @@ export function SubmitThankYouSlipModal({
     e.preventDefault();
     if (!effectiveSender || isSubmitting || isSubmittingRef.current) return;
 
-    if (!isOffline && !formData.referralId) {
+    if (!isEditMode && !isOffline && !formData.referralId) {
       const msg = 'Please select an eligible referral.';
       setError(msg);
       showError(msg);
@@ -267,6 +323,101 @@ export function SubmitThankYouSlipModal({
 
     try {
       const currentAuthId = String(effectiveSenderId);
+      if (isEditMode && editingSlip?.id) {
+        const viewerIdSet = new Set(getCandidateUserIds(profile).map((id) => normalizeId(id)));
+        const { data: existingSlipRow, error: fetchOwnerError } = await withTimeout<any>(
+          supabase
+            .from('thank_you_slips')
+            .select('id, from_user_id, sender_id, submitted_by')
+            .eq('id', editingSlip.id)
+            .single(),
+          10_000,
+          'Verifying thank you slip ownership'
+        );
+
+        if (fetchOwnerError || !existingSlipRow) {
+          throw new Error('Could not verify Thank You Slip ownership. Please try again.');
+        }
+
+        const ownerIds = [
+          existingSlipRow.from_user_id,
+          existingSlipRow.sender_id,
+          existingSlipRow.submitted_by
+        ]
+          .filter(Boolean)
+          .map((id) => normalizeId(id));
+        const isActualSender = ownerIds.some((id) => viewerIdSet.has(id));
+
+        if (!isActualSender) {
+          throw new Error('Only the sender can edit this Thank You Slip.');
+        }
+
+        const customerName = formData.customerName?.trim() || '';
+        const contactPhone = formData.contactPhone?.trim() || '';
+        const businessRequirement = formData.businessRequirement?.trim() || '';
+        const notesText = formData.notes ? formData.notes.trim() : '';
+        const updatedReceiverId = isOffline
+          ? String(offlineMemberId)
+          : String(editingSlip.toUserId || editingSlip.to_user_id || editingSlip.receiver_id || '');
+
+        if (isOffline && updatedReceiverId && idsMatch(updatedReceiverId, currentAuthId)) {
+          throw new Error('You cannot submit a Thank You Slip for yourself.');
+        }
+
+        const updatePayload: Record<string, any> = {
+          business_value: Number(formData.businessValue),
+          notes: notesText,
+          thank_you_message: notesText,
+          contact_name: customerName,
+          customer_name: customerName,
+          contact_phone: contactPhone,
+          business_requirement: businessRequirement,
+        };
+        if (isOffline && updatedReceiverId) {
+          updatePayload.receiver_id = updatedReceiverId;
+          updatePayload.to_user_id = updatedReceiverId;
+        }
+
+        const { error: updateErr } = await withTimeout<any>(
+          supabase
+            .from('thank_you_slips')
+            .update(updatePayload)
+            .eq('id', editingSlip.id),
+          12_000,
+          'Updating thank you slip'
+        );
+
+        if (updateErr) throw updateErr;
+
+        // If this was an offline slip backed by a real referral row, keep it synced
+        const linkedRefId = String(editingSlip.referralId || editingSlip.referral_id || '').trim();
+        if (isOffline && linkedRefId && linkedRefId !== 'N/A' && !linkedRefId.startsWith('offline_')) {
+          const refUpdate: Record<string, any> = {
+            contact_name: customerName || 'Offline Customer',
+            customer_name: customerName || 'Offline Customer',
+            contact_phone: contactPhone,
+            customer_mobile: contactPhone,
+            notes: notesText ? `[Offline Referral] ${notesText}` : '[Offline Referral] Direct offline referral',
+            updated_at: new Date().toISOString()
+          };
+          if (updatedReceiverId) {
+            refUpdate.from_user_id = updatedReceiverId;
+            refUpdate.sender_id = updatedReceiverId;
+          }
+          await supabase.from('referrals').update(refUpdate).eq('id', linkedRefId);
+        }
+
+        invalidateDocsCache('thank_you_slips');
+        invalidateDocsCache('referrals');
+        showSuccess('Thank You Slip updated successfully!');
+        window.dispatchEvent(new CustomEvent('slips-updated'));
+        window.dispatchEvent(new CustomEvent('referrals-updated'));
+        window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+
+        if (onSuccess) onSuccess();
+        onClose();
+        return;
+      }
       let targetReferrerId = '';
       let effectiveReferralId = '';
       let customerName = formData.customerName?.trim() || '';
@@ -451,7 +602,13 @@ export function SubmitThankYouSlipModal({
       onClose={() => {
         if (!isSubmitting) onClose();
       }}
-      title={senderUser ? `Submit Thank You Slip (On Behalf of Member)` : "Submit Thank You Slip"}
+      title={
+        isEditMode
+          ? "Edit Thank You Slip"
+          : senderUser
+            ? `Submit Thank You Slip (On Behalf of Member)`
+            : "Submit Thank You Slip"
+      }
     >
       <form onSubmit={handleSubmit} className="space-y-5">
         {senderUser && (
@@ -484,7 +641,8 @@ export function SubmitThankYouSlipModal({
           </div>
         )}
 
-        {/* Referral Selection */}
+        {/* Referral Selection (hidden when editing an existing slip) */}
+        {!isEditMode && (
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <label className="text-xs font-bold text-neutral-300 uppercase tracking-wider">
@@ -563,6 +721,7 @@ export function SubmitThankYouSlipModal({
             </p>
           )}
         </div>
+        )}
 
         {/* Offline Referral Inputs */}
         {isOffline && (
@@ -632,7 +791,7 @@ export function SubmitThankYouSlipModal({
           </div>
         )}
 
-        {/* Auto-filled details (Normal Mode) */}
+        {/* Editable details (Normal Edit Mode) */}
         {!isOffline && formData.referralId && (
           <div className="p-3.5 rounded-xl bg-[#151C2E]/80 border border-white/10 space-y-3">
             <p className="text-[11px] font-bold text-primary uppercase tracking-wider">
@@ -640,21 +799,60 @@ export function SubmitThankYouSlipModal({
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Customer Name</span>
-                <span className="text-white font-bold">{formData.customerName || 'N/A'}</span>
-              </div>
-              <div>
                 <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Referral Sender</span>
                 <span className="text-white font-bold">{formData.senderName || 'Member'}</span>
               </div>
               <div>
-                <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Requirement</span>
-                <span className="text-neutral-300 font-medium">{formData.businessRequirement || 'N/A'}</span>
-              </div>
-              <div>
-                <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Date Received</span>
+                <span className="text-neutral-400 block text-[10px] uppercase font-semibold">
+                  {isEditMode ? 'Slip Date' : 'Date Received'}
+                </span>
                 <span className="text-neutral-300 font-medium">{formData.referralDate || 'N/A'}</span>
               </div>
+              {isEditMode ? (
+                <>
+                  <div className="space-y-1">
+                    <label className="text-neutral-400 block text-[10px] uppercase font-semibold">Customer Name</label>
+                    <input
+                      type="text"
+                      value={formData.customerName}
+                      onChange={(e) => setFormData({ ...formData, customerName: e.target.value })}
+                      placeholder="Customer Name"
+                      className="w-full px-3 py-2 rounded-lg border border-white/10 bg-[#111827] text-white text-xs outline-none focus:border-primary"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-neutral-400 block text-[10px] uppercase font-semibold">Customer Mobile</label>
+                    <input
+                      type="tel"
+                      value={formData.contactPhone}
+                      onChange={(e) => setFormData({ ...formData, contactPhone: e.target.value })}
+                      placeholder="Customer Mobile"
+                      className="w-full px-3 py-2 rounded-lg border border-white/10 bg-[#111827] text-white text-xs outline-none focus:border-primary"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="text-neutral-400 block text-[10px] uppercase font-semibold">Business Requirement</label>
+                    <input
+                      type="text"
+                      value={formData.businessRequirement}
+                      onChange={(e) => setFormData({ ...formData, businessRequirement: e.target.value })}
+                      placeholder="Business Requirement"
+                      className="w-full px-3 py-2 rounded-lg border border-white/10 bg-[#111827] text-white text-xs outline-none focus:border-primary"
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Customer Name</span>
+                    <span className="text-white font-bold">{formData.customerName || 'N/A'}</span>
+                  </div>
+                  <div>
+                    <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Requirement</span>
+                    <span className="text-neutral-300 font-medium">{formData.businessRequirement || 'N/A'}</span>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -704,10 +902,10 @@ export function SubmitThankYouSlipModal({
             {isSubmitting ? (
               <>
                 <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                <span>Submitting Slip...</span>
+                <span>{isEditMode ? 'Saving Changes...' : 'Submitting Slip...'}</span>
               </>
             ) : (
-              'Submit Thank You Slip'
+              isEditMode ? 'Save Changes' : 'Submit Thank You Slip'
             )}
           </button>
         </div>

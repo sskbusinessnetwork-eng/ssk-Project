@@ -32,6 +32,7 @@ import { cn } from '../lib/utils';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
 import { getDirectorySnapshot, withTimeout, fetchWithTimeout } from '../utils/directoryCache';
 import { extractMemberExtraData } from '../components/OfflineReferralMemberSelect';
+import { deduplicateGuests, getCandidateUserIds } from '../utils/referralAnalytics';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ReportExportPayload } from '../utils/reportExport';
 
@@ -154,6 +155,8 @@ export function Guests() {
     }
     if (!silent) setLoading(true);
     try {
+      const candidateIds = getCandidateUserIds(profile);
+      const candidateLowerSet = new Set(candidateIds.map(id => String(id).trim().toLowerCase()));
       const userId = profile.id || profile.uid;
       const userChapterId = profile.chapter_id || (profile as any).chapterId;
       const todayYMD = getISTNow().dateString;
@@ -164,8 +167,11 @@ export function Guests() {
       }
 
       let invsQuery = supabase.from('guest_invitations').select('*');
-      if (profile.role !== 'MASTER_ADMIN') {
-        invsQuery = invsQuery.or(`invited_by.eq.${userId},invited_by_user_id.eq.${userId},created_by.eq.${userId}`);
+      if (profile.role !== 'MASTER_ADMIN' && candidateIds.length > 0) {
+        const orConds = candidateIds
+          .flatMap(id => [`invited_by.eq.${id}`, `invited_by_user_id.eq.${id}`, `created_by.eq.${id}`])
+          .join(',');
+        invsQuery = invsQuery.or(orConds);
       }
 
       const [snapshot, meetingsRes, invsRes] = await withTimeout(
@@ -213,16 +219,27 @@ export function Guests() {
       if (profile) {
         const extra = extractMemberExtraData(profile.profile_photo || profile.photoURL);
         if (extra.guest_invitations && Array.isArray(extra.guest_invitations)) {
-          const existingIds = new Set(combinedInvs.map((i: any) => i.id));
+          const existingIds = new Set(combinedInvs.map((i: any) => String(i.id || '').trim().toLowerCase()));
           for (const extraInv of extra.guest_invitations) {
-            if (!existingIds.has(extraInv.id) && (profile.role === 'MASTER_ADMIN' || extraInv.invited_by === userId || extraInv.invited_by_user_id === userId || extraInv.created_by === userId)) {
+            const extraId = String(extraInv?.id || '').trim().toLowerCase();
+            const ownerIds = [
+              extraInv?.invited_by,
+              extraInv?.invited_by_user_id,
+              extraInv?.created_by,
+              extraInv?.createdBy,
+            ]
+              .filter(Boolean)
+              .map(id => String(id).trim().toLowerCase());
+            const isMine = profile.role === 'MASTER_ADMIN' || ownerIds.some(id => candidateLowerSet.has(id));
+            if ((!extraId || !existingIds.has(extraId)) && isMine) {
               combinedInvs.push(extraInv);
+              if (extraId) existingIds.add(extraId);
             }
           }
         }
       }
 
-      setInvitations(combinedInvs);
+      setInvitations(deduplicateGuests(combinedInvs));
     } catch (err) {
       console.error("Error fetching data:", err);
     } finally {

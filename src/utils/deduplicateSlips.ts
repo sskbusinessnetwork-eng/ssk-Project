@@ -1,3 +1,19 @@
+import { parseSafeDate } from './dateUtils';
+
+function getSlipTimestamp(slip: any): number {
+  if (!slip) return 0;
+  return (
+    parseSafeDate(slip.updated_at || slip.updatedAt || slip.created_at || slip.createdAt || slip.date)?.getTime() || 0
+  );
+}
+
+function getSlipCreatedTimestamp(slip: any): number {
+  if (!slip) return 0;
+  return (
+    parseSafeDate(slip.created_at || slip.createdAt || slip.date)?.getTime() || 0
+  );
+}
+
 export function deduplicateSlips<T extends Record<string, any>>(slips: T[]): T[] {
   if (!slips || !Array.isArray(slips)) return [];
 
@@ -11,25 +27,27 @@ export function deduplicateSlips<T extends Record<string, any>>(slips: T[]): T[]
     const slipId = String(s.id || '').trim();
 
     if (refId && refId !== 'null' && refId !== 'undefined' && refId !== 'N/A') {
-      if (!byReferralMap.has(refId)) {
-        byReferralMap.set(refId, s);
+      const refKey = refId.toLowerCase();
+      if (!byReferralMap.has(refKey)) {
+        byReferralMap.set(refKey, s);
       } else {
-        const refExisting = byReferralMap.get(refId)!;
-        const refExistingTime = new Date(refExisting.created_at || refExisting.createdAt || 0).getTime();
-        const refCurrentTime = new Date(s.created_at || s.createdAt || 0).getTime();
+        const refExisting = byReferralMap.get(refKey)!;
+        const refExistingTime = getSlipTimestamp(refExisting);
+        const refCurrentTime = getSlipTimestamp(s);
         if (refCurrentTime >= refExistingTime) {
-          byReferralMap.set(refId, s);
+          byReferralMap.set(refKey, s);
         }
       }
     } else if (slipId) {
-      if (!byIdMap.has(slipId)) {
-        byIdMap.set(slipId, s);
+      const idKey = slipId.toLowerCase();
+      if (!byIdMap.has(idKey)) {
+        byIdMap.set(idKey, s);
       } else {
-        const idExisting = byIdMap.get(slipId)!;
-        const idExistingTime = new Date(idExisting.created_at || idExisting.createdAt || 0).getTime();
-        const idCurrentTime = new Date(s.created_at || s.createdAt || 0).getTime();
+        const idExisting = byIdMap.get(idKey)!;
+        const idExistingTime = getSlipTimestamp(idExisting);
+        const idCurrentTime = getSlipTimestamp(s);
         if (idCurrentTime >= idExistingTime) {
-          byIdMap.set(slipId, s);
+          byIdMap.set(idKey, s);
         }
       }
     } else {
@@ -44,20 +62,26 @@ export function deduplicateSlips<T extends Record<string, any>>(slips: T[]): T[]
   ];
 
   const finalMap = new Map<string, T>();
+  let anonCounter = 0;
   for (const item of result) {
-    const id = String(item.id || '').trim();
+    const id = String(item.id || '').trim().toLowerCase();
     if (id) {
       if (!finalMap.has(id)) {
         finalMap.set(id, item);
+      } else {
+        const existing = finalMap.get(id)!;
+        if (getSlipTimestamp(item) >= getSlipTimestamp(existing)) {
+          finalMap.set(id, item);
+        }
       }
     } else {
-      finalMap.set(Math.random().toString(), item);
+      finalMap.set(`__anon_${anonCounter++}`, item);
     }
   }
 
   return Array.from(finalMap.values()).sort((a, b) => {
-    const tA = new Date(a.created_at || a.createdAt || 0).getTime();
-    const tB = new Date(b.created_at || b.createdAt || 0).getTime();
+    const tA = getSlipCreatedTimestamp(a);
+    const tB = getSlipCreatedTimestamp(b);
     return tB - tA;
   });
 }

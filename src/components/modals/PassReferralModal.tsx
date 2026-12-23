@@ -16,7 +16,7 @@ import {
 import { getCleanFullName } from '../../utils/authUtils';
 import { getDirectorySnapshot, withTimeout } from '../../utils/directoryCache';
 import { invalidateDocsCache } from '../../lib/database';
-import { findDuplicateReferral, idsMatch } from '../../utils/referralAnalytics';
+import { findDuplicateReferral, getCandidateUserIds, idsMatch, normalizeId } from '../../utils/referralAnalytics';
 import { isExcludedAdminMember } from '../../utils/adminExclusion';
 
 interface PassReferralModalProps {
@@ -24,13 +24,15 @@ interface PassReferralModalProps {
   onClose: () => void;
   onSuccess?: () => void;
   initialToUserId?: string;
+  editingReferral?: any | null;
 }
 
 export function PassReferralModal({
   isOpen,
   onClose,
   onSuccess,
-  initialToUserId
+  initialToUserId,
+  editingReferral
 }: PassReferralModalProps) {
   const { profile } = useAuth();
   const currentUserId = profile?.uid || (profile as any)?.id;
@@ -83,17 +85,35 @@ export function PassReferralModal({
   }, [isMemberDropdownOpen]);
 
   useEffect(() => {
-    if (initialToUserId) {
-      setFormData(prev => ({ ...prev, toUserId: initialToUserId }));
-    }
-  }, [initialToUserId]);
-
-  useEffect(() => {
     if (!isOpen) {
       setError(null);
       setIsMemberDropdownOpen(false);
       setMemberSearchTerm('');
       return;
+    }
+
+    if (editingReferral) {
+      setFormData({
+        toUserId: String(
+          editingReferral.toUserId ||
+          editingReferral.receiver_id ||
+          editingReferral.to_user_id ||
+          ''
+        ).trim(),
+        contactName: String(editingReferral.contactName || editingReferral.contact_name || editingReferral.customer_name || ''),
+        contactPhone: String(editingReferral.contactPhone || editingReferral.contact_phone || editingReferral.customer_mobile || ''),
+        requirement: String(editingReferral.requirement || editingReferral.business_requirement || ''),
+        notes: String(editingReferral.notes || '')
+      });
+      setMemberFilter('all');
+    } else {
+      setFormData({
+        toUserId: initialToUserId || '',
+        contactName: '',
+        contactPhone: '',
+        requirement: '',
+        notes: ''
+      });
     }
 
     let isMounted = true;
@@ -159,7 +179,7 @@ export function PassReferralModal({
 
     fetchMembers();
     return () => { isMounted = false; };
-  }, [isOpen, currentUserId]);
+  }, [isOpen, currentUserId, editingReferral, initialToUserId]);
 
   const effectiveUserChapterId = useMemo(() => {
     return profile?.chapter_id || (profile as any)?.chapterId || (profile as any)?.adminId || '';
@@ -287,72 +307,131 @@ export function PassReferralModal({
       const contact_name = formData.contactName.trim();
       const contact_phone = normalizedPhone ? normalizedPhone.trim() : formData.contactPhone.trim();
       const business_requirement = formData.requirement.trim();
+      const isEditing = Boolean(editingReferral?.id);
 
       // Prevent duplicate referral submissions for the same sender, receiver, contact, and requirement
       const { data: existingRefs } = await supabase
         .from('referrals')
-        .select('id, sender_id, from_user_id, receiver_id, to_user_id, contact_name, customer_name, contact_phone, customer_mobile, business_requirement, requirement, status, notes')
+        .select('id, sender_id, from_user_id, receiver_id, to_user_id, contact_name, customer_name, contact_phone, customer_mobile, business_requirement, requirement, status, notes, created_at')
         .or(`sender_id.eq.${sender_id},from_user_id.eq.${sender_id}`);
 
-      const duplicate = findDuplicateReferral(existingRefs || [], {
+      const candidateRefs = isEditing
+        ? (existingRefs || []).filter((r: any) => String(r.id) !== String(editingReferral.id))
+        : (existingRefs || []);
+
+      const duplicate = findDuplicateReferral(candidateRefs, {
         senderId: String(sender_id),
         receiverId: String(receiverRecord.id),
         contactName: contact_name,
         contactPhone: contact_phone,
         requirement: business_requirement,
+        createdAt: isEditing ? (editingReferral.created_at || editingReferral.createdAt || new Date()) : new Date(),
       });
 
       if (duplicate) {
         throw new Error('This exact referral has already been passed to this member.');
       }
 
-      const newReferral = {
-        sender_id: sender_id,
-        receiver_id: receiverRecord.id,
-        chapter_id: chapter_id || receiverRecord.chapter_id || null,
-        from_user_id: sender_id,
-        to_user_id: receiverRecord.id,
-        contact_name: contact_name,
-        contact_phone: contact_phone,
-        business_requirement: business_requirement,
-        customer_name: contact_name,
-        customer_mobile: contact_phone,
-        requirement: business_requirement,
-        notes: formData.notes ? formData.notes.trim() : '',
-        status: 'Pending',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      };
+      if (isEditing) {
+        const viewerIdSet = new Set(getCandidateUserIds(profile).map((id) => normalizeId(id)));
+        const { data: existingRow, error: fetchOwnerError } = await withTimeout<any>(
+          supabase
+            .from('referrals')
+            .select('id, sender_id, from_user_id')
+            .eq('id', editingReferral.id)
+            .single(),
+          10_000,
+          'Verifying referral ownership'
+        );
 
-      const { error: insertError } = await withTimeout<any>(
-        supabase
-          .from('referrals')
-          .insert([newReferral]),
-        12_000,
-        'Submitting referral'
-      );
+        if (fetchOwnerError || !existingRow) {
+          throw new Error('Could not verify referral ownership. Please try again.');
+        }
 
-      if (insertError) {
-        throw insertError;
-      }
+        const ownerIds = [existingRow.sender_id, existingRow.from_user_id]
+          .filter(Boolean)
+          .map((id) => normalizeId(id));
+        const isActualSender = ownerIds.some((id) => viewerIdSet.has(id));
 
-      // Send Notification to recipient
-      try {
-        await notificationService.sendNotification({
-          userId: receiverRecord.id,
-          role: 'MEMBER',
-          type: 'REFERRAL',
-          title: 'Referral Received',
-          message: `You received a new referral from ${profile?.name || currentUserRecord?.name || 'a member'} for ${contact_name}.`,
-          relatedUserId: profile?.uid || profile?.id,
-          link: '/referrals'
-        });
-      } catch (notifErr) {
-        console.warn('Referral notification notice:', notifErr);
+        if (!isActualSender) {
+          throw new Error('Only the sender can edit this referral.');
+        }
+
+        const updatePayload = {
+          receiver_id: receiverRecord.id,
+          to_user_id: receiverRecord.id,
+          chapter_id: editingReferral.chapter_id || chapter_id || receiverRecord.chapter_id || null,
+          contact_name,
+          customer_name: contact_name,
+          contact_phone,
+          customer_mobile: contact_phone,
+          business_requirement,
+          requirement: business_requirement,
+          notes: formData.notes ? formData.notes.trim() : '',
+          updated_at: new Date().toISOString()
+        };
+
+        const { error: updateError } = await withTimeout<any>(
+          supabase
+            .from('referrals')
+            .update(updatePayload)
+            .eq('id', editingReferral.id),
+          12_000,
+          'Updating referral'
+        );
+
+        if (updateError) {
+          throw updateError;
+        }
+      } else {
+        const newReferral = {
+          sender_id: sender_id,
+          receiver_id: receiverRecord.id,
+          chapter_id: chapter_id || receiverRecord.chapter_id || null,
+          from_user_id: sender_id,
+          to_user_id: receiverRecord.id,
+          contact_name: contact_name,
+          contact_phone: contact_phone,
+          business_requirement: business_requirement,
+          customer_name: contact_name,
+          customer_mobile: contact_phone,
+          requirement: business_requirement,
+          notes: formData.notes ? formData.notes.trim() : '',
+          status: 'Pending',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        };
+
+        const { error: insertError } = await withTimeout<any>(
+          supabase
+            .from('referrals')
+            .insert([newReferral]),
+          12_000,
+          'Submitting referral'
+        );
+
+        if (insertError) {
+          throw insertError;
+        }
+
+        // Send Notification to recipient only for newly passed referrals
+        try {
+          await notificationService.sendNotification({
+            userId: receiverRecord.id,
+            role: 'MEMBER',
+            type: 'REFERRAL',
+            title: 'Referral Received',
+            message: `You received a new referral from ${profile?.name || currentUserRecord?.name || 'a member'} for ${contact_name}.`,
+            relatedUserId: profile?.uid || profile?.id,
+            link: '/referrals'
+          });
+        } catch (notifErr) {
+          console.warn('Referral notification notice:', notifErr);
+        }
       }
 
       invalidateDocsCache('referrals');
-      showSuccess('Referral passed successfully!');
+      showSuccess(isEditing ? 'Referral updated successfully!' : 'Referral passed successfully!');
       window.dispatchEvent(new CustomEvent('referrals-updated'));
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
 
@@ -384,7 +463,7 @@ export function PassReferralModal({
       onClose={() => {
         if (!isSubmitting) onClose();
       }}
-      title="Pass a New Referral"
+      title={editingReferral ? "Edit Referral" : "Pass a New Referral"}
     >
       <form onSubmit={handleSubmit} className="space-y-5">
         {error && (
@@ -638,10 +717,10 @@ export function PassReferralModal({
             {isSubmitting ? (
               <>
                 <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                <span>Passing Referral...</span>
+                <span>{editingReferral ? 'Saving Changes...' : 'Passing Referral...'}</span>
               </>
             ) : (
-              'Pass Referral'
+              editingReferral ? 'Save Changes' : 'Pass Referral'
             )}
           </button>
         </div>

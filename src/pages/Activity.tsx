@@ -27,7 +27,8 @@ import {
   ExternalLink,
   ShieldCheck,
   Award,
-  Star
+  Star,
+  Pencil
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { supabase } from '../lib/supabaseClient';
@@ -39,13 +40,12 @@ import { PassReferralModal } from '../components/modals/PassReferralModal';
 import { SubmitThankYouSlipModal } from '../components/modals/SubmitThankYouSlipModal';
 import { GiveTestimonialModal } from '../components/modals/GiveTestimonialModal';
 import { ScheduleOneToOneModal } from '../components/modals/ScheduleOneToOneModal';
-import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
 import { extractMemberExtraData, resolveMemberCategory } from '../components/OfflineReferralMemberSelect';
 import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { getISTDayBounds } from '../utils/growthScore';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import {
-  buildBusinessTransactions,
+  deduplicateById,
   deduplicateReferrals,
   getCandidateUserIds,
   normalizeId,
@@ -120,10 +120,14 @@ export interface UnifiedActivityItem {
 
 const ActivityRow = memo(function ActivityRow({
   item,
-  onSelect
+  onSelect,
+  canEdit,
+  onEdit
 }: {
   item: UnifiedActivityItem;
   onSelect: (item: UnifiedActivityItem) => void;
+  canEdit?: boolean;
+  onEdit?: (item: UnifiedActivityItem) => void;
 }) {
   return (
     <div
@@ -142,7 +146,7 @@ const ActivityRow = memo(function ActivityRow({
           )}
         </div>
 
-        {/* Middle Content: Date on top, Member name, category, amount, or testimonial content below */}
+        {/* Middle Content: Date on top, Member name, category, or testimonial content below */}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap mb-1">
             <span className="text-[12px] font-medium text-neutral-400 leading-tight">
@@ -161,11 +165,6 @@ const ActivityRow = memo(function ActivityRow({
           </div>
           <div className="text-[14px] font-bold text-[#E53935] truncate leading-tight flex items-center gap-1.5">
             <span className="truncate">{item.personName}</span>
-            {item.amount !== undefined && item.amount > 0 && (
-              <span className="font-extrabold text-[#E53935] shrink-0">
-                - ₹{item.amount.toLocaleString('en-IN')}
-              </span>
-            )}
           </div>
           {item.personCategory && (
             <div className="text-[11px] font-semibold text-neutral-400 truncate mt-0.5">
@@ -180,8 +179,22 @@ const ActivityRow = memo(function ActivityRow({
         </div>
       </div>
 
-      {/* Right Side: Chevron to indicate opening */}
-      <div className="pl-3 shrink-0">
+      {/* Right Side: Optional Edit Button & Chevron */}
+      <div className="pl-2 shrink-0 flex items-center gap-1.5">
+        {canEdit && onEdit && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onEdit(item);
+            }}
+            className="p-2 rounded-lg bg-white/[0.04] hover:bg-[#E53935]/20 border border-white/5 hover:border-[#E53935]/40 text-neutral-300 hover:text-[#E53935] transition-colors active:scale-95"
+            title={item.type === 'referral' ? 'Edit Referral' : 'Edit Thank You Slip'}
+            aria-label={item.type === 'referral' ? 'Edit Referral' : 'Edit Thank You Slip'}
+          >
+            <Pencil size={14} />
+          </button>
+        )}
         <ChevronRight size={18} className="text-[#E53935]/70 group-hover:text-[#E53935] group-hover:translate-x-0.5 transition-transform" />
       </div>
     </div>
@@ -221,7 +234,8 @@ export function Activity() {
   const [isSubmitSlipOpen, setIsSubmitSlipOpen] = useState(false);
   const [isGiveTestimonialOpen, setIsGiveTestimonialOpen] = useState(false);
   const [isScheduleOneToOneOpen, setIsScheduleOneToOneOpen] = useState(false);
-  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
+  const [editingReferral, setEditingReferral] = useState<Referral | null>(null);
+  const [editingSlip, setEditingSlip] = useState<ThankYouSlip | null>(null);
   const [prefilledReferralId, setPrefilledReferralId] = useState<string | undefined>(undefined);
   const [selectedReferralForDetails, setSelectedReferralForDetails] = useState<Referral | null>(null);
   const [selectedSlipForDetails, setSelectedSlipForDetails] = useState<ThankYouSlip | null>(null);
@@ -478,7 +492,7 @@ export function Activity() {
         createdAt: t.created_at || t.createdAt || t.date || new Date().toISOString()
       })).sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-      setTestimonials(mappedTestimonials);
+      setTestimonials(deduplicateById(mappedTestimonials));
       hasLoadedOnceRef.current = true;
     } catch (err: any) {
       console.error('Error fetching activities:', err);
@@ -814,29 +828,15 @@ export function Activity() {
     });
   }, [allActivities, activeTab, userCandidateIdSet, profile?.role, filterType, deferredSearchQuery, startDate, endDate]);
 
-  // Authorized 9-column Business Value Transaction Details rows for the logged-in user
-  const authorizedBusinessTransactions = useMemo(() => {
-    return buildBusinessTransactions({
-      slips: thankYouSlips,
-      referrals,
-      users: usersList.length > 0 ? usersList : Object.values(usersMap),
-      viewerProfile: profile,
-    });
-  }, [thankYouSlips, referrals, usersList, usersMap, profile]);
-
   // Aggregate stats for the current tab
   const stats = useMemo(() => {
     const refCount = filteredActivities.filter(a => a.type === 'referral').length;
     const slipCount = filteredActivities.filter(a => a.type === 'thank_you_slip').length;
-    const totalAmount = filteredActivities
-      .filter(a => a.type === 'thank_you_slip' && a.amount)
-      .reduce((sum, a) => sum + (a.amount || 0), 0);
 
     return {
       total: filteredActivities.length,
       refCount,
-      slipCount,
-      totalAmount
+      slipCount
     };
   }, [filteredActivities]);
 
@@ -851,6 +851,23 @@ export function Activity() {
       setSelectedSlipForDetails(item.rawData as ThankYouSlip);
     }
   }, []);
+
+  // Handle Item Edit -> Open Edit Modal only for the sender of referrals & thank you slips
+  const handleItemEdit = useCallback((item: UnifiedActivityItem) => {
+    const isSender = userCandidateIdSet.has(normalizeId(item.fromUserId));
+    if (!isSender) {
+      showError('Only the sender can edit this record.');
+      return;
+    }
+    if (item.type === 'referral') {
+      setEditingReferral(item.rawData as Referral);
+      setIsPassReferralOpen(true);
+    } else if (item.type === 'thank_you_slip') {
+      setPrefilledReferralId(undefined);
+      setEditingSlip(item.rawData as ThankYouSlip);
+      setIsSubmitSlipOpen(true);
+    }
+  }, [userCandidateIdSet]);
 
   // Update Referral Status handler
   const handleUpdateReferralStatus = async () => {
@@ -926,7 +943,6 @@ export function Activity() {
                     { label: 'Total Activities', value: stats.total },
                     { label: 'Referrals', value: stats.refCount },
                     { label: 'Thank You Slips', value: stats.slipCount },
-                    { label: 'Business Value', value: `₹${stats.totalAmount.toLocaleString('en-IN')}` },
                   ],
                   sections: [
                     {
@@ -938,7 +954,6 @@ export function Activity() {
                         { header: 'Received By', key: 'receiver' },
                         { header: 'Client / Contact', key: 'contactName' },
                         { header: 'Category', key: 'category' },
-                        { header: 'Amount (INR)', key: 'amount', align: 'right' },
                         { header: 'Status', key: 'status' },
                         { header: 'Notes / Details', key: 'notes' },
                       ],
@@ -955,7 +970,6 @@ export function Activity() {
                         receiver: item.receiverName,
                         contactName: item.contactName || '-',
                         category: item.personCategory || '-',
-                        amount: item.amount && item.amount > 0 ? `₹${Number(item.amount).toLocaleString('en-IN')}` : '-',
                         status: item.status || '-',
                         notes:
                           item.testimonialContent ||
@@ -1089,7 +1103,7 @@ export function Activity() {
         )}
 
         {/* Summary Metric Ribbon */}
-        <div className="grid grid-cols-3 gap-2 mb-3">
+        <div className="grid grid-cols-2 gap-2 mb-3">
           <div className="bg-[#111827] border border-white/5 rounded-xl p-2.5 text-center">
             <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Activities</span>
             <span className="text-base font-black text-white">{stats.total}</span>
@@ -1098,22 +1112,6 @@ export function Activity() {
             <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Referrals</span>
             <span className="text-base font-black text-[#E53935]">{stats.refCount}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setIsBusinessDetailsOpen(true)}
-            className="bg-[#111827] border border-white/5 hover:border-emerald-500/40 rounded-xl p-2.5 text-center transition-all cursor-pointer active:scale-95 group"
-            title="View complete Business Value transaction details"
-          >
-            <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest flex items-center justify-center gap-1">
-              Business Value
-              <ChevronRight size={11} className="text-emerald-400/70 group-hover:translate-x-0.5 transition-transform" />
-            </span>
-            <span className="text-base font-black text-emerald-400">
-              ₹{stats.totalAmount >= 100000 
-                ? `${(stats.totalAmount / 100000).toFixed(1)}L` 
-                : stats.totalAmount.toLocaleString('en-IN')}
-            </span>
-          </button>
         </div>
 
         {/* 3. Continuous Activity Feed List */}
@@ -1165,13 +1163,20 @@ export function Activity() {
               </button>
             </div>
           ) : (
-            filteredActivities.map((item) => (
-              <ActivityRow
-                key={item.id}
-                item={item}
-                onSelect={handleItemClick}
-              />
-            ))
+            filteredActivities.map((item) => {
+              const canEdit =
+                (item.type === 'referral' || item.type === 'thank_you_slip') &&
+                userCandidateIdSet.has(normalizeId(item.fromUserId));
+              return (
+                <ActivityRow
+                  key={item.id}
+                  item={item}
+                  onSelect={handleItemClick}
+                  canEdit={canEdit}
+                  onEdit={handleItemEdit}
+                />
+              );
+            })
           )}
         </div>
       </div>
@@ -1224,6 +1229,7 @@ export function Activity() {
                 type="button"
                 onClick={() => {
                   setIsActionMenuOpen(false);
+                  setEditingReferral(null);
                   setIsPassReferralOpen(true);
                 }}
                 className="flex items-center gap-3.5 p-3 rounded-2xl bg-[#151C2E] hover:bg-[#1C2538] border border-white/5 hover:border-[#E53935]/40 transition-all text-left active:scale-98 group"
@@ -1247,6 +1253,7 @@ export function Activity() {
                 type="button"
                 onClick={() => {
                   setIsActionMenuOpen(false);
+                  setEditingSlip(null);
                   setPrefilledReferralId(undefined);
                   setIsSubmitSlipOpen(true);
                 }}
@@ -1472,6 +1479,21 @@ export function Activity() {
                 </button>
               </div>
             )}
+            {/* If Current User is the Sender: Edit Referral CTA */}
+            {userCandidateIdSet.has(normalizeId(selectedReferralForDetails.fromUserId)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const refToEdit = selectedReferralForDetails;
+                  setSelectedReferralForDetails(null);
+                  setEditingReferral(refToEdit);
+                  setIsPassReferralOpen(true);
+                }}
+                className="w-full py-2.5 px-3 bg-[#E53935]/15 hover:bg-[#E53935]/25 border border-[#E53935]/35 text-[#E53935] rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all active:scale-98"
+              >
+                <Pencil size={15} /> Edit Referral
+              </button>
+            )}
           </div>
         )}
       </Modal>
@@ -1484,12 +1506,12 @@ export function Activity() {
       >
         {selectedSlipForDetails && (
           <div className="space-y-4 text-left">
-            {/* Prominent Amount Header */}
+            {/* Clean Slip Header (Business Value hidden in Activity Feed) */}
             <div className="p-4 bg-gradient-to-r from-emerald-500/10 to-[#151C2E] rounded-2xl border border-emerald-500/30 flex items-center justify-between">
               <div>
-                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Business Value</span>
-                <span className="text-2xl font-black text-emerald-400 tracking-tight">
-                  ₹{Number(selectedSlipForDetails.businessValue || 0).toLocaleString('en-IN')}
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Thank You Slip</span>
+                <span className="text-base font-black text-emerald-400 tracking-tight">
+                  {formatActivityDate(selectedSlipForDetails.createdAt)}
                 </span>
               </div>
               <div className="w-12 h-12 rounded-xl bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 flex items-center justify-center">
@@ -1554,6 +1576,23 @@ export function Activity() {
                 </div>
               )}
             </div>
+
+            {/* If Current User is the Sender: Edit Thank You Slip CTA */}
+            {userCandidateIdSet.has(normalizeId(selectedSlipForDetails.fromUserId)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const slipToEdit = selectedSlipForDetails;
+                  setSelectedSlipForDetails(null);
+                  setPrefilledReferralId(undefined);
+                  setEditingSlip(slipToEdit);
+                  setIsSubmitSlipOpen(true);
+                }}
+                className="w-full py-2.5 px-3 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-400 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all active:scale-98"
+              >
+                <Pencil size={15} /> Edit Thank You Slip
+              </button>
+            )}
           </div>
         )}
       </Modal>
@@ -1676,7 +1715,7 @@ export function Activity() {
               <div>
                 <h4 className="font-bold text-white mb-0.5">Thank You Slips</h4>
                 <p className="text-[11px] text-neutral-400">
-                  Closed business transaction reports showing deal value (₹). In the <strong>Given</strong> tab, you see slips you submitted. In <strong>Received</strong>, you see business credited to you.
+                  Closed business acknowledgements. In the <strong>Given</strong> tab, you see slips you submitted. In <strong>Received</strong>, you see thank you slips credited to you.
                 </p>
               </div>
             </div>
@@ -1825,26 +1864,34 @@ export function Activity() {
         </div>
       </Modal>
 
-      {/* 10. Existing Send Referral Modal (PassReferralModal) */}
+      {/* 10. Existing Send / Edit Referral Modal (PassReferralModal) */}
       <PassReferralModal
         isOpen={isPassReferralOpen}
-        onClose={() => setIsPassReferralOpen(false)}
+        editingReferral={editingReferral}
+        onClose={() => {
+          setIsPassReferralOpen(false);
+          setEditingReferral(null);
+        }}
         onSuccess={() => {
           setIsPassReferralOpen(false);
+          setEditingReferral(null);
           fetchActivities();
         }}
       />
 
-      {/* 11. Existing Send Thank You Slip Modal (SubmitThankYouSlipModal) */}
+      {/* 11. Existing Send / Edit Thank You Slip Modal (SubmitThankYouSlipModal) */}
       <SubmitThankYouSlipModal
         isOpen={isSubmitSlipOpen}
+        editingSlip={editingSlip}
         onClose={() => {
           setIsSubmitSlipOpen(false);
+          setEditingSlip(null);
           setPrefilledReferralId(undefined);
         }}
-        initialReferralId={prefilledReferralId}
+        initialReferralId={editingSlip ? undefined : prefilledReferralId}
         onSuccess={() => {
           setIsSubmitSlipOpen(false);
+          setEditingSlip(null);
           setPrefilledReferralId(undefined);
           fetchActivities();
         }}
@@ -1868,16 +1915,6 @@ export function Activity() {
           setIsScheduleOneToOneOpen(false);
           fetchActivities();
         }}
-      />
-
-      {/* 14. Business Value Transaction Details Table Modal */}
-      <BusinessValueDetailsModal
-        isOpen={isBusinessDetailsOpen}
-        onClose={() => setIsBusinessDetailsOpen(false)}
-        title="Business Value — Transaction Details"
-        transactions={authorizedBusinessTransactions}
-        initialDirection="all"
-        loading={loading}
       />
     </div>
   );

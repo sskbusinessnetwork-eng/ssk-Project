@@ -9,6 +9,7 @@ import { useAuth } from '../hooks/useAuth';
 import { getCleanFullName } from '../utils/authUtils';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ReportExportPayload } from '../utils/reportExport';
+import { deduplicateById } from '../utils/referralAnalytics';
 
 export function TestimonialReports() {
   const [testimonials, setTestimonials] = useState<Testimonial[]>([]);
@@ -44,7 +45,7 @@ export function TestimonialReports() {
         id: docSnap.id,
         ...docSnap.data()
       } as Testimonial));
-      setTestimonials(ts);
+      setTestimonials(deduplicateById(ts));
       setLoading(false);
     });
 
@@ -52,14 +53,25 @@ export function TestimonialReports() {
   }, []);
 
   const scopedTestimonials = useMemo(() => {
-    if (isMasterAdmin || !userChapterId) return testimonials;
-    return testimonials.filter((t: any) => {
-      const tChap = String(t.chapter_id || t.chapterId || '').trim();
-      if (tChap) return tChap === userChapterId;
-      const authId = String(t.authorMemberId || t.author_id || '');
-      const recId = String(t.receiverMemberId || t.receiver_id || '');
-      return String(members[authId]?.chapter_id || '') === userChapterId ||
-        String(members[recId]?.chapter_id || '') === userChapterId;
+    const deduped = deduplicateById(testimonials);
+    if (isMasterAdmin || !userChapterId) return deduped;
+    const targetChap = userChapterId.toLowerCase();
+    const getMember = (id: string) => {
+      if (!id) return undefined;
+      if (members[id]) return members[id];
+      const lower = id.toLowerCase();
+      const matchKey = Object.keys(members).find(k => k.toLowerCase() === lower);
+      return matchKey ? members[matchKey] : undefined;
+    };
+    return deduped.filter((t: any) => {
+      const tChap = String(t.chapter_id || t.chapterId || '').trim().toLowerCase();
+      if (tChap) return tChap === targetChap;
+      const authId = String(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId || t.giver_id || '').trim();
+      const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || t.to_user_id || t.toUserId || '').trim();
+      return (
+        String(getMember(authId)?.chapter_id || '').trim().toLowerCase() === targetChap ||
+        String(getMember(recId)?.chapter_id || '').trim().toLowerCase() === targetChap
+      );
     });
   }, [testimonials, isMasterAdmin, userChapterId, members]);
 

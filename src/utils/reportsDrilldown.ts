@@ -12,7 +12,13 @@ import {
 } from './growthScore';
 import { formatDateDDMMYYYY, isMemberActive } from './memberStatus';
 import { isMeetingCancelled, isSameMeetingDate } from './recurringMeetingUtils';
-import { formatReferralReference, resolveSlipAmount } from './referralAnalytics';
+import { deduplicateSlips } from './deduplicateSlips';
+import {
+  deduplicateGuests,
+  deduplicateReferrals,
+  formatReferralReference,
+  resolveSlipAmount,
+} from './referralAnalytics';
 
 export type PerformanceMetricTabKey =
   | 'present'
@@ -423,18 +429,20 @@ export function computeMeetingSummaryWithRecords(params: {
       if (!ctx.isVisitorConfirmedPresent(g, undefined)) return;
     }
 
+    const guestPhoneNorm = String(g.guest_phone || g.guestPhone || g.phone || g.guest_whatsapp || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const guestNameNorm = String(g.guest_name || g.guestName || g.name || '').trim().toLowerCase();
+    const guestIdentity = guestPhoneNorm || guestNameNorm;
     const uniqueKey = matchedMeeting
-      ? g.id
+      ? guestIdentity
+        ? `${matchedMeeting.id}_${guestIdentity}`
+        : g.id
         ? `${matchedMeeting.id}_${String(g.id)}`
-        : `${matchedMeeting.id}_${rawInviterId}_${String(
-            g.guest_phone || g.guestPhone || g.guest_name || g.guestName || ''
-          )}`
-      : String(
-          g.id ||
-            `${dateToCheck}_${rawInviterId}_${
-              g.guest_phone || g.guestPhone || g.guest_name || g.guestName || ''
-            }`
-        );
+        : `${matchedMeeting.id}_${rawInviterId}_${idx}`
+      : guestIdentity
+      ? `${dateToCheck}_${guestIdentity}`
+      : String(g.id || `${dateToCheck}_${rawInviterId}_${idx}`);
 
     if (countedGuestKeys.has(uniqueKey)) return;
     countedGuestKeys.add(uniqueKey);
@@ -658,13 +666,13 @@ export function computeContributorsWithRecords(params: {
     if (ms > prev) latestDateMap.set(memberId, ms);
   };
 
-  referrals.forEach((r, idx) => {
+  const dedupedReferrals = deduplicateReferrals(referrals);
+  const dedupedSlips = deduplicateSlips(thankYouSlips);
+
+  dedupedReferrals.forEach((r, idx) => {
     if (!isNormalReferral(r)) return;
     const rDate = r.createdAt || r.created_at || r.date;
     if (!isDateInSelectedRange(rDate)) return;
-
-    const rChap = String(r.chapter_id || r.chapterId || '').trim();
-    if (rChap && rChap !== ctx.loggedInChapterId) return;
 
     const senderRawId = String(r.fromUserId || r.from_user_id || r.sender_id || '');
     const memberId = getCanonicalChapterMemberId(senderRawId);
@@ -737,7 +745,7 @@ export function computeContributorsWithRecords(params: {
 
   const referralsByIdMap = new Map<string, any>();
   referrals.forEach((r) => {
-    if (r?.id) referralsByIdMap.set(String(r.id), r);
+    if (r?.id) referralsByIdMap.set(String(r.id).trim().toLowerCase(), r);
   });
 
   const businessGivenMap = new Map<string, { amount: number; count: number }>();
@@ -745,14 +753,11 @@ export function computeContributorsWithRecords(params: {
   const businessSlipRecords: PerformanceDetailRecord[] = [];
   const countedSlipIds = new Set<string>();
 
-  thankYouSlips.forEach((s, idx) => {
+  dedupedSlips.forEach((s, idx) => {
     const sDate = s.createdAt || s.created_at || s.date;
     if (!isDateInSelectedRange(sDate)) return;
 
-    const sChap = String(s.chapter_id || s.chapterId || '').trim();
-    if (sChap && sChap !== ctx.loggedInChapterId) return;
-
-    const refId = String(s.referralId || s.referral_id || '').trim();
+    const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
     const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
 
     const rawGiverId = linkedRef
@@ -916,11 +921,16 @@ export function computeContributorsWithRecords(params: {
     if (!isDateInSelectedRange(meetingDateToCheck)) return;
     if (!ctx.isVisitorConfirmedPresent(g, matchedMeeting)) return;
 
-    const visitorUniqueKey = g.id
+    const guestPhoneNorm = String(g.guest_phone || g.guestPhone || g.phone || g.guest_whatsapp || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const guestNameNorm = String(g.guest_name || g.guestName || g.name || '').trim().toLowerCase();
+    const guestIdentity = guestPhoneNorm || guestNameNorm;
+    const visitorUniqueKey = guestIdentity
+      ? `${matchedMeeting.id}_${guestIdentity}`
+      : g.id
       ? `${matchedMeeting.id}_${String(g.id)}`
-      : `${matchedMeeting.id}_${memberId}_${String(
-          g.guest_phone || g.guestPhone || g.guest_name || g.guestName || ''
-        )}`;
+      : `${matchedMeeting.id}_${memberId}_${idx}`;
     if (countedVisitorKeys.has(visitorUniqueKey)) return;
     countedVisitorKeys.add(visitorUniqueKey);
 
@@ -1157,12 +1167,20 @@ export function computeEntireChapterPerformanceWithRecords(params: {
   // 1. Referrals Given across ALL CHAPTERS (excluding Admin Member)
   let totalReferrals = 0;
   const referralsByIdMap = new Map<string, any>();
+  referrals.forEach((r) => {
+    if (r?.id) referralsByIdMap.set(String(r.id).trim().toLowerCase(), r);
+  });
+  const dedupedGlobalReferrals = deduplicateReferrals(referrals);
+  const dedupedGlobalSlips = deduplicateSlips(thankYouSlips);
   const referralRecords: PerformanceDetailRecord[] = [];
+  const countedGlobalRefIds = new Set<string>();
 
-  referrals.forEach((r, idx) => {
+  dedupedGlobalReferrals.forEach((r, idx) => {
     if (!r) return;
-    if (r.id) referralsByIdMap.set(String(r.id), r);
     if (!isNormalReferral(r)) return;
+    const refKey = String(r.id || `global-ref-${idx}`).trim().toLowerCase();
+    if (countedGlobalRefIds.has(refKey)) return;
+    countedGlobalRefIds.add(refKey);
 
     const fromId = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim();
     const senderUser = fromId ? ctx.usersByIdMap.get(fromId) : undefined;
@@ -1222,12 +1240,17 @@ export function computeEntireChapterPerformanceWithRecords(params: {
   let totalBusinessGiven = 0;
   const businessSlipRecords: PerformanceDetailRecord[] = [];
 
-  thankYouSlips.forEach((s, idx) => {
+  const countedGlobalSlipIds = new Set<string>();
+
+  dedupedGlobalSlips.forEach((s, idx) => {
     if (!s) return;
+    const slipKey = String(s.id || `global-slip-${idx}`).trim().toLowerCase();
+    if (countedGlobalSlipIds.has(slipKey)) return;
+    countedGlobalSlipIds.add(slipKey);
     const sDate = s.createdAt || s.created_at || s.date;
     if (!isDateInGlobalRange(sDate)) return;
 
-    const refId = String(s.referralId || s.referral_id || '').trim();
+    const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
     const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
 
     const giverId = linkedRef
@@ -1344,16 +1367,20 @@ export function computeEntireChapterPerformanceWithRecords(params: {
       if (!ctx.isVisitorConfirmedPresent(g, undefined)) return;
     }
 
+    const guestPhoneNorm = String(g.guest_phone || g.guestPhone || g.phone || g.guest_whatsapp || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const guestNameNorm = String(g.guest_name || g.guestName || g.name || '').trim().toLowerCase();
+    const guestIdentity = guestPhoneNorm || guestNameNorm;
     const visitorKey = matchedMeeting
-      ? g.id
+      ? guestIdentity
+        ? `${matchedMeeting.id}_${guestIdentity}`
+        : g.id
         ? `${matchedMeeting.id}_${String(g.id)}`
-        : `${matchedMeeting.id}_${String(
-            g.guest_phone || g.guestPhone || g.guest_name || g.guestName || ''
-          )}`
-      : String(
-          g.id ||
-            `${dateToCheck}_${g.guest_phone || g.guestPhone || g.guest_name || g.guestName || ''}`
-        );
+        : `${matchedMeeting.id}_${idx}`
+      : guestIdentity
+      ? `${dateToCheck}_${guestIdentity}`
+      : String(g.id || `${dateToCheck}_${idx}`);
 
     if (countedGlobalVisitors.has(visitorKey)) return;
     countedGlobalVisitors.add(visitorKey);
@@ -1499,26 +1526,26 @@ export function computeWeeklyChapterWithRecords(params: {
   // 1. Referrals
   let totalReferrals = 0;
   const referralsByIdMap = new Map<string, any>();
+  referrals.forEach((r) => {
+    if (r?.id) referralsByIdMap.set(String(r.id).trim().toLowerCase(), r);
+  });
+  const dedupedWeeklyReferrals = deduplicateReferrals(referrals);
+  const dedupedWeeklySlips = deduplicateSlips(thankYouSlips);
   const referralRecords: PerformanceDetailRecord[] = [];
   const countedRefIds = new Set<string>();
 
-  referrals.forEach((r, idx) => {
+  dedupedWeeklyReferrals.forEach((r, idx) => {
     if (!r) return;
-    if (r.id) referralsByIdMap.set(String(r.id), r);
     if (!isNormalReferral(r)) return;
 
     const rChap = String(r.chapter_id || r.chapterId || '').trim();
-    if (rChap && rChap !== ctx.loggedInChapterId && (!chapAdminId || rChap !== chapAdminId)) {
-      return;
-    }
-
     const fromId = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim();
     const senderUser = fromId ? ctx.usersByIdMap.get(fromId) : undefined;
     if (senderUser && isExcludedAdminMember(senderUser, ctx.chapters)) return;
 
     const belongsToChapter =
       isMemberOfLoggedInChapter(fromId) ||
-      (rChap !== '' && (rChap === ctx.loggedInChapterId || (chapAdminId !== '' && rChap === chapAdminId)));
+      (!fromId && rChap !== '' && (rChap === ctx.loggedInChapterId || (chapAdminId !== '' && rChap === chapAdminId)));
     if (!belongsToChapter) return;
 
     const rawDate = r.createdAt || r.created_at || r.date;
@@ -1579,17 +1606,13 @@ export function computeWeeklyChapterWithRecords(params: {
   const businessRecords: PerformanceDetailRecord[] = [];
   const countedSlipIds = new Set<string>();
 
-  thankYouSlips.forEach((s, idx) => {
+  dedupedWeeklySlips.forEach((s, idx) => {
     if (!s) return;
     const rawDate = s.createdAt || s.created_at || s.date;
     if (!isDateInPeriod(rawDate)) return;
 
     const sChap = String(s.chapter_id || s.chapterId || '').trim();
-    if (sChap && sChap !== ctx.loggedInChapterId && (!chapAdminId || sChap !== chapAdminId)) {
-      return;
-    }
-
-    const refId = String(s.referralId || s.referral_id || '').trim();
+    const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
     const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
 
     const fromId = String(
@@ -1605,10 +1628,10 @@ export function computeWeeklyChapterWithRecords(params: {
     if (giverUser && isExcludedAdminMember(giverUser, ctx.chapters)) return;
 
     const belongsToChapter =
-      isMemberOfLoggedInChapter(fromId) ||
-      isMemberOfLoggedInChapter(toId) ||
-      isMemberOfLoggedInChapter(refGiverId) ||
-      (sChap !== '' && (sChap === ctx.loggedInChapterId || (chapAdminId !== '' && sChap === chapAdminId)));
+      isMemberOfLoggedInChapter(giverId) ||
+      (!giverId &&
+        sChap !== '' &&
+        (sChap === ctx.loggedInChapterId || (chapAdminId !== '' && sChap === chapAdminId)));
     if (!belongsToChapter) return;
 
     const val = resolveSlipAmount(s, linkedRef);
@@ -1861,11 +1884,20 @@ export function computeWeeklyChapterWithRecords(params: {
       if (!ctx.isVisitorConfirmedPresent(g, undefined)) return;
     }
 
+    const guestPhoneNorm = String(g.guest_phone || g.guestPhone || g.phone || g.guest_whatsapp || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const guestNameNorm = String(g.guest_name || g.guestName || g.name || '').trim().toLowerCase();
+    const guestIdentity = guestPhoneNorm || guestNameNorm;
     const visitorKey = matchedMeeting
-      ? g.id
+      ? guestIdentity
+        ? `${matchedMeeting.id}_${guestIdentity}`
+        : g.id
         ? `${matchedMeeting.id}_${String(g.id)}`
-        : `${matchedMeeting.id}_${String(g.guest_phone || g.guest_name || '')}`
-      : String(g.id || `${dateToCheck}_${g.guest_phone || g.guest_name || ''}`);
+        : `${matchedMeeting.id}_${idx}`
+      : guestIdentity
+      ? `${dateToCheck}_${guestIdentity}`
+      : String(g.id || `${dateToCheck}_${idx}`);
 
     if (countedVisitors.has(visitorKey)) return;
     countedVisitors.add(visitorKey);
@@ -2075,8 +2107,11 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
 
   const referralsByIdMap = new Map<string, any>();
   referrals.forEach((r) => {
-    if (r && r.id) referralsByIdMap.set(String(r.id), r);
+    if (r && r.id) referralsByIdMap.set(String(r.id).trim().toLowerCase(), r);
   });
+  const dedupedTopReferrals = deduplicateReferrals(referrals);
+  const dedupedTopSlips = deduplicateSlips(thankYouSlips);
+  const dedupedTopGuests = deduplicateGuests(guestInvitations);
 
   const chapterMeetings = meetings.filter(
     (m) => !isMeetingCancelled(m) && ctx.resolveMeetingChapterId(m) === ctx.loggedInChapterId
@@ -2089,7 +2124,7 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
   const scoredMembers = candidateMembers.map((member) => {
     const memberId = String(member.uid || member.id).trim();
     const memberAliasSet = new Set(
-      [member.uid, member.id].map((id) => String(id || '').trim()).filter(Boolean)
+      [member.uid, member.id].map((id) => String(id || '').trim().toLowerCase()).filter(Boolean)
     );
     const { companyName, businessCategory } = resolveMemberCompanyAndCategory(member);
     const memberName = getCleanFullName(
@@ -2099,11 +2134,11 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
     const scoreData = calculateMemberGrowthScoreData({
       profile: member,
       activeDateRange: { start: rangeStart, end: rangeEnd },
-      allReferrals: referrals,
+      allReferrals: dedupedTopReferrals,
       oneToOnes,
       meetings,
-      guestInvitations,
-      allSlips: thankYouSlips,
+      guestInvitations: dedupedTopGuests,
+      allSlips: dedupedTopSlips,
       testimonials,
       allUsers: ctx.scopedChapterMembers,
     });
@@ -2113,11 +2148,11 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
     const referralRecords: PerformanceDetailRecord[] = [];
     const seenRefKeys = new Set<string>();
 
-    referrals.forEach((r, idx) => {
+    dedupedTopReferrals.forEach((r, idx) => {
       if (!r || !isNormalReferral(r)) return;
       const sender = String(
         r.fromUserId || r.from_user_id || r.sender_id || r.authorMemberId || ''
-      ).trim();
+      ).trim().toLowerCase();
       if (!memberAliasSet.has(sender)) return;
       const rDate = r.createdAt || r.created_at || r.date;
       if (!isDateInLastWeek(rDate)) return;
@@ -2169,16 +2204,16 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
     const businessRecords: PerformanceDetailRecord[] = [];
     const seenSlipKeys = new Set<string>();
 
-    thankYouSlips.forEach((s, idx) => {
+    dedupedTopSlips.forEach((s, idx) => {
       if (!s) return;
       const sDate = s.createdAt || s.created_at || s.date;
       if (!isDateInLastWeek(sDate)) return;
 
-      const refId = String(s.referralId || s.referral_id || '').trim();
+      const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
       const linkedRef = refId ? referralsByIdMap.get(refId) : undefined;
       const giverId = linkedRef
-        ? String(linkedRef.fromUserId || linkedRef.from_user_id || linkedRef.sender_id || '').trim()
-        : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim();
+        ? String(linkedRef.fromUserId || linkedRef.from_user_id || linkedRef.sender_id || '').trim().toLowerCase()
+        : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
 
       if (!memberAliasSet.has(giverId)) return;
 

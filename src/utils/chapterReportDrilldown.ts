@@ -17,8 +17,11 @@ import {
   isMeetingCancelled,
   isMeetingDone,
 } from './recurringMeetingUtils';
+import { deduplicateSlips } from './deduplicateSlips';
 import {
   buildUsersLookupMap,
+  deduplicateGuests,
+  deduplicateReferrals,
   formatReferralReference,
   resolveSlipAmount,
   resolveUserDisplayName,
@@ -280,25 +283,30 @@ export function buildChapterReportDrilldownDataset(
 
   const chapterUserIdSet = new Set<string>();
   chapterUsers.forEach((u) => {
-    if (u.id) chapterUserIdSet.add(String(u.id));
-    if (u.uid) chapterUserIdSet.add(String(u.uid));
+    if (u.id) chapterUserIdSet.add(String(u.id).trim().toLowerCase());
+    if (u.uid) chapterUserIdSet.add(String(u.uid).trim().toLowerCase());
   });
 
   const activeUsersList = chapterUsers.filter((u) => isMemberActive(u));
   const inactiveUsersList = chapterUsers.filter((u) => !isMemberActive(u));
 
+  // Deduplicate source records so duplicate DB rows never inflate counts or totals
+  const dedupedReferrals = deduplicateReferrals(allReferrals);
+  const dedupedSlips = deduplicateSlips(allSlips);
+  const dedupedGuests = deduplicateGuests(guestInvitations);
+
   // Date-filtered collections (identical predicates to MyReport.tsx)
   const effectiveReferrals = activeDateRange
-    ? allReferrals.filter((r) =>
+    ? dedupedReferrals.filter((r) =>
         isDateInRange(r.created_at || r.createdAt, activeDateRange.start, activeDateRange.end)
       )
-    : allReferrals;
+    : dedupedReferrals;
 
   const effectiveSlips = activeDateRange
-    ? allSlips.filter((s) =>
+    ? dedupedSlips.filter((s) =>
         isDateInRange(s.created_at || s.createdAt, activeDateRange.start, activeDateRange.end)
       )
-    : allSlips;
+    : dedupedSlips;
 
   const effectiveOneToOnes = activeDateRange
     ? oneToOnes.filter((m) =>
@@ -321,46 +329,55 @@ export function buildChapterReportDrilldownDataset(
     : meetings;
 
   const effectiveGuests = activeDateRange
-    ? guestInvitations.filter((g) =>
+    ? dedupedGuests.filter((g) =>
         isDateInRange(g.created_at || g.createdAt, activeDateRange.start, activeDateRange.end)
       )
-    : guestInvitations;
+    : dedupedGuests;
 
+  // Index ALL raw referrals so slips referencing collapsed duplicate referral IDs still join properly
   const referralById = new Map<string, any>();
   allReferrals.forEach((r) => {
-    if (r?.id) referralById.set(String(r.id), r);
+    if (r?.id) referralById.set(String(r.id).trim().toLowerCase(), r);
   });
 
-  // Referrals scoped to chapter
+  // Referrals scoped to chapter (normalized IDs and complete sender/receiver field aliases)
   const chapterReferrals = effectiveReferrals.filter((r) => {
     if (!isNormalReferral(r)) return false;
-    const fromId = String(r.fromUserId || r.sender_id || '');
-    const toId = String(r.toUserId || r.receiver_id || '');
+    const fromId = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase();
+    const toId = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase();
     return chapterUserIdSet.has(fromId) || chapterUserIdSet.has(toId);
   });
 
   const referralsSentRows = chapterReferrals.filter((r) =>
-    chapterUserIdSet.has(String(r.fromUserId || r.from_user_id || r.sender_id || ''))
+    chapterUserIdSet.has(String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase())
   );
   const referralsReceivedRows = chapterReferrals.filter((r) =>
-    chapterUserIdSet.has(String(r.toUserId || r.to_user_id || r.receiver_id || ''))
+    chapterUserIdSet.has(String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase())
   );
 
-  // Slips scoped to chapter
+  // Slips scoped to chapter (normalized IDs and complete sender/receiver field aliases)
   const chapterSlips = effectiveSlips.filter((s) => {
-    const fromId = String(s.fromUserId || s.from_user_id || s.submitted_by || '');
-    const toId = String(s.toUserId || s.to_user_id || '');
-    return chapterUserIdSet.has(fromId) || chapterUserIdSet.has(toId);
+    const fromId = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
+    const toId = String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
+    const ref = referralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
+    const refFromId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase() : '';
+    const refToId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase() : '';
+    return (
+      chapterUserIdSet.has(fromId) ||
+      chapterUserIdSet.has(toId) ||
+      (refFromId !== '' && chapterUserIdSet.has(refFromId)) ||
+      (refToId !== '' && chapterUserIdSet.has(refToId))
+    );
   });
 
   const getSlipDirectionParticipants = (s: any) => {
-    const ref = referralById.get(String(s.referralId || s.referral_id || ''));
+    const ref = referralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
     const senderId = ref
-      ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '')
-      : String(s.toUserId || s.to_user_id || '');
+      ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase()
+      : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
     const receiverId = ref
-      ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '')
-      : String(s.fromUserId || s.from_user_id || s.submitted_by || '');
+      ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase()
+      : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
     const amount = resolveSlipAmount(s, ref);
     return { ref, senderId, receiverId, amount };
   };
@@ -382,10 +399,10 @@ export function buildChapterReportDrilldownDataset(
     if (st === 'CANCELLED' || st === 'CANCELED') return false;
     return (
       [m.organizer_id, m.creatorId, m.creator_id, m.sender_id, m.member_id, m.receiver_id].some(
-        (id) => id && chapterUserIdSet.has(String(id))
+        (id) => id && chapterUserIdSet.has(String(id).trim().toLowerCase())
       ) ||
       (Array.isArray(m.participantIds) &&
-        m.participantIds.some((pid: any) => chapterUserIdSet.has(String(pid))))
+        m.participantIds.some((pid: any) => chapterUserIdSet.has(String(pid).trim().toLowerCase())))
     );
   });
   const o2oCompletedList = chapterO2O.filter(
@@ -395,7 +412,7 @@ export function buildChapterReportDrilldownDataset(
   // Meetings scoped to chapter
   const chapterMeetings = effectiveMeetings.filter(
     (m) =>
-      String(m.chapter_id || m.chapterId) === String(userChapterId) &&
+      String(m.chapter_id || m.chapterId || '').trim().toLowerCase() === String(userChapterId || '').trim().toLowerCase() &&
       !isMeetingCancelled(m)
   );
   const meetingsAttendedList = chapterMeetings.filter(
@@ -415,8 +432,9 @@ export function buildChapterReportDrilldownDataset(
   const isGuestInChapter = (g: any) => {
     const gChap = String(
       g.chapter_id || g.invited_by_chapter || g.invitedByChapter || g.chapterId || ''
-    ).trim();
-    if (gChap && gChap === String(userChapterId)) return true;
+    ).trim().toLowerCase();
+    const targetChap = String(userChapterId || '').trim().toLowerCase();
+    if (gChap && targetChap && gChap === targetChap) return true;
     const inviterId = String(
       g.invited_by_user_id ||
         g.invitedByUserId ||
@@ -429,12 +447,12 @@ export function buildChapterReportDrilldownDataset(
         g.user_id ||
         g.memberId ||
         ''
-    ).trim();
-    return chapterUserIdSet.has(inviterId);
+    ).trim().toLowerCase();
+    return Boolean(inviterId && chapterUserIdSet.has(inviterId));
   };
 
   const guestsInvitedList = effectiveGuests.filter(isGuestInChapter);
-  const visitorsAttendedList = guestInvitations.filter((g) => {
+  const visitorsAttendedList = dedupedGuests.filter((g) => {
     const st = String(g.status || g.attendance_status || '').toLowerCase();
     if (st !== 'present' && st !== 'attended') return false;
     if (activeDateRange) {

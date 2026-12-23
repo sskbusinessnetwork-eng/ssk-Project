@@ -1,7 +1,7 @@
 import { isNormalReferral, isOfflineReferral } from '../types';
 import { parseSafeDate } from './dateUtils';
 import { deduplicateSlips } from './deduplicateSlips';
-import { getISTDayBounds } from './growthScore';
+import { getISTDateString, getISTDayBounds } from './growthScore';
 
 export interface BusinessTransactionRow {
   id: string;
@@ -135,10 +135,6 @@ export function getSlipParticipantIds(
  */
 export function resolveSlipAmount(slip: any, linkedReferral?: any): number {
   if (!slip) return 0;
-  const refAmount = Number(linkedReferral?.business_amount || linkedReferral?.businessAmount || 0);
-  if (Number.isFinite(refAmount) && refAmount > 0) {
-    return refAmount;
-  }
   const slipAmount = Number(
     slip.businessValue ??
       slip.business_value ??
@@ -147,14 +143,118 @@ export function resolveSlipAmount(slip: any, linkedReferral?: any): number {
       slip.transaction_value ??
       0
   );
+  const refAmount = Number(linkedReferral?.business_amount || linkedReferral?.businessAmount || 0);
+
+  if (Number.isFinite(refAmount) && refAmount > 0) {
+    if (Number.isFinite(slipAmount) && slipAmount > 0) {
+      const slipUpdatedMs = parseSafeDate(slip.updated_at || slip.updatedAt)?.getTime() || 0;
+      const refUpdatedMs = parseSafeDate(linkedReferral?.updated_at || linkedReferral?.updatedAt)?.getTime() || 0;
+      if (slipUpdatedMs > 0 && slipUpdatedMs > refUpdatedMs) {
+        return slipAmount;
+      }
+    }
+    return refAmount;
+  }
+
   return Number.isFinite(slipAmount) ? slipAmount : 0;
+}
+
+/**
+ * Generic deduplication by record ID (case-insensitive), keeping the most recently updated entry.
+ */
+export function deduplicateById<T extends Record<string, any>>(items: T[]): T[] {
+  if (!Array.isArray(items)) return [];
+  const byId = new Map<string, T>();
+  const noId: T[] = [];
+  for (const item of items) {
+    if (!item) continue;
+    const rawId = String(item.id || '').trim();
+    if (!rawId) {
+      noId.push(item);
+      continue;
+    }
+    const key = rawId.toLowerCase();
+    const existing = byId.get(key);
+    if (!existing) {
+      byId.set(key, item);
+    } else {
+      const existingTime =
+        parseSafeDate(existing.updated_at || existing.updatedAt || existing.created_at || existing.createdAt)?.getTime() || 0;
+      const currentTime =
+        parseSafeDate(item.updated_at || item.updatedAt || item.created_at || item.createdAt)?.getTime() || 0;
+      if (currentTime >= existingTime) {
+        byId.set(key, item);
+      }
+    }
+  }
+  return [...byId.values(), ...noId];
+}
+
+/**
+ * Deduplicates guest invitation/visitor records by ID and by (meeting_id/date, phone/name) fingerprint
+ * so duplicate rows with different IDs for the same guest and meeting are counted once.
+ */
+export function deduplicateGuests<T extends Record<string, any>>(guests: T[]): T[] {
+  if (!Array.isArray(guests)) return [];
+  const byId = deduplicateById(guests);
+  const byFingerprint = new Map<string, T>();
+  const passthrough: T[] = [];
+
+  for (const g of byId) {
+    const meetingKey = String(g.meeting_id || g.meetingId || g.meeting_date || g.date || '').trim().toLowerCase();
+    const phoneDigits = String(g.guest_phone || g.phone || g.mobile || g.contact_phone || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const guestName = String(g.guest_name || g.guestName || g.name || '')
+      .trim()
+      .toLowerCase();
+
+    const inviterId = String(
+      g.invited_by_user_id || g.invited_by || g.created_by || g.createdBy || g.inviter_id || g.inviterId || g.user_id || g.member_id || ''
+    ).trim().toLowerCase();
+
+    // Require reliable meeting identifier (meeting_id or meeting_date) and either a phone number
+    // or (guest name + inviter ID). Never merge records using guest name or phone alone.
+    if (!meetingKey || (!phoneDigits && (!guestName || !inviterId))) {
+      passthrough.push(g);
+      continue;
+    }
+
+    const fp = phoneDigits ? `${meetingKey}|p:${phoneDigits}` : `${meetingKey}|n:${guestName}|i:${inviterId}`;
+    const existing = byFingerprint.get(fp);
+    if (!existing) {
+      byFingerprint.set(fp, g);
+    } else {
+      // Prefer records marked Present/Attended over Pending, otherwise prefer latest updated
+      const isPresentStatus = (row: any) => {
+        const st = String(row.attendance_status || row.attendanceStatus || row.status || '').toLowerCase();
+        return row.attended === true || row.is_present === true || st.includes('present') || st.includes('attended');
+      };
+      const existingPresent = isPresentStatus(existing);
+      const currentPresent = isPresentStatus(g);
+      if (currentPresent && !existingPresent) {
+        byFingerprint.set(fp, g);
+      } else if (currentPresent === existingPresent) {
+        const existingTime =
+          parseSafeDate(existing.attendance_updated_at || existing.updated_at || existing.updatedAt || existing.created_at || existing.createdAt)?.getTime() || 0;
+        const currentTime =
+          parseSafeDate(g.attendance_updated_at || g.updated_at || g.updatedAt || g.created_at || g.createdAt)?.getTime() || 0;
+        if (currentTime >= existingTime) {
+          byFingerprint.set(fp, g);
+        }
+      }
+    }
+  }
+
+  return [...byFingerprint.values(), ...passthrough];
 }
 
 /**
  * Deduplicates referral lists while preserving distinct referrals:
  * 1. Exact ID duplicates are collapsed (latest updated_at wins).
- * 2. Near-identical duplicate submissions (same sender, same receiver, same normalized phone/contact_name,
- *    same requirement) are collapsed so historical duplicate DB rows do not inflate referral metrics.
+ * 2. Accidental duplicate submissions (same sender, same receiver, same normalized phone/contact_name,
+ *    same non-empty requirement, AND same IST calendar date or submitted within 5 minutes) are collapsed.
+ *    Genuine repeat referrals to the same contact on different dates are always preserved independently.
  */
 export function deduplicateReferrals<T extends Record<string, any>>(referrals: T[]): T[] {
   if (!referrals || !Array.isArray(referrals)) return [];
@@ -188,7 +288,8 @@ export function deduplicateReferrals<T extends Record<string, any>>(referrals: T
     REJECTED: 2,
   };
 
-  const byFingerprint = new Map<string, T>();
+  const DUPLICATE_WINDOW_MS = 5 * 60 * 1000;
+  const byBaseKey = new Map<string, Array<{ record: T; dateStr: string; timeMs: number }>>();
   const passthrough: T[] = [];
 
   for (const r of byId.values()) {
@@ -207,36 +308,57 @@ export function deduplicateReferrals<T extends Record<string, any>>(referrals: T
     const req = String(r.business_requirement || r.requirement || '')
       .trim()
       .toLowerCase();
+    const parsedDate = parseSafeDate(r.created_at || r.createdAt || r.date);
 
-    if (!senderId || !receiverId || (!phoneDigits && !contactName)) {
+    // Require participants, contact identifier, requirement, and a valid timestamp.
+    // Never collapse referrals using contact name or phone number alone.
+    if (!senderId || !receiverId || (!phoneDigits && !contactName) || !req || !parsedDate) {
       passthrough.push(r);
       continue;
     }
 
-    const fingerprint = `${senderId.toLowerCase()}|${receiverId.toLowerCase()}|${phoneDigits || contactName}|${req}`;
-    const existing = byFingerprint.get(fingerprint);
-    if (!existing) {
-      byFingerprint.set(fingerprint, r);
+    const baseKey = `${senderId.toLowerCase()}|${receiverId.toLowerCase()}|${phoneDigits || contactName}|${req}`;
+    const dateStr = getISTDateString(parsedDate);
+    const timeMs = parsedDate.getTime();
+
+    const bucket = byBaseKey.get(baseKey);
+    if (!bucket) {
+      byBaseKey.set(baseKey, [{ record: r, dateStr, timeMs }]);
+      continue;
+    }
+
+    // Only collapse if submitted on the same IST date or within 5 minutes (accidental double-submit across midnight).
+    const matchIdx = bucket.findIndex(
+      (entry) => entry.dateStr === dateStr || Math.abs(entry.timeMs - timeMs) <= DUPLICATE_WINDOW_MS
+    );
+    if (matchIdx === -1) {
+      bucket.push({ record: r, dateStr, timeMs });
     } else {
+      const existing = bucket[matchIdx].record;
       const existingStatus = String(existing.status || '').toUpperCase().replace(/[^A-Z_]/g, '_');
       const currentStatus = String(r.status || '').toUpperCase().replace(/[^A-Z_]/g, '_');
       const existingPrio = STATUS_PRIORITY[existingStatus] || 0;
       const currentPrio = STATUS_PRIORITY[currentStatus] || 0;
 
       if (currentPrio > existingPrio) {
-        byFingerprint.set(fingerprint, r);
+        bucket[matchIdx] = { record: r, dateStr, timeMs };
       } else if (currentPrio === existingPrio) {
-        const existingTime = parseSafeDate(existing.created_at || existing.createdAt)?.getTime() || 0;
-        const currentTime = parseSafeDate(r.created_at || r.createdAt)?.getTime() || 0;
         // Keep earliest created record on tie
-        if (currentTime > 0 && (existingTime === 0 || currentTime < existingTime)) {
-          byFingerprint.set(fingerprint, r);
+        if (timeMs > 0 && (bucket[matchIdx].timeMs === 0 || timeMs < bucket[matchIdx].timeMs)) {
+          bucket[matchIdx] = { record: r, dateStr, timeMs };
         }
       }
     }
   }
 
-  return [...byFingerprint.values(), ...passthrough].sort((a, b) => {
+  const kept: T[] = [];
+  for (const bucket of byBaseKey.values()) {
+    for (const entry of bucket) {
+      kept.push(entry.record);
+    }
+  }
+
+  return [...kept, ...passthrough].sort((a, b) => {
     const tA = parseSafeDate(a.created_at || a.createdAt || 0)?.getTime() || 0;
     const tB = parseSafeDate(b.created_at || b.createdAt || 0)?.getTime() || 0;
     return tB - tA;
@@ -324,11 +446,11 @@ export function computeBusinessSummary(params: {
   referenceNow?: Date;
 }): BusinessSummary {
   const dedupedSlips = deduplicateSlips(params.slips || []);
-  const dedupedRefs = deduplicateReferrals(params.referrals || []);
 
+  // Index ALL raw referrals so slips referencing collapsed duplicate referral IDs still join properly.
   const referralById = new Map<string, any>();
-  for (const r of dedupedRefs) {
-    if (r?.id != null) referralById.set(String(r.id), r);
+  for (const r of params.referrals || []) {
+    if (r?.id != null) referralById.set(String(r.id).trim().toLowerCase(), r);
   }
 
   const targetSet =
@@ -367,7 +489,7 @@ export function computeBusinessSummary(params: {
   let thankYouSlipsReceivedCount = 0;
 
   for (const s of dedupedSlips) {
-    const refId = String(s.referralId || s.referral_id || '').trim();
+    const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
     const linkedRef = refId ? referralById.get(refId) : undefined;
     const val = resolveSlipAmount(s, linkedRef);
 
@@ -452,12 +574,12 @@ export function buildBusinessTransactions(options: BuildTransactionsOptions): Bu
   const { slips, referrals, users, viewerProfile, scopedUserIds, scopedChapterId } = options;
 
   const dedupedSlips = deduplicateSlips(slips || []);
-  const dedupedRefs = deduplicateReferrals(referrals || []);
   const usersMap = buildUsersLookupMap(users || []);
 
+  // Index ALL raw referrals so slips referencing collapsed duplicate referral IDs still join properly.
   const referralById = new Map<string, any>();
-  for (const r of dedupedRefs) {
-    if (r?.id != null) referralById.set(String(r.id), r);
+  for (const r of referrals || []) {
+    if (r?.id != null) referralById.set(String(r.id).trim().toLowerCase(), r);
   }
 
   const viewerRole = String(viewerProfile?.role || '').trim().toUpperCase();
@@ -493,7 +615,7 @@ export function buildBusinessTransactions(options: BuildTransactionsOptions): Bu
   for (const s of dedupedSlips) {
     const slipId = String(s.id || '');
     const referralId = String(s.referralId || s.referral_id || '').trim();
-    const linkedRef = referralId ? referralById.get(referralId) : undefined;
+    const linkedRef = referralId ? referralById.get(referralId.toLowerCase()) : undefined;
 
     const { businessGivenById, businessReceivedById } = getSlipParticipantIds(s, linkedRef);
     const givenByLower = businessGivenById.toLowerCase();
@@ -634,6 +756,7 @@ export function findDuplicateReferral(
     contactName: string;
     contactPhone: string;
     requirement: string;
+    createdAt?: string | Date | number;
   }
 ): any | undefined {
   const sId = normalizeId(params.senderId);
@@ -641,6 +764,10 @@ export function findDuplicateReferral(
   const targetPhone = String(params.contactPhone || '').replace(/\D/g, '').slice(-10);
   const targetName = String(params.contactName || '').trim().toLowerCase();
   const targetReq = String(params.requirement || '').trim().toLowerCase();
+  const targetDate = parseSafeDate(params.createdAt ?? new Date());
+  const targetDay = targetDate ? getISTDateString(targetDate) : '';
+  const targetMs = targetDate?.getTime() || 0;
+  const DUPLICATE_WINDOW_MS = 5 * 60 * 1000;
 
   return (existingReferrals || []).find((r) => {
     if (!r || !isNormalReferral(r)) return false;
@@ -664,6 +791,18 @@ export function findDuplicateReferral(
     const nameMatch = Boolean(targetName && existingName && targetName === existingName);
     const reqMatch = Boolean(targetReq && existingReq && targetReq === existingReq);
 
-    return (phoneMatch && reqMatch) || (phoneMatch && nameMatch && reqMatch);
+    if (!((phoneMatch && reqMatch) || (phoneMatch && nameMatch && reqMatch))) {
+      return false;
+    }
+
+    // Allow repeat referrals to the same contact with the same requirement on different dates.
+    const existingDate = parseSafeDate(r.created_at || r.createdAt || r.date);
+    if (existingDate && targetDate) {
+      const sameDay = getISTDateString(existingDate) === targetDay;
+      const withinWindow = Math.abs(existingDate.getTime() - targetMs) <= DUPLICATE_WINDOW_MS;
+      return sameDay || withinWindow;
+    }
+
+    return true;
   });
 }

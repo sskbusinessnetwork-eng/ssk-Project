@@ -17,12 +17,14 @@ import {
   Search,
   ChevronDown,
   X,
-  Check
+  Check,
+  Pencil
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { useSearchParams } from 'react-router-dom';
 import { Referral, UserProfile, ThankYouSlip, isOfflineReferral } from '../types';
 import { Modal } from '../components/Modal';
+import { PassReferralModal } from '../components/modals/PassReferralModal';
 import { isValid } from 'date-fns';
 import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { getISTDayBounds } from '../utils/growthScore';
@@ -100,6 +102,7 @@ export function Referrals() {
   const [isUpdateStatusModalOpen, setIsUpdateStatusModalOpen] = useState(false);
   const [updateStatusVal, setUpdateStatusVal] = useState('');
   const [selectedReferral, setSelectedReferral] = useState<Referral | null>(null);
+  const [editingReferral, setEditingReferral] = useState<Referral | null>(null);
   const [notConvertedReason, setNotConvertedReason] = useState('');
   const [thankYouData, setThankYouData] = useState({
     businessValue: '',
@@ -213,6 +216,9 @@ export function Referrals() {
   const fetchReferrals = async () => {
     setLoading(true);
     setErrorMessage(null);
+    setReferrals([]);
+    setSelectedReferral(null);
+    setIsDetailModalOpen(false);
 
     try {
       const currentUserId = profile?.id || profile?.uid || (await supabase.auth.getUser()).data?.user?.id;
@@ -394,8 +400,10 @@ export function Referrals() {
       setReferrals(deduplicateReferrals(formattedList));
 
       // Fetch thank you slips if any
-      const { data: slips } = await supabase.from('thank_you_slips').select('*');
-      if (slips) {
+      const { data: slips, error: slipsErr } = await supabase.from('thank_you_slips').select('*');
+      if (slipsErr) {
+        console.warn("Error fetching thank_you_slips in Referrals:", slipsErr);
+      } else if (slips) {
         const mappedSlips = slips.map((s: any) => ({
           ...s,
           id: String(s.id),
@@ -803,7 +811,7 @@ export function Referrals() {
       // Duplicate referral prevention check
       const { data: existingRefs } = await supabase
         .from('referrals')
-        .select('id, sender_id, from_user_id, receiver_id, to_user_id, contact_name, customer_name, contact_phone, customer_mobile, business_requirement, requirement, status, notes')
+        .select('id, sender_id, from_user_id, receiver_id, to_user_id, contact_name, customer_name, contact_phone, customer_mobile, business_requirement, requirement, status, notes, created_at')
         .or(`sender_id.eq.${sender_id},from_user_id.eq.${sender_id}`);
 
       const duplicate = findDuplicateReferral(existingRefs || [], {
@@ -812,6 +820,7 @@ export function Referrals() {
         contactName: contact_name,
         contactPhone: contact_phone,
         requirement: business_requirement,
+        createdAt: new Date(),
       });
 
       if (duplicate) {
@@ -1573,7 +1582,8 @@ export function Referrals() {
           )
         ) : referrals.length > 0 ? (
           referrals.map((ref, i) => {
-            const isSender = filter === 'passed' || String(ref.fromUserId) === String(profile?.id) || String(ref.fromUserId) === String(profile?.uid);
+            const fromLower = String(ref.fromUserId || '').trim().toLowerCase();
+            const isSender = filter === 'passed' || (fromLower !== '' && (fromLower === String(profile?.id || '').trim().toLowerCase() || fromLower === String(profile?.uid || '').trim().toLowerCase()));
             const otherMemberName = isSender ? (ref.receiverFullName || ref.receiverName || 'Member') : (ref.senderFullName || ref.senderName || 'Member');
             const otherMemberCategory = isSender ? (ref.receiverCategory || 'Business Owner') : (ref.senderCategory || 'Business Owner');
             const sentReceivedTag = isSender ? 'Sent' : 'Received';
@@ -1611,15 +1621,31 @@ export function Referrals() {
                   </div>
                 </div>
 
-                <span className={cn(
-                  "px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border shrink-0",
-                  (ref.status === 'Pending' || ref.status === 'PENDING') && "text-amber-400 bg-amber-500/10 border border-amber-500/20",
-                  (ref.status === 'Completed' || ref.status === 'COMPLETED' || ref.status === 'CONVERTED') && "text-emerald-400 bg-emerald-500/10 border border-emerald-500/20",
-                  (ref.status === 'Rejected' || ref.status === 'NOT_CONVERTED') && "text-red-400 bg-red-500/10 border border-red-500/20",
-                  (ref.status === 'Accepted' || ref.status === 'CONTACTED') && "text-blue-400 bg-blue-500/10 border border-blue-500/20"
-                )}>
-                  {statusLabel}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {getCandidateUserIds(profile).map((id) => id.toLowerCase()).includes(normalizeId(ref.fromUserId || (ref as any).sender_id || (ref as any).from_user_id)) && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingReferral(ref);
+                      }}
+                      className="p-2 rounded-lg bg-white/[0.04] hover:bg-primary/20 border border-white/5 hover:border-primary/40 text-neutral-300 hover:text-primary transition-colors active:scale-95"
+                      title="Edit Referral"
+                      aria-label="Edit Referral"
+                    >
+                      <Pencil size={13} />
+                    </button>
+                  )}
+                  <span className={cn(
+                    "px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border shrink-0",
+                    (ref.status === 'Pending' || ref.status === 'PENDING') && "text-amber-400 bg-amber-500/10 border border-amber-500/20",
+                    (ref.status === 'Completed' || ref.status === 'COMPLETED' || ref.status === 'CONVERTED') && "text-emerald-400 bg-emerald-500/10 border border-emerald-500/20",
+                    (ref.status === 'Rejected' || ref.status === 'NOT_CONVERTED') && "text-red-400 bg-red-500/10 border border-red-500/20",
+                    (ref.status === 'Accepted' || ref.status === 'CONTACTED') && "text-blue-400 bg-blue-500/10 border border-blue-500/20"
+                  )}>
+                    {statusLabel}
+                  </span>
+                </div>
               </motion.div>
             );
           })
@@ -2286,6 +2312,22 @@ export function Referrals() {
               </div>
             )}
 
+            {/* Edit Action strictly for the Sender */}
+            {getCandidateUserIds(profile).map((id) => id.toLowerCase()).includes(normalizeId(selectedReferral.fromUserId || (selectedReferral as any).sender_id || (selectedReferral as any).from_user_id)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const refToEdit = selectedReferral;
+                  setIsDetailModalOpen(false);
+                  setSelectedReferral(null);
+                  setEditingReferral(refToEdit);
+                }}
+                className="w-full py-3 bg-primary/15 hover:bg-primary/25 border border-primary/35 text-primary rounded-[12px] font-bold uppercase tracking-widest text-[10px] transition-all active:scale-95 flex items-center justify-center gap-2"
+              >
+                <Pencil size={14} /> Edit Referral
+              </button>
+            )}
+
             <button
               onClick={() => setIsDetailModalOpen(false)}
               className="w-full py-3 text-neutral-400 font-bold uppercase tracking-widest text-[10px] hover:text-white transition-colors"
@@ -2295,6 +2337,17 @@ export function Referrals() {
           </div>
         )}
       </Modal>
+
+      {/* Edit Referral Modal */}
+      <PassReferralModal
+        isOpen={editingReferral !== null}
+        editingReferral={editingReferral}
+        onClose={() => setEditingReferral(null)}
+        onSuccess={() => {
+          setEditingReferral(null);
+          fetchReferrals();
+        }}
+      />
     </div>
   );
 }

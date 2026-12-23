@@ -24,6 +24,7 @@ import {
 import { getCleanFullName, getDisplayPosition as formatPosition, isChapterLeaderRole } from "../utils/authUtils";
 import { getDirectorySnapshot, withTimeout } from '../utils/directoryCache';
 import { isExcludedAdminMember } from '../utils/adminExclusion';
+import { deduplicateById } from '../utils/referralAnalytics';
 
 export function Testimonials() {
   const { profile } = useAuth();
@@ -263,22 +264,29 @@ export function Testimonials() {
     }
   }, [users, loadUsersAndChapters]);
 
+  const dedupedTestimonials = useMemo(() => deduplicateById(testimonials), [testimonials]);
+
+  const userCandidateIdLowerSet = useMemo(
+    () => new Set(userCandidateIds.map(id => String(id || '').trim().toLowerCase()).filter(Boolean)),
+    [userCandidateIds]
+  );
+
   const receivedTestimonials = useMemo(() => {
-    return testimonials.filter((t: any) => {
-      const recId = String(t.receiverMemberId || t.receiver_id || t.recipientMemberId || t.recipient_id || t.receiverId || '');
-      return userCandidateIds.includes(recId);
+    return dedupedTestimonials.filter((t: any) => {
+      const recId = String(t.receiverMemberId || t.receiver_id || t.recipientMemberId || t.recipient_id || t.receiverId || t.to_user_id || t.toUserId || '').trim().toLowerCase();
+      return userCandidateIdLowerSet.has(recId);
     });
-  }, [testimonials, userCandidateIds]);
+  }, [dedupedTestimonials, userCandidateIdLowerSet]);
 
   const sentTestimonials = useMemo(() => {
-    return testimonials.filter((t: any) => {
-      const authId = String(t.authorMemberId || t.author_id || t.sender_id || t.fromUserId || t.authorId || '');
-      return userCandidateIds.includes(authId);
+    return dedupedTestimonials.filter((t: any) => {
+      const authId = String(t.authorMemberId || t.author_id || t.sender_id || t.fromUserId || t.from_user_id || t.authorId || t.giver_id || '').trim().toLowerCase();
+      return userCandidateIdLowerSet.has(authId);
     });
-  }, [testimonials, userCandidateIds]);
+  }, [dedupedTestimonials, userCandidateIdLowerSet]);
 
   const filteredTestimonials = useMemo(() => {
-    let filtered = testimonials;
+    let filtered = dedupedTestimonials;
 
     if (activeTab === 'received') {
       filtered = receivedTestimonials;

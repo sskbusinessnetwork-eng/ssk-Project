@@ -23,6 +23,7 @@ import { Modal } from '../components/Modal';
 import { supabase } from '../lib/supabaseClient';
 import { calculateSubscriptionDetails } from '../utils/timeUtils';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
+import { deduplicateById, deduplicateGuests, deduplicateReferrals, resolveSlipAmount } from '../utils/referralAnalytics';
 import { calculateProfileCompletion } from '../utils/profileUtils';
 import { calculateMemberGrowthScore, isDateInRange, calculateMemberGrowthScoreData, calculateChapterGrowthScoreData, getWorkspaceChecklistTasks, syncGrowthScoreToDatabase, getISTDayBounds, getISTDateString } from '../utils/growthScore';
 import {
@@ -520,16 +521,18 @@ export function Analytics() {
     setAppliedChapterFilter('ALL');
     setAppliedMemberFilter('ALL');
     setDateError(null);
+    let nextDateRange: { start: Date; end: Date } | null = null;
     if (profile?.role === 'MASTER_ADMIN') {
       const { start, end } = getISTDayBounds(todayStr);
-      setActiveDateRange({ start, end });
+      nextDateRange = { start, end };
+      setActiveDateRange(nextDateRange);
     } else {
       setActiveDateRange(null);
     }
     setIsFilterModalOpen(false);
     if (analyticsModalCategory) {
       setAnalyticsLoading(true);
-      fetchAnalyticsDataForCategory(analyticsModalCategory, null)
+      fetchAnalyticsDataForCategory(analyticsModalCategory, nextDateRange)
         .catch(() => setAnalyticsError(true))
         .finally(() => setAnalyticsLoading(false));
     }
@@ -607,45 +610,44 @@ export function Analytics() {
       setChapterUsers(chapterMems);
     });
 
+    const candidateLowerSet = new Set(userCandidateIds.map(id => String(id || '').trim().toLowerCase()).filter(Boolean));
+
     // 2. Subscribe to thank you slips
     const unsubSlips = databaseService.subscribe<any>('thank_you_slips', [], (data) => {
       const filtered = usePersonalStats
         ? (data || []).filter(s => {
-            const sender = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '');
-            const receiver = String(s.toUserId || s.to_user_id || s.receiver_id || '');
-            return userCandidateIds.includes(sender) || userCandidateIds.includes(receiver);
+            const sender = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
+            const receiver = String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
+            return candidateLowerSet.has(sender) || candidateLowerSet.has(receiver);
           })
         : (data || []);
       setAllSlips(deduplicateSlips(filtered));
     });
     const unsubSubRequests = databaseService.subscribe<any>('subscription_requests', [], setSubscriptionRequests);
 
-    // 3. Subscribe to referrals
+    // 3. Subscribe to referrals (replace state cleanly so deleted/reassigned rows never ghost)
     const unsubReferrals = databaseService.subscribe<any>('referrals', [], (data) => {
+      const dedupedAll = deduplicateReferrals(data || []);
       const filtered = usePersonalStats
-        ? (data || []).filter(r => {
-            const sender = String(r.fromUserId || r.from_user_id || r.sender_id || '');
-            const receiver = String(r.toUserId || r.to_user_id || r.receiver_id || '');
-            return userCandidateIds.includes(sender) || userCandidateIds.includes(receiver);
+        ? dedupedAll.filter(r => {
+            const sender = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase();
+            const receiver = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase();
+            return candidateLowerSet.has(sender) || candidateLowerSet.has(receiver);
           })
-        : (data || []);
-      setAllReferrals(prev => {
-        const map = new Map<string, any>();
-        (prev || []).forEach(r => map.set(String(r.id), r));
-        (filtered || []).forEach(r => map.set(String(r.id), r));
-        return Array.from(map.values());
-      });
-      if (profile.role === 'MEMBER') {
-        setPassedReferrals((data || []).filter(r => userCandidateIds.includes(String(r.fromUserId || r.from_user_id || r.sender_id))));
-        setReceivedReferrals((data || []).filter(r => userCandidateIds.includes(String(r.toUserId || r.to_user_id || r.receiver_id))));
+        : dedupedAll;
+      setAllReferrals(filtered);
+      if (usePersonalStats) {
+        setPassedReferrals(filtered.filter(r => candidateLowerSet.has(String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase())));
+        setReceivedReferrals(filtered.filter(r => candidateLowerSet.has(String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase())));
       }
     });
 
     // 4. Subscribe to 1-to-1s
     const unsub1to1s = databaseService.subscribe<any>('one_to_one_meetings', [], (data) => {
+      const dedupedO2O = deduplicateById(data || []);
       const filtered = usePersonalStats
-        ? (data || []).filter(m => isUserOneToOneParticipant(m, userCandidateIds))
-        : (data || []);
+        ? dedupedO2O.filter(m => isUserOneToOneParticipant(m, userCandidateIds))
+        : dedupedO2O;
       setOneToOnes(filtered);
       setCreatedOneToOnes(filtered);
       setParticipatedOneToOnes(filtered);
@@ -653,29 +655,31 @@ export function Analytics() {
 
     // 5. Subscribe to guest invitations
     const unsubGuests = databaseService.subscribe<any>('guest_invitations', [], (data) => {
+      const dedupedGuests = deduplicateGuests(data || []);
       const filtered = usePersonalStats
-        ? (data || []).filter(g => {
-            const invId = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim();
-            return userCandidateIds.includes(invId);
+        ? dedupedGuests.filter(g => {
+            const invId = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.created_by || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim().toLowerCase();
+            return candidateLowerSet.has(invId);
           })
-        : (data || []);
+        : dedupedGuests;
       setGuestInvitations(filtered);
     });
 
     // 6. Subscribe to meetings
     const unsubMeetings = databaseService.subscribe<any>('meetings', [], (data) => {
-      setMeetings((data || []).map((m: any) => normalizeMeetingRecord({ ...m })));
+      setMeetings(deduplicateById((data || []).map((m: any) => normalizeMeetingRecord({ ...m }))));
     });
 
     // 7. Subscribe to testimonials
     const unsubTestimonials = databaseService.subscribe<any>('testimonials', [], (data) => {
+      const dedupedTestimonials = deduplicateById(data || []);
       const filtered = usePersonalStats
-        ? (data || []).filter(t => {
-            const authorId = String(t.author_id || t.authorId || t.giverId || t.giver_id || t.sender_id || '');
-            const recipientId = String(t.recipient_id || t.recipientId || t.receiver_id || t.receiverId || t.to_user_id || t.toUserId || '');
-            return userCandidateIds.includes(authorId) || userCandidateIds.includes(recipientId);
+        ? dedupedTestimonials.filter(t => {
+            const authorId = String(t.author_id || t.authorId || t.giverId || t.giver_id || t.sender_id || t.from_user_id || t.fromUserId || '').trim().toLowerCase();
+            const recipientId = String(t.recipient_id || t.recipientId || t.receiver_id || t.receiverId || t.to_user_id || t.toUserId || '').trim().toLowerCase();
+            return candidateLowerSet.has(authorId) || candidateLowerSet.has(recipientId);
           })
-        : (data || []);
+        : dedupedTestimonials;
       setAllTestimonials(filtered);
     });
 
@@ -747,6 +751,15 @@ export function Analytics() {
   }, [chapterUsers]);
 
   // Effective dataset arrays filtered by global date range, chapter, and member
+  const userCandidateIdSet = useMemo(
+    () => new Set(userCandidateIds.map(id => String(id || '').trim().toLowerCase()).filter(Boolean)),
+    [userCandidateIds]
+  );
+  const chapterUserIdSet = useMemo(
+    () => new Set(chapterUserIds.map(id => String(id || '').trim().toLowerCase()).filter(Boolean)),
+    [chapterUserIds]
+  );
+
   const effectiveSlips = useMemo(() => {
     let list = deduplicateSlips(allSlips);
     if (activeDateRange) {
@@ -754,57 +767,98 @@ export function Analytics() {
     }
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        const chapterMemberUids = allUsersList.filter(u => u.chapter_id === appliedChapterFilter || u.chapterId === appliedChapterFilter).map(u => u.uid || u.id);
-        list = list.filter(s => s.chapter_id === appliedChapterFilter || s.chapterId === appliedChapterFilter || chapterMemberUids.includes(s.fromUserId) || chapterMemberUids.includes(s.toUserId));
+        const targetChap = String(appliedChapterFilter).trim().toLowerCase();
+        const chapterMemberSet = new Set(
+          allUsersList
+            .filter(u => String(u.chapter_id || u.chapterId || '').trim().toLowerCase() === targetChap)
+            .flatMap(u => [u.uid, u.id].filter(Boolean).map(id => String(id).trim().toLowerCase()))
+        );
+        list = list.filter(s => {
+          const sChap = String(s.chapter_id || s.chapterId || '').trim().toLowerCase();
+          const sender = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
+          const receiver = String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
+          return sChap === targetChap || chapterMemberSet.has(sender) || chapterMemberSet.has(receiver);
+        });
       }
       if (appliedMemberFilter !== 'ALL') {
-        list = list.filter(s => s.fromUserId === appliedMemberFilter || s.toUserId === appliedMemberFilter);
+        const targetMember = String(appliedMemberFilter).trim().toLowerCase();
+        list = list.filter(s => {
+          const sender = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
+          const receiver = String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
+          return sender === targetMember || receiver === targetMember;
+        });
       }
     } else if (usePersonalStats) {
       list = list.filter(s => {
-        const sender = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '');
-        const receiver = String(s.toUserId || s.to_user_id || s.receiver_id || '');
-        return userCandidateIds.includes(sender) || userCandidateIds.includes(receiver);
+        const sender = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
+        const receiver = String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
+        return userCandidateIdSet.has(sender) || userCandidateIdSet.has(receiver);
       });
     }
     return list;
-  }, [allSlips, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, allUsersList, usePersonalStats, userCandidateIds]);
+  }, [allSlips, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, allUsersList, usePersonalStats, userCandidateIdSet]);
 
   const effectiveReferrals = useMemo(() => {
-    let list = allReferrals;
+    let list = deduplicateReferrals(allReferrals);
     if (activeDateRange) {
       list = list.filter(r => isDateInRange(r.createdAt || r.created_at || r.date, activeDateRange.start, activeDateRange.end));
     }
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        const chapterMemberUids = allUsersList.filter(u => u.chapter_id === appliedChapterFilter || u.chapterId === appliedChapterFilter).map(u => u.uid || u.id);
-        list = list.filter(r => r.chapter_id === appliedChapterFilter || r.chapterId === appliedChapterFilter || chapterMemberUids.includes(r.fromUserId) || chapterMemberUids.includes(r.toUserId));
+        const targetChap = String(appliedChapterFilter).trim().toLowerCase();
+        const chapterMemberSet = new Set(
+          allUsersList
+            .filter(u => String(u.chapter_id || u.chapterId || '').trim().toLowerCase() === targetChap)
+            .flatMap(u => [u.uid, u.id].filter(Boolean).map(id => String(id).trim().toLowerCase()))
+        );
+        list = list.filter(r => {
+          const rChap = String(r.chapter_id || r.chapterId || '').trim().toLowerCase();
+          const sender = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase();
+          const receiver = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase();
+          return rChap === targetChap || chapterMemberSet.has(sender) || chapterMemberSet.has(receiver);
+        });
       }
       if (appliedMemberFilter !== 'ALL') {
-        list = list.filter(r => r.fromUserId === appliedMemberFilter || r.toUserId === appliedMemberFilter);
+        const targetMember = String(appliedMemberFilter).trim().toLowerCase();
+        list = list.filter(r => {
+          const sender = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase();
+          const receiver = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase();
+          return sender === targetMember || receiver === targetMember;
+        });
       }
     } else if (usePersonalStats) {
       list = list.filter(r => {
-        const sender = String(r.fromUserId || r.from_user_id || r.sender_id || '');
-        const receiver = String(r.toUserId || r.to_user_id || r.receiver_id || '');
-        return userCandidateIds.includes(sender) || userCandidateIds.includes(receiver);
+        const sender = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase();
+        const receiver = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase();
+        return userCandidateIdSet.has(sender) || userCandidateIdSet.has(receiver);
       });
     }
     return list;
-  }, [allReferrals, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, allUsersList, usePersonalStats, userCandidateIds]);
+  }, [allReferrals, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, allUsersList, usePersonalStats, userCandidateIdSet]);
 
   const effectiveOneToOnes = useMemo(() => {
-    let list = oneToOnes;
+    let list = deduplicateById(oneToOnes);
     if (activeDateRange) {
-      list = list.filter(m => isDateInRange(m.createdAt || m.created_at || m.date, activeDateRange.start, activeDateRange.end));
+      list = list.filter(m => isDateInRange(m.date || m.scheduled_date || m.createdAt || m.created_at, activeDateRange.start, activeDateRange.end));
     }
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        const chapterMemberUids = allUsersList.filter(u => u.chapter_id === appliedChapterFilter || u.chapterId === appliedChapterFilter).map(u => u.uid || u.id);
-        list = list.filter(m => chapterMemberUids.includes(m.organizer_id || m.creatorId) || (m.participantIds && m.participantIds.some(pid => chapterMemberUids.includes(pid))));
+        const targetChap = String(appliedChapterFilter).trim().toLowerCase();
+        const chapterMemberSet = new Set(
+          allUsersList
+            .filter(u => String(u.chapter_id || u.chapterId || '').trim().toLowerCase() === targetChap)
+            .flatMap(u => [u.uid, u.id].filter(Boolean).map(id => String(id).trim().toLowerCase()))
+        );
+        list = list.filter(m => {
+          const host = String(m.organizer_id || m.creatorId || m.creator_id || m.sender_id || '').trim().toLowerCase();
+          const member = String(m.member_id || m.receiver_id || '').trim().toLowerCase();
+          const pIds = Array.isArray(m.participantIds || m.participant_ids) ? (m.participantIds || m.participant_ids) : [];
+          return chapterMemberSet.has(host) || chapterMemberSet.has(member) || pIds.some((pid: any) => chapterMemberSet.has(String(pid).trim().toLowerCase()));
+        });
       }
       if (appliedMemberFilter !== 'ALL') {
-        list = list.filter(m => (m.organizer_id || m.creatorId) === appliedMemberFilter || (m.participantIds && m.participantIds.includes(appliedMemberFilter)) || m.member_id === appliedMemberFilter);
+        const targetMember = String(appliedMemberFilter).trim().toLowerCase();
+        list = list.filter(m => isUserOneToOneParticipant(m, [targetMember]));
       }
     } else if (usePersonalStats) {
       list = list.filter(m => isUserOneToOneParticipant(m, userCandidateIds));
@@ -813,21 +867,26 @@ export function Analytics() {
   }, [oneToOnes, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, allUsersList, usePersonalStats, userCandidateIds]);
 
   const effectiveMeetings = useMemo(() => {
-    let list = meetings;
+    let list = deduplicateById(meetings);
     if (activeDateRange) {
       list = list.filter(m => isDateInRange(m.date || m.meeting_date || m.createdAt || m.created_at, activeDateRange.start, activeDateRange.end));
     }
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        list = list.filter(m => m.chapter_id === appliedChapterFilter || m.chapterId === appliedChapterFilter);
+        const targetChap = String(appliedChapterFilter).trim().toLowerCase();
+        list = list.filter(m => String(m.chapter_id || m.chapterId || '').trim().toLowerCase() === targetChap);
       }
       if (appliedMemberFilter !== 'ALL') {
-        list = list.filter(m => (m.attendance && !!m.attendance[appliedMemberFilter]) || m.createdBy === appliedMemberFilter);
+        const targetMember = String(appliedMemberFilter).trim().toLowerCase();
+        list = list.filter(m => {
+          const hasAtt = m.attendance && Object.entries(m.attendance).some(([k, v]) => k.trim().toLowerCase() === targetMember && Boolean(v));
+          return hasAtt || String(m.createdBy || m.created_by || '').trim().toLowerCase() === targetMember;
+        });
       }
     } else if (usePersonalStats) {
-      const userChapId = String(profile?.chapter_id || profile?.chapterId || '').trim();
+      const userChapId = String(profile?.chapter_id || profile?.chapterId || '').trim().toLowerCase();
       list = list.filter(m => {
-        const mChap = String(m.chapter_id || '').trim();
+        const mChap = String(m.chapter_id || m.chapterId || '').trim().toLowerCase();
         return !userChapId || !mChap || userChapId === mChap;
       });
     }
@@ -835,123 +894,151 @@ export function Analytics() {
   }, [meetings, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, usePersonalStats]);
 
   const effectiveGuestInvitations = useMemo(() => {
-    let list = guestInvitations;
+    let list = deduplicateGuests(guestInvitations);
     if (activeDateRange) {
-      list = list.filter(g => isDateInRange(g.createdAt || g.created_at || g.date, activeDateRange.start, activeDateRange.end));
+      list = list.filter(g => isDateInRange(g.createdAt || g.created_at || g.meeting_date || g.date, activeDateRange.start, activeDateRange.end));
     }
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        list = list.filter(g => g.chapter_id === appliedChapterFilter || g.chapterId === appliedChapterFilter);
+        const targetChap = String(appliedChapterFilter).trim().toLowerCase();
+        list = list.filter(g => String(g.chapter_id || g.chapterId || '').trim().toLowerCase() === targetChap);
       }
       if (appliedMemberFilter !== 'ALL') {
-        list = list.filter(g => g.createdBy === appliedMemberFilter || g.userId === appliedMemberFilter);
+        const targetMember = String(appliedMemberFilter).trim().toLowerCase();
+        list = list.filter(g => {
+          const invId = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.created_by || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim().toLowerCase();
+          return invId === targetMember;
+        });
       }
     } else if (usePersonalStats) {
       list = list.filter(g => {
-        const invId = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim();
-        return userCandidateIds.includes(invId);
+        const invId = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.created_by || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim().toLowerCase();
+        return userCandidateIdSet.has(invId);
       });
     }
     return list;
-  }, [guestInvitations, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, usePersonalStats, userCandidateIds]);
+  }, [guestInvitations, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, usePersonalStats, userCandidateIdSet]);
 
   const effectiveTestimonials = useMemo(() => {
-    let list = allTestimonials;
+    let list = deduplicateById(allTestimonials);
     if (activeDateRange) {
       list = list.filter(t => isDateInRange(t.createdAt || t.created_at || t.date, activeDateRange.start, activeDateRange.end));
     }
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        const chapterMemberUids = allUsersList.filter(u => u.chapter_id === appliedChapterFilter || u.chapterId === appliedChapterFilter).flatMap(u => [u.uid, u.id].filter(Boolean).map(String));
+        const targetChap = String(appliedChapterFilter).trim().toLowerCase();
+        const chapterMemberSet = new Set(
+          allUsersList
+            .filter(u => String(u.chapter_id || u.chapterId || '').trim().toLowerCase() === targetChap)
+            .flatMap(u => [u.uid, u.id].filter(Boolean).map(id => String(id).trim().toLowerCase()))
+        );
         list = list.filter(t => {
-          const authorId = String(t.authorMemberId || t.author_id || t.fromUserId || t.sender_id || '');
-          const recipientId = String(t.recipientMemberId || t.receiver_id || t.recipient_id || t.receiverMemberId || '');
-          return t.chapter_id === appliedChapterFilter || t.chapterId === appliedChapterFilter || chapterMemberUids.includes(authorId) || chapterMemberUids.includes(recipientId);
+          const authorId = String(t.authorMemberId || t.author_id || t.fromUserId || t.from_user_id || t.sender_id || t.giver_id || '').trim().toLowerCase();
+          const recipientId = String(t.recipientMemberId || t.receiver_id || t.recipient_id || t.receiverMemberId || t.to_user_id || t.toUserId || '').trim().toLowerCase();
+          const tChap = String(t.chapter_id || t.chapterId || '').trim().toLowerCase();
+          return tChap === targetChap || chapterMemberSet.has(authorId) || chapterMemberSet.has(recipientId);
         });
       }
       if (appliedMemberFilter !== 'ALL') {
+        const targetMember = String(appliedMemberFilter).trim().toLowerCase();
         list = list.filter(t => {
-          const authorId = String(t.authorMemberId || t.author_id || t.fromUserId || t.sender_id || '');
-          const recipientId = String(t.recipientMemberId || t.receiver_id || t.recipient_id || t.receiverMemberId || '');
-          return authorId === String(appliedMemberFilter) || recipientId === String(appliedMemberFilter);
+          const authorId = String(t.authorMemberId || t.author_id || t.fromUserId || t.from_user_id || t.sender_id || t.giver_id || '').trim().toLowerCase();
+          const recipientId = String(t.recipientMemberId || t.receiver_id || t.recipient_id || t.receiverMemberId || t.to_user_id || t.toUserId || '').trim().toLowerCase();
+          return authorId === targetMember || recipientId === targetMember;
         });
       }
     } else if (usePersonalStats) {
       list = list.filter(t => {
-        const authorId = String(t.author_id || t.authorId || t.giverId || t.giver_id || t.sender_id || '');
-        const recipientId = String(t.recipient_id || t.recipientId || t.receiver_id || t.receiverId || t.to_user_id || t.toUserId || '');
-        return userCandidateIds.includes(authorId) || userCandidateIds.includes(recipientId);
+        const authorId = String(t.author_id || t.authorId || t.giverId || t.giver_id || t.sender_id || t.from_user_id || t.fromUserId || '').trim().toLowerCase();
+        const recipientId = String(t.recipient_id || t.recipientId || t.receiver_id || t.receiverId || t.to_user_id || t.toUserId || '').trim().toLowerCase();
+        return userCandidateIdSet.has(authorId) || userCandidateIdSet.has(recipientId);
       });
     }
     return list;
-  }, [allTestimonials, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, allUsersList, usePersonalStats, userCandidateIds]);
+  }, [allTestimonials, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, allUsersList, usePersonalStats, userCandidateIdSet]);
 
   const chapterSlips = useMemo(() => {
-    return effectiveSlips.filter(slip => 
-      usePersonalStats ? (userCandidateIds.includes(slip.fromUserId) || userCandidateIds.includes(slip.toUserId)) : (chapterUserIds.includes(slip.fromUserId) || chapterUserIds.includes(slip.toUserId))
-    );
-  }, [effectiveSlips, chapterUserIds, userCandidateIds, usePersonalStats]);
+    return effectiveSlips.filter(slip => {
+      const sender = String(slip.fromUserId || slip.from_user_id || slip.submitted_by || slip.sender_id || '').trim().toLowerCase();
+      const receiver = String(slip.toUserId || slip.to_user_id || slip.receiver_id || '').trim().toLowerCase();
+      return usePersonalStats
+        ? (userCandidateIdSet.has(sender) || userCandidateIdSet.has(receiver))
+        : (chapterUserIdSet.has(sender) || chapterUserIdSet.has(receiver));
+    });
+  }, [effectiveSlips, chapterUserIdSet, userCandidateIdSet, usePersonalStats]);
 
   const chapterReferralsList = useMemo(() => {
-    return effectiveReferrals.filter(ref => 
-      isNormalReferral(ref) && (usePersonalStats ? (userCandidateIds.includes(ref.fromUserId) || userCandidateIds.includes(ref.toUserId)) : (chapterUserIds.includes(ref.fromUserId) || chapterUserIds.includes(ref.toUserId)))
-    );
-  }, [effectiveReferrals, chapterUserIds, userCandidateIds, usePersonalStats]);
+    return effectiveReferrals.filter(ref => {
+      if (!isNormalReferral(ref)) return false;
+      const sender = String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase();
+      const receiver = String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase();
+      return usePersonalStats
+        ? (userCandidateIdSet.has(sender) || userCandidateIdSet.has(receiver))
+        : (chapterUserIdSet.has(sender) || chapterUserIdSet.has(receiver));
+    });
+  }, [effectiveReferrals, chapterUserIdSet, userCandidateIdSet, usePersonalStats]);
 
-  const userCandidateIdSet = useMemo(() => new Set(userCandidateIds), [userCandidateIds]);
-  const chapterUserIdSet = useMemo(() => new Set(chapterUserIds), [chapterUserIds]);
   const referralByIdMap = useMemo(() => {
     const map = new Map<string, any>();
     for (let i = 0; i < allReferrals.length; i++) {
       const r = allReferrals[i];
-      if (r && r.id != null) map.set(String(r.id), r);
+      if (r && r.id != null) map.set(String(r.id).trim().toLowerCase(), r);
     }
     return map;
   }, [allReferrals]);
 
   const businessSentSlips = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN' && appliedMemberFilter !== 'ALL') {
-      const target = String(appliedMemberFilter);
+      const target = String(appliedMemberFilter).trim().toLowerCase();
       return effectiveSlips.filter(s => {
-        const refId = s.referralId || s.referral_id;
-        const ref = refId ? referralByIdMap.get(String(refId)) : undefined;
-        const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id || '');
+        const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
+        const ref = refId ? referralByIdMap.get(refId) : undefined;
+        const senderId = ref
+          ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase()
+          : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
         return senderId === target;
       });
     }
     return effectiveSlips.filter(s => {
-      const refId = s.referralId || s.referral_id;
-      const ref = refId ? referralByIdMap.get(String(refId)) : undefined;
-      const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id || '');
+      const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
+      const ref = refId ? referralByIdMap.get(refId) : undefined;
+      const senderId = ref
+        ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase()
+        : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
       return usePersonalStats ? userCandidateIdSet.has(senderId) : chapterUserIdSet.has(senderId);
     });
   }, [effectiveSlips, referralByIdMap, chapterUserIdSet, userCandidateIdSet, appliedMemberFilter, profile?.role, usePersonalStats]);
 
   const businessReceivedSlips = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN' && appliedMemberFilter !== 'ALL') {
-      const target = String(appliedMemberFilter);
+      const target = String(appliedMemberFilter).trim().toLowerCase();
       return effectiveSlips.filter(s => {
-        const refId = s.referralId || s.referral_id;
-        const ref = refId ? referralByIdMap.get(String(refId)) : undefined;
-        const receiverId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id) : String(s.fromUserId || s.from_user_id || s.submitted_by || '');
+        const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
+        const ref = refId ? referralByIdMap.get(refId) : undefined;
+        const receiverId = ref
+          ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase()
+          : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
         return receiverId === target;
       });
     }
     return effectiveSlips.filter(s => {
-      const refId = s.referralId || s.referral_id;
-      const ref = refId ? referralByIdMap.get(String(refId)) : undefined;
-      const receiverId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id) : String(s.fromUserId || s.from_user_id || s.submitted_by || '');
+      const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
+      const ref = refId ? referralByIdMap.get(refId) : undefined;
+      const receiverId = ref
+        ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase()
+        : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
       return usePersonalStats ? userCandidateIdSet.has(receiverId) : chapterUserIdSet.has(receiverId);
     });
   }, [effectiveSlips, referralByIdMap, chapterUserIdSet, userCandidateIdSet, appliedMemberFilter, profile?.role, usePersonalStats]);
 
   const referralsSentList = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN' && appliedMemberFilter !== 'ALL') {
-      return effectiveReferrals.filter(r => isNormalReferral(r) && String(r.fromUserId || r.sender_id || r.from_user_id || '') === String(appliedMemberFilter));
+      const target = String(appliedMemberFilter).trim().toLowerCase();
+      return effectiveReferrals.filter(r => isNormalReferral(r) && String(r.fromUserId || r.sender_id || r.from_user_id || '').trim().toLowerCase() === target);
     }
     return effectiveReferrals.filter(r => {
       if (!isNormalReferral(r)) return false;
-      const senderId = String(r.fromUserId || r.sender_id || r.from_user_id || '');
+      const senderId = String(r.fromUserId || r.sender_id || r.from_user_id || '').trim().toLowerCase();
       return usePersonalStats ? userCandidateIdSet.has(senderId) : chapterUserIdSet.has(senderId);
     });
   }, [effectiveReferrals, chapterUserIdSet, userCandidateIdSet, profile?.role, appliedMemberFilter, usePersonalStats]);
@@ -960,11 +1047,12 @@ export function Analytics() {
 
   const referralsReceivedList = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN' && appliedMemberFilter !== 'ALL') {
-      return effectiveReferrals.filter(r => isNormalReferral(r) && String(r.toUserId || r.receiver_id || r.to_user_id || '') === String(appliedMemberFilter));
+      const target = String(appliedMemberFilter).trim().toLowerCase();
+      return effectiveReferrals.filter(r => isNormalReferral(r) && String(r.toUserId || r.receiver_id || r.to_user_id || '').trim().toLowerCase() === target);
     }
     return effectiveReferrals.filter(r => {
       if (!isNormalReferral(r)) return false;
-      const receiverId = String(r.toUserId || r.receiver_id || r.to_user_id || '');
+      const receiverId = String(r.toUserId || r.receiver_id || r.to_user_id || '').trim().toLowerCase();
       return usePersonalStats ? userCandidateIdSet.has(receiverId) : chapterUserIdSet.has(receiverId);
     });
   }, [effectiveReferrals, chapterUserIdSet, userCandidateIdSet, profile?.role, appliedMemberFilter, usePersonalStats]);
@@ -973,10 +1061,11 @@ export function Analytics() {
 
   const testimonialsGivenList = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN' && appliedMemberFilter !== 'ALL') {
-      return effectiveTestimonials.filter(t => String(t.sender_id || t.from_user_id || t.authorMemberId || t.author_id || t.fromUserId || t.giver_uid || t.giver_id || '') === String(appliedMemberFilter));
+      const target = String(appliedMemberFilter).trim().toLowerCase();
+      return effectiveTestimonials.filter(t => String(t.sender_id || t.from_user_id || t.authorMemberId || t.author_id || t.fromUserId || t.giver_uid || t.giver_id || '').trim().toLowerCase() === target);
     }
     return effectiveTestimonials.filter(t => {
-      const authorId = String(t.sender_id || t.from_user_id || t.authorMemberId || t.author_id || t.fromUserId || t.giver_uid || t.giver_id || '');
+      const authorId = String(t.sender_id || t.from_user_id || t.authorMemberId || t.author_id || t.fromUserId || t.giver_uid || t.giver_id || '').trim().toLowerCase();
       return usePersonalStats ? userCandidateIdSet.has(authorId) : chapterUserIdSet.has(authorId);
     });
   }, [effectiveTestimonials, chapterUserIdSet, userCandidateIdSet, profile?.role, appliedMemberFilter, usePersonalStats]);
@@ -985,10 +1074,11 @@ export function Analytics() {
 
   const testimonialsReceivedList = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN' && appliedMemberFilter !== 'ALL') {
-      return effectiveTestimonials.filter(t => String(t.receiver_id || t.to_user_id || t.recipientMemberId || t.recipient_id || t.toUserId || t.recipient_uid || '') === String(appliedMemberFilter));
+      const target = String(appliedMemberFilter).trim().toLowerCase();
+      return effectiveTestimonials.filter(t => String(t.receiver_id || t.to_user_id || t.recipientMemberId || t.recipient_id || t.toUserId || t.recipient_uid || '').trim().toLowerCase() === target);
     }
     return effectiveTestimonials.filter(t => {
-      const recipientId = String(t.receiver_id || t.to_user_id || t.recipientMemberId || t.recipient_id || t.toUserId || t.recipient_uid || '');
+      const recipientId = String(t.receiver_id || t.to_user_id || t.recipientMemberId || t.recipient_id || t.toUserId || t.recipient_uid || '').trim().toLowerCase();
       return usePersonalStats ? userCandidateIdSet.has(recipientId) : chapterUserIdSet.has(recipientId);
     });
   }, [effectiveTestimonials, chapterUserIdSet, userCandidateIdSet, profile?.role, appliedMemberFilter, usePersonalStats]);
@@ -997,10 +1087,9 @@ export function Analytics() {
 
   const businessSentTotal = useMemo(() => {
     return businessSentSlips.reduce((sum, s) => {
-      const refId = s.referralId || s.referral_id;
-      const ref = refId ? referralByIdMap.get(String(refId)) : undefined;
-      const val = ref && ref.business_amount ? Number(ref.business_amount) : Number(s.businessValue || s.business_value || s.transactionValue || 0);
-      return sum + val;
+      const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
+      const ref = refId ? referralByIdMap.get(refId) : undefined;
+      return sum + resolveSlipAmount(s, ref);
     }, 0);
   }, [businessSentSlips, referralByIdMap]);
 
@@ -1013,10 +1102,9 @@ export function Analytics() {
 
   const businessReceivedTotal = useMemo(() => {
     return businessReceivedSlips.reduce((sum, s) => {
-      const refId = s.referralId || s.referral_id;
-      const ref = refId ? referralByIdMap.get(String(refId)) : undefined;
-      const val = ref && ref.business_amount ? Number(ref.business_amount) : Number(s.businessValue || s.business_value || s.transactionValue || 0);
-      return sum + val;
+      const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
+      const ref = refId ? referralByIdMap.get(refId) : undefined;
+      return sum + resolveSlipAmount(s, ref);
     }, 0);
   }, [businessReceivedSlips, referralByIdMap]);
 
@@ -1421,12 +1509,12 @@ export function Analytics() {
   }, [effectiveOneToOnes, userCandidateIds, profile]);
 
   const visitorsAttendedCount = useMemo(() => {
-    let list = guestInvitations.filter(g => isGuestMarkedPresent(g));
+    let list = deduplicateGuests(guestInvitations).filter(g => isGuestMarkedPresent(g));
 
     if (activeDateRange) {
       list = list.filter(g => {
-        const d = new Date(g.attendance_updated_at || g.updated_at || g.createdAt || g.created_at || g.meeting_date || g.date);
-        return isDateInRange(d, activeDateRange.start, activeDateRange.end);
+        const d = parseSafeDate(g.attendance_updated_at || g.updated_at || g.createdAt || g.created_at || g.meeting_date || g.date);
+        return d && isDateInRange(d, activeDateRange.start, activeDateRange.end);
       });
     }
 
@@ -1447,7 +1535,7 @@ export function Analytics() {
           (g as any).memberId
         ].filter(Boolean).map(id => String(id).trim().toLowerCase());
 
-        const isMine = userCandidateIds.some(cid => inviterIds.includes(String(cid).trim().toLowerCase()));
+        const isMine = inviterIds.some(id => userCandidateIdSet.has(id));
         if (!isMine) return false;
 
         const rawSt = String(g.status || g.attendance_status || (g as any).attendanceStatus || '').trim().toLowerCase();
@@ -1462,31 +1550,32 @@ export function Analytics() {
 
     if (profile?.role === 'MASTER_ADMIN') {
       if (appliedChapterFilter !== 'ALL') {
-        const targetChapId = String(appliedChapterFilter).trim();
+        const targetChapId = String(appliedChapterFilter).trim().toLowerCase();
         list = list.filter(g => {
-          const gChapId = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || g.chapterId || '').trim();
-          const inviter = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim();
-          return chapterUserIds.includes(inviter) || (gChapId && gChapId === targetChapId);
+          const gChapId = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || g.chapterId || '').trim().toLowerCase();
+          const inviter = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim().toLowerCase();
+          return chapterUserIdSet.has(inviter) || (gChapId !== '' && gChapId === targetChapId);
         });
       }
       if (appliedMemberFilter !== 'ALL') {
+        const targetMember = String(appliedMemberFilter).trim().toLowerCase();
         list = list.filter(g => {
-          const inviter = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim();
-          return inviter === appliedMemberFilter || g.userId === appliedMemberFilter;
+          const inviter = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim().toLowerCase();
+          return inviter === targetMember || String(g.userId || g.user_id || '').trim().toLowerCase() === targetMember;
         });
       }
       return list.length || 0;
     }
 
-    const targetChapId = String(profile?.chapter_id || profile?.chapterId || '').trim();
+    const targetChapId = String(profile?.chapter_id || profile?.chapterId || '').trim().toLowerCase();
     list = list.filter(g => {
-      const gChapId = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || g.chapterId || '').trim();
-      const inviter = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim();
-      return chapterUserIds.includes(inviter) || (gChapId && gChapId === targetChapId);
+      const gChapId = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || g.chapterId || '').trim().toLowerCase();
+      const inviter = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim().toLowerCase();
+      return chapterUserIdSet.has(inviter) || (gChapId !== '' && gChapId === targetChapId);
     });
 
     return list.length || 0;
-  }, [guestInvitations, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, chapterUserIds, userCandidateIds, usePersonalStats]);
+  }, [guestInvitations, activeDateRange, profile, appliedChapterFilter, appliedMemberFilter, chapterUserIdSet, userCandidateIdSet, usePersonalStats]);
 
   const thankYouSlipsCount = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN') {
@@ -2522,6 +2611,8 @@ export function Analytics() {
     };
 
     const effectiveDate = dateRangeOverride !== undefined ? dateRangeOverride : activeDateRange;
+    const candidateLowerSet = new Set<string>(candidateIds.map(id => String(id || '').trim().toLowerCase()).filter(Boolean));
+    const appliedMemberLower = appliedMemberFilter !== 'ALL' ? String(appliedMemberFilter).trim().toLowerCase() : '';
 
     try {
       if (norm.includes('referral')) {
@@ -2550,7 +2641,13 @@ export function Analytics() {
             query = query.eq('chapter_id', appliedChapterFilter);
           }
           if (appliedMemberFilter !== 'ALL') {
-            query = query.or(`from_user_id.eq.${appliedMemberFilter},to_user_id.eq.${appliedMemberFilter},sender_id.eq.${appliedMemberFilter},receiver_id.eq.${appliedMemberFilter}`);
+            if (isSentOnly) {
+              query = query.or(`from_user_id.eq.${appliedMemberFilter},sender_id.eq.${appliedMemberFilter}`);
+            } else if (isReceivedOnly) {
+              query = query.or(`to_user_id.eq.${appliedMemberFilter},receiver_id.eq.${appliedMemberFilter}`);
+            } else {
+              query = query.or(`from_user_id.eq.${appliedMemberFilter},to_user_id.eq.${appliedMemberFilter},sender_id.eq.${appliedMemberFilter},receiver_id.eq.${appliedMemberFilter}`);
+            }
           }
         }
 
@@ -2561,14 +2658,22 @@ export function Analytics() {
         const { data: sbReferrals, error } = await query;
         if (error) throw error;
 
-        let list = (sbReferrals || []).filter(isNormalReferral);
+        let list = deduplicateReferrals((sbReferrals || []).filter(isNormalReferral));
         if (usePersonalStats) {
           list = list.filter(r => {
-            const sId = String(r.from_user_id || r.sender_id || r.fromUserId || '');
-            const rId = String(r.to_user_id || r.receiver_id || r.toUserId || '');
-            if (isSentOnly) return candidateIds.includes(sId);
-            if (isReceivedOnly) return candidateIds.includes(rId);
-            return candidateIds.includes(sId) || candidateIds.includes(rId);
+            const sId = String(r.from_user_id || r.sender_id || r.fromUserId || '').trim().toLowerCase();
+            const rId = String(r.to_user_id || r.receiver_id || r.toUserId || '').trim().toLowerCase();
+            if (isSentOnly) return candidateLowerSet.has(sId);
+            if (isReceivedOnly) return candidateLowerSet.has(rId);
+            return candidateLowerSet.has(sId) || candidateLowerSet.has(rId);
+          });
+        } else if (appliedMemberLower) {
+          list = list.filter(r => {
+            const sId = String(r.from_user_id || r.sender_id || r.fromUserId || '').trim().toLowerCase();
+            const rId = String(r.to_user_id || r.receiver_id || r.toUserId || '').trim().toLowerCase();
+            if (isSentOnly) return sId === appliedMemberLower;
+            if (isReceivedOnly) return rId === appliedMemberLower;
+            return sId === appliedMemberLower || rId === appliedMemberLower;
           });
         }
         if (effectiveDate) {
@@ -2576,9 +2681,9 @@ export function Analytics() {
         }
 
         const mapped = list.map(ref => {
-          const senderId = String(ref.from_user_id || ref.sender_id || ref.fromUserId || '');
-          const receiverId = String(ref.to_user_id || ref.receiver_id || ref.toUserId || '');
-          const isSentByMe = candidateIds.includes(senderId);
+          const senderId = String(ref.from_user_id || ref.sender_id || ref.fromUserId || '').trim();
+          const receiverId = String(ref.to_user_id || ref.receiver_id || ref.toUserId || '').trim();
+          const isSentByMe = candidateLowerSet.has(senderId.toLowerCase());
           const giverName = resolveMemberName(senderId, ref.from_user_name || ref.fromUserName || ref.sender_name);
           const recipientName = resolveMemberName(receiverId, ref.to_user_name || ref.toUserName || ref.receiver_name);
           const st = (ref.status || 'Pending').toLowerCase();
@@ -2608,30 +2713,8 @@ export function Analytics() {
         const isBizSent = !isThank && (norm.includes('sent') || norm.includes('given'));
         const isBizReceived = !isThank && norm.includes('received');
 
-        if (usePersonalStats) {
-          if (isBizSent || isThankReceived) {
-            const orConds = candidateIds.flatMap(id => [`to_user_id.eq.${id}`, `receiver_id.eq.${id}`]).join(',');
-            query = query.or(orConds);
-          } else if (isBizReceived || isThankSent) {
-            const orConds = candidateIds.flatMap(id => [`from_user_id.eq.${id}`, `sender_id.eq.${id}`, `submitted_by.eq.${id}`]).join(',');
-            query = query.or(orConds);
-          } else {
-            const orConds = candidateIds.flatMap(id => [
-              `from_user_id.eq.${id}`,
-              `to_user_id.eq.${id}`,
-              `sender_id.eq.${id}`,
-              `receiver_id.eq.${id}`,
-              `submitted_by.eq.${id}`
-            ]).join(',');
-            query = query.or(orConds);
-          }
-        } else {
-          if (appliedChapterFilter !== 'ALL') {
-            query = query.eq('chapter_id', appliedChapterFilter);
-          }
-          if (appliedMemberFilter !== 'ALL') {
-            query = query.or(`from_user_id.eq.${appliedMemberFilter},to_user_id.eq.${appliedMemberFilter},sender_id.eq.${appliedMemberFilter},receiver_id.eq.${appliedMemberFilter}`);
-          }
+        if (!usePersonalStats && appliedChapterFilter !== 'ALL') {
+          query = query.eq('chapter_id', appliedChapterFilter);
         }
 
         if (effectiveDate) {
@@ -2641,14 +2724,54 @@ export function Analytics() {
         const { data: sbSlips, error } = await query;
         if (error) throw error;
 
-        let list = sbSlips || [];
+        let list = deduplicateSlips(sbSlips || []);
+        // Use linked referrals for authoritative business direction and fallback amounts
+        const slipRefIds = Array.from(
+          new Set(
+            list
+              .map((s: any) => String(s.referral_id || s.referralId || '').trim())
+              .filter((id: string) => id && !id.startsWith('offline_') && !referralByIdMap.has(id.toLowerCase()))
+          )
+        );
+        const localRefMap = new Map<string, any>(referralByIdMap);
+        if (slipRefIds.length > 0) {
+          const { data: extraRefs } = await supabase.from('referrals').select('*').in('id', slipRefIds);
+          (extraRefs || []).forEach((r: any) => {
+            if (r?.id != null) localRefMap.set(String(r.id).trim().toLowerCase(), r);
+          });
+        }
+
+        const getSlipParts = (s: any) => {
+          const refId = String(s.referral_id || s.referralId || '').trim().toLowerCase();
+          const linkedRef = refId ? localRefMap.get(refId) : undefined;
+          const slipSenderId = String(s.from_user_id || s.sender_id || s.submitted_by || s.fromUserId || '').trim();
+          const slipReceiverId = String(s.to_user_id || s.receiver_id || s.toUserId || '').trim();
+          const bizGiverId = linkedRef
+            ? String(linkedRef.from_user_id || linkedRef.sender_id || linkedRef.fromUserId || slipReceiverId).trim()
+            : slipReceiverId;
+          const bizReceiverId = linkedRef
+            ? String(linkedRef.to_user_id || linkedRef.receiver_id || linkedRef.toUserId || slipSenderId).trim()
+            : slipSenderId;
+          return { linkedRef, slipSenderId, slipReceiverId, bizGiverId, bizReceiverId };
+        };
+
         if (usePersonalStats) {
           list = list.filter((s: any) => {
-            const senderId = String(s.from_user_id || s.sender_id || s.submitted_by || s.fromUserId || '');
-            const receiverId = String(s.to_user_id || s.receiver_id || s.toUserId || '');
-            if (isBizSent || isThankReceived) return candidateIds.includes(receiverId);
-            if (isBizReceived || isThankSent) return candidateIds.includes(senderId);
-            return candidateIds.includes(senderId) || candidateIds.includes(receiverId);
+            const p = getSlipParts(s);
+            if (isBizSent) return candidateLowerSet.has(p.bizGiverId.toLowerCase());
+            if (isBizReceived) return candidateLowerSet.has(p.bizReceiverId.toLowerCase());
+            if (isThankSent) return candidateLowerSet.has(p.slipSenderId.toLowerCase());
+            if (isThankReceived) return candidateLowerSet.has(p.slipReceiverId.toLowerCase());
+            return candidateLowerSet.has(p.bizGiverId.toLowerCase()) || candidateLowerSet.has(p.bizReceiverId.toLowerCase());
+          });
+        } else if (appliedMemberLower) {
+          list = list.filter((s: any) => {
+            const p = getSlipParts(s);
+            if (isBizSent) return p.bizGiverId.toLowerCase() === appliedMemberLower;
+            if (isBizReceived) return p.bizReceiverId.toLowerCase() === appliedMemberLower;
+            if (isThankSent) return p.slipSenderId.toLowerCase() === appliedMemberLower;
+            if (isThankReceived) return p.slipReceiverId.toLowerCase() === appliedMemberLower;
+            return p.bizGiverId.toLowerCase() === appliedMemberLower || p.bizReceiverId.toLowerCase() === appliedMemberLower;
           });
         }
         if (effectiveDate) {
@@ -2656,20 +2779,20 @@ export function Analytics() {
         }
 
         const mapped = list.map((slip: any) => {
-          const senderId = String(slip.from_user_id || slip.sender_id || slip.submitted_by || slip.fromUserId || '');
-          const receiverId = String(slip.to_user_id || slip.receiver_id || slip.toUserId || '');
-          const senderName = resolveMemberName(senderId, slip.sender_name || slip.fromUserName);
-          const receiverName = resolveMemberName(receiverId, slip.receiver_name || slip.toUserName);
-          const isSender = candidateIds.includes(senderId);
-          const isReceiver = candidateIds.includes(receiverId);
-          const val = Number(slip.business_value || slip.businessValue || slip.amount || 0);
+          const { linkedRef, slipSenderId, slipReceiverId, bizGiverId, bizReceiverId } = getSlipParts(slip);
+          const giverName = resolveMemberName(bizGiverId, slip.receiver_name || slip.toUserName);
+          const receiverName = resolveMemberName(bizReceiverId, slip.sender_name || slip.fromUserName);
+          const slipSenderName = resolveMemberName(slipSenderId, slip.sender_name || slip.fromUserName);
+          const slipReceiverName = resolveMemberName(slipReceiverId, slip.receiver_name || slip.toUserName);
+          const isGiver = candidateLowerSet.has(bizGiverId.toLowerCase());
+          const isSlipSender = candidateLowerSet.has(slipSenderId.toLowerCase());
+          const val = resolveSlipAmount(slip, linkedRef);
 
           if (!isThank) {
-            const isGiver = isReceiver;
             return {
               id: String(slip.id),
-              title: slip.customer_name || slip.customerName || (isGiver ? `Business Given to ${receiverName}` : `Business Received from ${senderName}`),
-              subtitle: isGiver ? `To: ${receiverName} (Business Given)` : `From: ${senderName} (Business Received)`,
+              title: slip.customer_name || slip.customerName || (isGiver ? `Business Given to ${receiverName}` : `Business Received from ${giverName}`),
+              subtitle: isGiver ? `To: ${receiverName} (Business Given)` : `From: ${giverName} (Business Received)`,
               icon: <Briefcase size={20} className="text-emerald-400" />,
               badgeText: `₹${val.toLocaleString('en-IN')}`,
               badgeColor: 'emerald' as const,
@@ -2680,8 +2803,8 @@ export function Analytics() {
           } else {
             return {
               id: String(slip.id),
-              title: slip.customer_name || slip.customerName ? `Client: ${slip.customer_name || slip.customerName}` : (isSender ? `Thank You to ${receiverName}` : `Thank You from ${senderName}`),
-              subtitle: isSender ? `Sent to: ${receiverName} (Thank You Given)` : `Received from: ${senderName} (Thank You Received)`,
+              title: slip.customer_name || slip.customerName ? `Client: ${slip.customer_name || slip.customerName}` : (isSlipSender ? `Thank You to ${slipReceiverName}` : `Thank You from ${slipSenderName}`),
+              subtitle: isSlipSender ? `Sent to: ${slipReceiverName} (Thank You Given)` : `Received from: ${slipSenderName} (Thank You Received)`,
               icon: <FileText size={20} className="text-cyan-400" />,
               badgeText: `₹${val.toLocaleString('en-IN')}`,
               badgeColor: 'emerald' as const,
@@ -2711,46 +2834,44 @@ export function Analytics() {
           if (appliedChapterFilter !== 'ALL') {
             query = query.eq('chapter_id', appliedChapterFilter);
           }
+          if (appliedMemberFilter !== 'ALL') {
+            query = query.or(`organizer_id.eq.${appliedMemberFilter},member_id.eq.${appliedMemberFilter},creator_id.eq.${appliedMemberFilter},receiver_id.eq.${appliedMemberFilter},sender_id.eq.${appliedMemberFilter}`);
+          }
         }
 
         if (isCompletedOnly) {
           query = query.or('status.eq.COMPLETED,status.eq.completed,is_completed.eq.true');
         }
 
-        if (effectiveDate) {
-          query = query.gte('date', getISTDateString(effectiveDate.start)).lte('date', getISTDateString(effectiveDate.end));
-        }
-
         const { data: sbOto, error } = await query;
         if (error) throw error;
 
-        let list = sbOto || [];
-        if (usePersonalStats) {
-          list = list.filter((m: any) => {
-            if (!isUserOneToOneParticipant(m, candidateIds)) return false;
-            const st = String(m.status || '').toUpperCase();
-            if (isScheduledOnly) {
-              return st !== 'CANCELLED' && st !== 'NOT_COMPLETED';
-            }
-            if (isCompletedOnly) {
-              return st === 'COMPLETED' || m.is_completed === true || m.isCompleted === true;
-            }
-            return true;
-          });
-        }
+        let list = deduplicateById(sbOto || []).filter((m: any) => {
+          if (usePersonalStats && !isUserOneToOneParticipant(m, candidateIds)) return false;
+          if (!usePersonalStats && appliedMemberLower && !isUserOneToOneParticipant(m, [appliedMemberLower])) return false;
+          const st = String(m.status || '').toUpperCase();
+          if (isScheduledOnly) {
+            return st !== 'CANCELLED' && st !== 'NOT_COMPLETED';
+          }
+          if (isCompletedOnly) {
+            return st === 'COMPLETED' || m.is_completed === true || m.isCompleted === true;
+          }
+          return true;
+        });
+
         if (effectiveDate) {
-          list = list.filter(m => isDateInRange(m.date || m.scheduled_date || m.created_at, effectiveDate.start, effectiveDate.end));
+          list = list.filter(m => isDateInRange(m.date || m.scheduled_date || m.createdAt || m.created_at, effectiveDate.start, effectiveDate.end));
         }
 
         const mapped = list.map((m: any) => {
-          const senderId = String(m.sender_id || m.organizer_id || m.creator_id || m.userId || '');
-          const receiverId = String(m.receiver_id || m.member_id || (m.participant_ids && m.participant_ids[0]) || '');
+          const senderId = String(m.sender_id || m.organizer_id || m.creator_id || m.userId || '').trim();
+          const receiverId = String(m.receiver_id || m.member_id || (m.participant_ids && m.participant_ids[0]) || '').trim();
           let candSender = m.creator_name || m.organizer_name || m.host_name;
           let candReceiver = m.partner_name || (m.participant_names && m.participant_names[0]);
 
           const senderName = resolveMemberName(senderId, candSender);
           const receiverName = resolveMemberName(receiverId, candReceiver);
-          const partnerName = candidateIds.includes(senderId) ? receiverName : senderName;
+          const partnerName = candidateLowerSet.has(senderId.toLowerCase()) ? receiverName : senderName;
 
           const st = (m.status || 'Scheduled').toLowerCase();
           let bColor: 'emerald' | 'red' | 'amber' | 'blue' = 'amber';
@@ -2812,7 +2933,7 @@ export function Analytics() {
           currentMeetings = (mData || []).map((m: any) => normalizeMeetingRecord({ ...m }));
         }
 
-        let list = sbGuests || [];
+        let list = deduplicateGuests(sbGuests || []);
         if (usePersonalStats) {
           list = list.filter((g: any) => {
             const inviterIds = [
@@ -2830,7 +2951,7 @@ export function Analytics() {
               g.memberId
             ].filter(Boolean).map(id => String(id).trim().toLowerCase());
 
-            const isMine = candidateIds.some(cid => inviterIds.includes(String(cid).trim().toLowerCase()));
+            const isMine = inviterIds.some(id => candidateLowerSet.has(id));
             if (!isMine) return false;
 
             const rawSt = String(g.status || g.attendance_status || g.attendanceStatus || '').trim().toLowerCase();
@@ -2848,6 +2969,10 @@ export function Analytics() {
           });
         } else {
           list = list.filter((g: any) => {
+            if (appliedMemberLower) {
+              const invId = String(g.invited_by_user_id || g.invited_by || g.createdBy || g.created_by || g.inviterId || g.inviter_id || g.user_id || g.member_id || '').trim().toLowerCase();
+              if (invId !== appliedMemberLower) return false;
+            }
             const rawSt = String(g.status || g.attendance_status || g.attendanceStatus || '').trim().toLowerCase();
             if (rawSt === 'absent' || rawSt === 'pending' || rawSt === 'cancelled' || rawSt === 'canceled' || rawSt === 'no-show' || rawSt === 'invalid') {
               return false;
@@ -2863,7 +2988,12 @@ export function Analytics() {
         }
 
         if (effectiveDate) {
-          list = list.filter(g => isDateInRange(g.meeting_date || g.attendance_updated_at || g.created_at || g.date, effectiveDate.start, effectiveDate.end));
+          list = list.filter(g => {
+            const dVal = isVisitorOnly
+              ? (g.attendance_updated_at || g.updated_at || g.createdAt || g.created_at || g.meeting_date || g.date)
+              : (g.createdAt || g.created_at || g.meeting_date || g.date);
+            return isDateInRange(dVal, effectiveDate.start, effectiveDate.end);
+          });
         }
 
         const mapped = list.map((g: any) => {
@@ -2892,24 +3022,12 @@ export function Analytics() {
       } else if (norm.includes('meeting')) {
         const isAttendedOnly = norm.includes('attended') || norm.includes('attendance');
         const isScheduledOnly = norm.includes('scheduled');
-        const userChapId = String(profile?.chapter_id || profile?.chapterId || '').trim();
+        const userChapId = String(profile?.chapter_id || profile?.chapterId || '').trim().toLowerCase();
 
         let query = supabase.from('meetings').select('*');
 
-        if (usePersonalStats) {
-          if (isAttendedOnly) {
-            const orConds = candidateIds.map(id => `attendance->>${id}.in.("Present","PRESENT","Yes","YES","Substitute","SUBSTITUTE","Late")`).join(',');
-            query = query.or(orConds);
-          } else if (userChapId) {
-            query = query.eq('chapter_id', userChapId);
-          } else {
-            const orConds = candidateIds.flatMap(id => [`admin_id.eq.${id}`, `attendance->>${id}.neq.null`]).join(',');
-            query = query.or(orConds);
-          }
-        } else {
-          if (appliedChapterFilter !== 'ALL') {
-            query = query.eq('chapter_id', appliedChapterFilter);
-          }
+        if (!usePersonalStats && appliedChapterFilter !== 'ALL') {
+          query = query.eq('chapter_id', appliedChapterFilter);
         }
 
         if (effectiveDate) {
@@ -2919,20 +3037,27 @@ export function Analytics() {
         const { data: sbMeetings, error } = await query;
         if (error) throw error;
 
-        let list = (sbMeetings || []).map((m: any) => normalizeMeetingRecord({ ...m }));
+        const PRESENT_STATUSES = new Set(['PRESENT', 'YES', 'SUBSTITUTE', 'LATE']);
+        const getMemberAttStatus = (m: any, idsSet: Set<string>): string | undefined => {
+          if (!m?.attendance || typeof m.attendance !== 'object') return undefined;
+          for (const [k, v] of Object.entries(m.attendance)) {
+            if (idsSet.has(String(k).trim().toLowerCase()) && v) {
+              return String(v);
+            }
+          }
+          return undefined;
+        };
+
+        let list = deduplicateById((sbMeetings || []).map((m: any) => normalizeMeetingRecord({ ...m })));
         if (usePersonalStats) {
           list = list.filter((m: any) => {
-            const mChap = String(m.chapter_id || '').trim();
-            if (userChapId && mChap && userChapId !== mChap) return false;
-
+            const mChap = String(m.chapter_id || m.chapterId || '').trim().toLowerCase();
             if (isAttendedOnly) {
-              if (!m.attendance) return false;
-              if (m.isCancelled || m.status === 'CANCELLED') return false;
-              return candidateIds.some(uid => {
-                const st = m.attendance[uid];
-                return st && ['PRESENT', 'Yes', 'Substitute', 'Late', 'YES', 'SUBSTITUTE', 'Present'].includes(String(st));
-              });
+              if (m.isCancelled || String(m.status || '').toUpperCase() === 'CANCELLED') return false;
+              const st = getMemberAttStatus(m, candidateLowerSet);
+              return Boolean(st && PRESENT_STATUSES.has(st.trim().toUpperCase()));
             }
+            if (userChapId && mChap && userChapId !== mChap) return false;
             if (isScheduledOnly) {
               const now = new Date();
               const mDate = parseSafeDate(m.date || m.created_at || '');
@@ -2943,6 +3068,15 @@ export function Analytics() {
               return !isDone && (effectiveStatus === 'UPCOMING' || effectiveStatus === 'SCHEDULED') && (getMeetingExactDateTime(normalized) > now || (mDate !== null && mDate >= now));
             }
             return true;
+          });
+        } else if (appliedMemberLower) {
+          list = list.filter((m: any) => {
+            const st = getMemberAttStatus(m, new Set([appliedMemberLower]));
+            if (isAttendedOnly) {
+              if (m.isCancelled || String(m.status || '').toUpperCase() === 'CANCELLED') return false;
+              return Boolean(st && PRESENT_STATUSES.has(st.trim().toUpperCase()));
+            }
+            return Boolean(st) || String(m.createdBy || m.created_by || '').trim().toLowerCase() === appliedMemberLower;
           });
         }
         if (effectiveDate) {
@@ -2957,10 +3091,10 @@ export function Analytics() {
             bText = 'Cancelled';
             bColor = 'red';
           } else if (usePersonalStats) {
-            const userAttStatus = m.attendance ? candidateIds.map(uid => m.attendance[uid]).find(Boolean) : undefined;
+            const userAttStatus = getMemberAttStatus(m, candidateLowerSet);
             if (userAttStatus) {
-              const uUpper = String(userAttStatus).toUpperCase();
-              if (['PRESENT', 'YES', 'SUBSTITUTE', 'LATE'].includes(uUpper)) {
+              const uUpper = String(userAttStatus).trim().toUpperCase();
+              if (PRESENT_STATUSES.has(uUpper)) {
                 bText = String(userAttStatus);
                 bColor = 'emerald';
               } else if (['ABSENT', 'MEDICAL', 'NO'].includes(uUpper)) {
@@ -2995,18 +3129,8 @@ export function Analytics() {
         const isGivenOnly = norm.includes('given') || norm.includes('sent');
         const isReceivedOnly = norm.includes('received');
 
-        if (usePersonalStats) {
-          if (isGivenOnly) {
-            query = query.or(candidateIds.map(id => `author_id.eq.${id}`).join(','));
-          } else if (isReceivedOnly) {
-            query = query.or(candidateIds.map(id => `receiver_id.eq.${id}`).join(','));
-          } else {
-            query = query.or(candidateIds.flatMap(id => [`author_id.eq.${id}`, `receiver_id.eq.${id}`]).join(','));
-          }
-        } else {
-          if (appliedChapterFilter !== 'ALL') {
-            query = query.eq('chapter_id', appliedChapterFilter);
-          }
+        if (!usePersonalStats && appliedChapterFilter !== 'ALL') {
+          query = query.eq('chapter_id', appliedChapterFilter);
         }
 
         if (effectiveDate) {
@@ -3016,24 +3140,34 @@ export function Analytics() {
         const { data: sbTestimonials, error } = await query;
         if (error) throw error;
 
-        let list = sbTestimonials || [];
+        const getTestimonialParties = (t: any) => ({
+          authorId: String(t.sender_id || t.from_user_id || t.authorMemberId || t.author_id || t.fromUserId || t.giver_uid || t.giver_id || '').trim(),
+          recipientId: String(t.receiver_id || t.to_user_id || t.recipientMemberId || t.recipient_id || t.toUserId || t.recipient_uid || '').trim(),
+        });
+
+        let list = deduplicateById(sbTestimonials || []);
         if (usePersonalStats) {
           list = list.filter((t: any) => {
-            const authorId = String(t.author_id || t.authorId || '');
-            const recipientId = String(t.receiver_id || t.receiverId || '');
-            if (isGivenOnly) return candidateIds.includes(authorId);
-            if (isReceivedOnly) return candidateIds.includes(recipientId);
-            return candidateIds.includes(authorId) || candidateIds.includes(recipientId);
+            const { authorId, recipientId } = getTestimonialParties(t);
+            if (isGivenOnly) return candidateLowerSet.has(authorId.toLowerCase());
+            if (isReceivedOnly) return candidateLowerSet.has(recipientId.toLowerCase());
+            return candidateLowerSet.has(authorId.toLowerCase()) || candidateLowerSet.has(recipientId.toLowerCase());
+          });
+        } else if (appliedMemberLower) {
+          list = list.filter((t: any) => {
+            const { authorId, recipientId } = getTestimonialParties(t);
+            if (isGivenOnly) return authorId.toLowerCase() === appliedMemberLower;
+            if (isReceivedOnly) return recipientId.toLowerCase() === appliedMemberLower;
+            return authorId.toLowerCase() === appliedMemberLower || recipientId.toLowerCase() === appliedMemberLower;
           });
         }
         if (effectiveDate) {
-          list = list.filter(t => isDateInRange(t.created_at || t.createdAt, effectiveDate.start, effectiveDate.end));
+          list = list.filter(t => isDateInRange(t.created_at || t.createdAt || t.date, effectiveDate.start, effectiveDate.end));
         }
 
         const mapped = list.map((t: any) => {
-          const authorId = String(t.author_id || t.authorId || '');
-          const recipientId = String(t.receiver_id || t.receiverId || '');
-          const isAuthor = candidateIds.includes(authorId);
+          const { authorId, recipientId } = getTestimonialParties(t);
+          const isAuthor = candidateLowerSet.has(authorId.toLowerCase());
           const giverName = resolveMemberName(authorId, t.author_name || t.authorName);
           const receiverName = resolveMemberName(recipientId, t.recipient_name || t.receiver_name);
           let text = t.testimonial || '';
@@ -3059,7 +3193,7 @@ export function Analytics() {
       } else if (norm.includes('member')) {
         let list = chapterUsers.filter(u => !isExcludedAdminMember(u, allChapters));
         if (usePersonalStats) {
-          list = list.filter(u => candidateIds.includes(String(u.id || u.uid || '')));
+          list = list.filter(u => candidateLowerSet.has(String(u.id || u.uid || '').trim().toLowerCase()));
         } else {
           if (norm.includes('active') && !norm.includes('inactive')) {
             list = list.filter(u => isMemberActive(u));

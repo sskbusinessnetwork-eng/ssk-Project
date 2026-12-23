@@ -14,7 +14,7 @@ import { getISTDayBounds, calculateMemberGrowthScoreData } from '../utils/growth
 import { getISTNow, isSameMeetingDate, isMeetingCancelled } from '../utils/recurringMeetingUtils';
 import { isMemberActive } from '../utils/memberStatus';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
-import { deduplicateReferrals } from '../utils/referralAnalytics';
+import { deduplicateById, deduplicateGuests, deduplicateReferrals } from '../utils/referralAnalytics';
 import { getCleanFullName, getDisplayPosition } from '../utils/authUtils';
 import {
   isExcludedAdminMember,
@@ -558,7 +558,7 @@ export function Reports() {
       } else {
         loadedGuests = await databaseService.list<GuestInvitation>('guest_invitations');
       }
-      setGuestInvitations(loadedGuests || []);
+      setGuestInvitations(deduplicateGuests(loadedGuests || []));
 
       // 7. One-to-One Meetings
       let loadedOneToOnes: any[] = [];
@@ -600,7 +600,7 @@ export function Reports() {
       } else {
         loadedOneToOnes = await databaseService.list<any>('one_to_one_meetings');
       }
-      setOneToOnes(loadedOneToOnes || []);
+      setOneToOnes(deduplicateById(loadedOneToOnes || []));
 
       // 8. Testimonials
       let loadedTestimonials: any[] = [];
@@ -619,7 +619,7 @@ export function Reports() {
       } else {
         loadedTestimonials = await databaseService.list<any>('testimonials');
       }
-      setTestimonials(loadedTestimonials || []);
+      setTestimonials(deduplicateById(loadedTestimonials || []));
     } catch (err: any) {
       console.error('Error loading report data:', err);
       setError(err?.message || 'Failed to load report data from Supabase.');
@@ -837,6 +837,13 @@ export function Reports() {
       setSelectedAssociateId('ALL');
     }
   }, [selectedAssociateId, scopedChapterMemberIdsSet]);
+
+  // Clear stale expanded member details when switching contributor period or member filter
+  useEffect(() => {
+    setSelectedMemberId(null);
+    setSelectedContributorSlot(null);
+    setSelectedContributorCategoryAll(null);
+  }, [contributorsDateFilter, contributorsCustomStart, contributorsCustomEnd, selectedAssociateId]);
 
   const resolveMemberName = useCallback(
     (id?: string | null, fallback?: string): string => {

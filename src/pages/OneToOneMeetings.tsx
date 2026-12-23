@@ -1224,36 +1224,52 @@ export function OneToOneMeetings() {
   const stats = React.useMemo(() => {
     if (!isAdmin && !isChapterAdmin) return null;
     
-    let filteredMeetings = meetings.filter(m => String(m.status || '').toUpperCase() !== 'CANCELLED');
+    const seenIds = new Set<string>();
+    let filteredMeetings = meetings.filter(m => {
+      if (String(m.status || '').toUpperCase() === 'CANCELLED') return false;
+      const idKey = String(m.id || '').trim().toLowerCase();
+      if (idKey) {
+        if (seenIds.has(idKey)) return false;
+        seenIds.add(idKey);
+      }
+      return true;
+    });
     
     // For Chapter Admin, we only care about meetings involving their chapter members
     if (isChapterAdmin) {
-      const chapterMemberIds = Array.from(new Set([
-        ...memberFilterOptions.flatMap(m => [m.uid, m.id].filter(Boolean).map(String)),
-        profile?.uid ? String(profile.uid) : '',
-        profile?.id ? String(profile.id) : ''
-      ].filter(Boolean)));
+      const chapterMemberSet = new Set(
+        [
+          ...memberFilterOptions.flatMap(m => [m.uid, m.id].filter(Boolean).map(String)),
+          profile?.uid ? String(profile.uid) : '',
+          profile?.id ? String(profile.id) : ''
+        ]
+          .map(id => id.trim().toLowerCase())
+          .filter(Boolean)
+      );
       
       filteredMeetings = filteredMeetings.filter(m => 
-        chapterMemberIds.includes(String(m.creatorId || '')) || 
-        chapterMemberIds.includes(String(m.organizer_id || '')) || 
-        chapterMemberIds.includes(String(m.sender_id || '')) || 
-        m.participantIds.some(id => chapterMemberIds.includes(String(id)))
+        chapterMemberSet.has(String(m.creatorId || '').trim().toLowerCase()) || 
+        chapterMemberSet.has(String(m.organizer_id || '').trim().toLowerCase()) || 
+        chapterMemberSet.has(String(m.sender_id || '').trim().toLowerCase()) || 
+        m.participantIds.some(id => chapterMemberSet.has(String(id).trim().toLowerCase()))
       );
     }
 
     if (selectedMemberId) {
+      const selLower = String(selectedMemberId).trim().toLowerCase();
       const memberScheduled = filteredMeetings.filter(m => 
-        String(m.creatorId || '') === String(selectedMemberId) || 
-        String(m.organizer_id || '') === String(selectedMemberId) || 
-        String(m.sender_id || '') === String(selectedMemberId)
+        String(m.creatorId || '').trim().toLowerCase() === selLower || 
+        String(m.organizer_id || '').trim().toLowerCase() === selLower || 
+        String(m.sender_id || '').trim().toLowerCase() === selLower
       ).length;
-      const memberAttended = filteredMeetings.filter(m => m.attendance?.[selectedMemberId] === 'PRESENT').length;
+      const memberAttended = filteredMeetings.filter(m =>
+        Object.entries(m.attendance || {}).some(([k, v]) => k.trim().toLowerCase() === selLower && String(v || '').toUpperCase() === 'PRESENT')
+      ).length;
       return { scheduled: memberScheduled, attended: memberAttended };
     } else {
       const totalScheduled = filteredMeetings.length;
       const totalAttended = filteredMeetings.reduce((acc, m) => {
-        const presentCount = Object.values(m.attendance || {}).filter(status => status === 'PRESENT').length;
+        const presentCount = Object.values(m.attendance || {}).filter(status => String(status || '').toUpperCase() === 'PRESENT').length;
         return acc + presentCount;
       }, 0);
       return { scheduled: totalScheduled, attended: totalAttended };
@@ -1263,40 +1279,55 @@ export function OneToOneMeetings() {
   const historyMeetings = React.useMemo(() => {
     if (!isAdmin && !isChapterAdmin) return [];
     
-    let filtered = meetings;
+    const seenIds = new Set<string>();
+    let filtered = meetings.filter(m => {
+      const idKey = String(m.id || '').trim().toLowerCase();
+      if (idKey) {
+        if (seenIds.has(idKey)) return false;
+        seenIds.add(idKey);
+      }
+      return true;
+    });
 
     // For Chapter Admin, filter by chapter members
     if (isChapterAdmin) {
-      const chapterMemberIds = Array.from(new Set([
-        ...memberFilterOptions.flatMap(m => [m.uid, m.id].filter(Boolean).map(String)),
-        profile?.uid ? String(profile.uid) : '',
-        profile?.id ? String(profile.id) : ''
-      ].filter(Boolean)));
-      filtered = meetings.filter(m => 
-        chapterMemberIds.includes(String(m.creatorId || '')) || 
-        chapterMemberIds.includes(String(m.organizer_id || '')) || 
-        chapterMemberIds.includes(String(m.sender_id || '')) || 
-        m.participantIds.some(id => chapterMemberIds.includes(String(id)))
+      const chapterMemberSet = new Set(
+        [
+          ...memberFilterOptions.flatMap(m => [m.uid, m.id].filter(Boolean).map(String)),
+          profile?.uid ? String(profile.uid) : '',
+          profile?.id ? String(profile.id) : ''
+        ]
+          .map(id => id.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      filtered = filtered.filter(m => 
+        chapterMemberSet.has(String(m.creatorId || '').trim().toLowerCase()) || 
+        chapterMemberSet.has(String(m.organizer_id || '').trim().toLowerCase()) || 
+        chapterMemberSet.has(String(m.sender_id || '').trim().toLowerCase()) || 
+        m.participantIds.some(id => chapterMemberSet.has(String(id).trim().toLowerCase()))
       );
     }
 
     if (selectedMemberId) {
+      const selLower = String(selectedMemberId).trim().toLowerCase();
       if (historyType === 'scheduled') {
         filtered = filtered.filter(m => 
-          m.creatorId === selectedMemberId || 
-          m.organizer_id === selectedMemberId || 
-          m.sender_id === selectedMemberId
+          String(m.creatorId || '').trim().toLowerCase() === selLower || 
+          String(m.organizer_id || '').trim().toLowerCase() === selLower || 
+          String(m.sender_id || '').trim().toLowerCase() === selLower
         );
       } else if (historyType === 'attended') {
-        filtered = filtered.filter(m => m.attendance?.[selectedMemberId] === 'PRESENT');
+        filtered = filtered.filter(m =>
+          Object.entries(m.attendance || {}).some(([k, v]) => k.trim().toLowerCase() === selLower && String(v || '').toUpperCase() === 'PRESENT')
+        );
       } else {
         filtered = filtered.filter(m => 
-          m.creatorId === selectedMemberId || 
-          m.organizer_id === selectedMemberId || 
-          m.sender_id === selectedMemberId || 
-          m.participantIds.includes(selectedMemberId) || 
-          m.member_id === selectedMemberId || 
-          m.receiver_id === selectedMemberId
+          String(m.creatorId || '').trim().toLowerCase() === selLower || 
+          String(m.organizer_id || '').trim().toLowerCase() === selLower || 
+          String(m.sender_id || '').trim().toLowerCase() === selLower || 
+          m.participantIds.some(id => String(id).trim().toLowerCase() === selLower) || 
+          String(m.member_id || '').trim().toLowerCase() === selLower || 
+          String(m.receiver_id || '').trim().toLowerCase() === selLower
         );
       }
     }

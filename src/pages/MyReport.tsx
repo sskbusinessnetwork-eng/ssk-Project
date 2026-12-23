@@ -11,6 +11,8 @@ import { isMemberActive } from '../utils/memberStatus';
 import { Modal } from '../components/Modal';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import {
+  deduplicateById,
+  deduplicateGuests,
   deduplicateReferrals,
   resolveSlipAmount,
   buildBusinessTransactions,
@@ -93,23 +95,23 @@ export function MyReport() {
         if (isMounted) {
           setAllUsersList(snapshot.users || []);
           setChaptersList(snapshot.chapters || []);
-          setAllReferrals(deduplicateReferrals(refsRes.data || []));
+          setAllReferrals(refsRes.data || []);
           const mappedSlips = (slipsRes.data || []).map((s: any) => {
-            const from = String(s.from_user_id || s.fromUserId || s.submitted_by || '');
+            const from = String(s.from_user_id || s.fromUserId || s.submitted_by || s.sender_id || '');
             const to = String(s.to_user_id || s.toUserId || (s.receiver_id && String(s.receiver_id) !== from ? s.receiver_id : (s.sender_id && String(s.sender_id) !== from ? s.sender_id : '')) || '');
             return {
               ...s,
               id: String(s.id),
               fromUserId: from,
               toUserId: to,
-              businessValue: Number(s.business_value || s.businessValue || s.amount || 0)
+              businessValue: Number(s.business_value ?? s.businessValue ?? s.amount ?? 0)
             };
           });
           setAllSlips(deduplicateSlips(mappedSlips));
-          setOneToOnes(o2oRes.data || []);
-          setMeetings(meetRes.data || []);
-          setGuestInvitations(guestsRes.data || []);
-          setTestimonials(testRes.data || []);
+          setOneToOnes(deduplicateById(o2oRes.data || []));
+          setMeetings(deduplicateById(meetRes.data || []));
+          setGuestInvitations(deduplicateGuests(guestsRes.data || []));
+          setTestimonials(deduplicateById(testRes.data || []));
           setLoading(false);
         }
       } catch (err) {
@@ -166,11 +168,12 @@ export function MyReport() {
   }, [rawChapterName]);
 
   const chapterUsers = useMemo(() => {
+    const targetChap = String(userChapterId || '').trim().toLowerCase();
     return allUsersList.filter(u => {
-      if (isExcludedAdminMember(u)) return false;
-      return String(u.chapter_id || u.chapterId || u.adminId) === String(userChapterId);
+      if (isExcludedAdminMember(u, chaptersList)) return false;
+      return String(u.chapter_id || u.chapterId || u.adminId || '').trim().toLowerCase() === targetChap;
     });
-  }, [allUsersList, userChapterId]);
+  }, [allUsersList, userChapterId, chaptersList]);
 
   const chapterGrowthScoreData = useMemo(() => {
     return calculateChapterGrowthScoreData({
@@ -187,83 +190,96 @@ export function MyReport() {
     });
   }, [chapterUsers, allReferrals, oneToOnes, meetings, guestInvitations, allSlips, testimonials, profile, activeDateRange]);
 
-  const totalMembersCount = chapterUsers.filter(u => !isExcludedAdminMember(u)).length;
-  const activePartnersCount = chapterUsers.filter(u => !isExcludedAdminMember(u) && isMemberActive(u)).length;
-  const inactiveMembersCount = chapterUsers.filter(u => !isExcludedAdminMember(u) && !isMemberActive(u)).length;
+  const totalMembersCount = chapterUsers.length;
+  const activePartnersCount = chapterUsers.filter(u => isMemberActive(u)).length;
+  const inactiveMembersCount = chapterUsers.filter(u => !isMemberActive(u)).length;
 
-  // Filter lists by date
+  // Deduplicate source lists and filter by date
+  const dedupedAllReferrals = useMemo(() => deduplicateReferrals(allReferrals), [allReferrals]);
+  const dedupedAllSlips = useMemo(() => deduplicateSlips(allSlips), [allSlips]);
+  const dedupedAllGuests = useMemo(() => deduplicateGuests(guestInvitations), [guestInvitations]);
+  const dedupedAllTestimonials = useMemo(() => deduplicateById(testimonials), [testimonials]);
+
   const effectiveReferrals = useMemo(() => {
-    if (!activeDateRange) return allReferrals;
-    return allReferrals.filter(r => isDateInRange(r.created_at || r.createdAt, activeDateRange.start, activeDateRange.end));
-  }, [allReferrals, activeDateRange]);
+    if (!activeDateRange) return dedupedAllReferrals;
+    return dedupedAllReferrals.filter(r => isDateInRange(r.created_at || r.createdAt, activeDateRange.start, activeDateRange.end));
+  }, [dedupedAllReferrals, activeDateRange]);
 
   const effectiveSlips = useMemo(() => {
-    if (!activeDateRange) return allSlips;
-    return allSlips.filter(s => isDateInRange(s.created_at || s.createdAt, activeDateRange.start, activeDateRange.end));
-  }, [allSlips, activeDateRange]);
+    if (!activeDateRange) return dedupedAllSlips;
+    return dedupedAllSlips.filter(s => isDateInRange(s.created_at || s.createdAt, activeDateRange.start, activeDateRange.end));
+  }, [dedupedAllSlips, activeDateRange]);
   
   const effectiveOneToOnes = useMemo(() => {
-    if (!activeDateRange) return oneToOnes;
-    return oneToOnes.filter(m => isDateInRange(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt, activeDateRange.start, activeDateRange.end));
+    const deduped = deduplicateById(oneToOnes);
+    if (!activeDateRange) return deduped;
+    return deduped.filter(m => isDateInRange(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt, activeDateRange.start, activeDateRange.end));
   }, [oneToOnes, activeDateRange]);
   
   const effectiveMeetings = useMemo(() => {
-    if (!activeDateRange) return meetings;
-    return meetings.filter(m => isDateInRange(m.date || m.meeting_date || m.createdAt, activeDateRange.start, activeDateRange.end));
+    const deduped = deduplicateById(meetings);
+    if (!activeDateRange) return deduped;
+    return deduped.filter(m => isDateInRange(m.date || m.meeting_date || m.createdAt, activeDateRange.start, activeDateRange.end));
   }, [meetings, activeDateRange]);
   
   const effectiveGuests = useMemo(() => {
-    if (!activeDateRange) return guestInvitations;
-    return guestInvitations.filter(g => isDateInRange(g.created_at || g.createdAt, activeDateRange.start, activeDateRange.end));
-  }, [guestInvitations, activeDateRange]);
+    if (!activeDateRange) return dedupedAllGuests;
+    return dedupedAllGuests.filter(g => isDateInRange(g.created_at || g.createdAt, activeDateRange.start, activeDateRange.end));
+  }, [dedupedAllGuests, activeDateRange]);
 
   const effectiveTestimonials = useMemo(() => {
-    if (!activeDateRange) return testimonials;
-    return testimonials.filter(t => isDateInRange(t.created_at || t.createdAt, activeDateRange.start, activeDateRange.end));
-  }, [testimonials, activeDateRange]);
+    if (!activeDateRange) return dedupedAllTestimonials;
+    return dedupedAllTestimonials.filter(t => isDateInRange(t.created_at || t.createdAt, activeDateRange.start, activeDateRange.end));
+  }, [dedupedAllTestimonials, activeDateRange]);
 
 
   const chapterUserIdSet = useMemo(() => {
     const set = new Set<string>();
     chapterUsers.forEach((u) => {
-      if (u.id) set.add(String(u.id));
-      if (u.uid) set.add(String(u.uid));
+      if (u.id) set.add(String(u.id).trim().toLowerCase());
+      if (u.uid) set.add(String(u.uid).trim().toLowerCase());
     });
     return set;
   }, [chapterUsers]);
 
+  // Index ALL raw referrals so slips referencing collapsed duplicate referral IDs still join properly
   const chapterReferralById = useMemo(() => {
     const map = new Map<string, any>();
     allReferrals.forEach((r) => {
-      if (r.id) map.set(String(r.id), r);
+      if (r.id) map.set(String(r.id).trim().toLowerCase(), r);
     });
     return map;
   }, [allReferrals]);
 
   const chapterReferrals = useMemo(() => effectiveReferrals.filter(r => {
     if (!isNormalReferral(r)) return false;
-    const fromId = String(r.fromUserId || r.sender_id || '');
-    const toId = String(r.toUserId || r.receiver_id || '');
+    const fromId = String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase();
+    const toId = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase();
     return chapterUserIdSet.has(fromId) || chapterUserIdSet.has(toId);
   }), [effectiveReferrals, chapterUserIdSet]);
 
   const chapterSlips = useMemo(() => effectiveSlips.filter(s => {
-    const fromId = String(s.fromUserId || s.from_user_id || s.submitted_by || '');
-    const toId = String(s.toUserId || s.to_user_id || '');
-    return chapterUserIdSet.has(fromId) || chapterUserIdSet.has(toId);
-  }), [effectiveSlips, chapterUserIdSet]);
+    const fromId = String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
+    const toId = String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
+    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
+    const refFromId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase() : '';
+    const refToId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase() : '';
+    return chapterUserIdSet.has(fromId) || chapterUserIdSet.has(toId) || (refFromId !== '' && chapterUserIdSet.has(refFromId)) || (refToId !== '' && chapterUserIdSet.has(refToId));
+  }), [effectiveSlips, chapterUserIdSet, chapterReferralById]);
 
   const referralsSentCount = useMemo(() => chapterReferrals.filter(r =>
-    chapterUserIdSet.has(String(r.fromUserId || r.from_user_id || r.sender_id || ''))
+    chapterUserIdSet.has(String(r.fromUserId || r.from_user_id || r.sender_id || '').trim().toLowerCase())
   ).length, [chapterReferrals, chapterUserIdSet]);
 
   const referralsReceivedCount = useMemo(() => chapterReferrals.filter(r =>
-    chapterUserIdSet.has(String(r.toUserId || r.to_user_id || r.receiver_id || ''))
+    chapterUserIdSet.has(String(r.toUserId || r.to_user_id || r.receiver_id || '').trim().toLowerCase())
   ).length, [chapterReferrals, chapterUserIdSet]);
 
   const businessSentTotal = useMemo(() => chapterSlips.reduce((acc, s) => {
-    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || ''));
-    const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id);
+    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
+    const senderId = ref
+      ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase()
+      : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
     if (chapterUserIdSet.has(senderId)) {
       return acc + resolveSlipAmount(s, ref);
     }
@@ -271,8 +287,10 @@ export function MyReport() {
   }, 0), [chapterSlips, chapterReferralById, chapterUserIdSet]);
 
   const businessReceivedTotal = useMemo(() => chapterSlips.reduce((acc, s) => {
-    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || ''));
-    const receiverId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id) : String(s.fromUserId || s.from_user_id || s.submitted_by);
+    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
+    const receiverId = ref
+      ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase()
+      : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
     if (chapterUserIdSet.has(receiverId)) {
       return acc + resolveSlipAmount(s, ref);
     }
@@ -280,14 +298,18 @@ export function MyReport() {
   }, 0), [chapterSlips, chapterReferralById, chapterUserIdSet]);
 
   const businessSentCount = useMemo(() => chapterSlips.filter(s => {
-    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || ''));
-    const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id);
+    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
+    const senderId = ref
+      ? String(ref.fromUserId || ref.from_user_id || ref.sender_id || '').trim().toLowerCase()
+      : String(s.toUserId || s.to_user_id || s.receiver_id || '').trim().toLowerCase();
     return chapterUserIdSet.has(senderId);
   }).length, [chapterSlips, chapterReferralById, chapterUserIdSet]);
 
   const businessReceivedCount = useMemo(() => chapterSlips.filter(s => {
-    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || ''));
-    const receiverId = ref ? String(ref.toUserId || ref.to_user_id || ref.receiver_id) : String(s.fromUserId || s.from_user_id || s.submitted_by);
+    const ref = chapterReferralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
+    const receiverId = ref
+      ? String(ref.toUserId || ref.to_user_id || ref.receiver_id || '').trim().toLowerCase()
+      : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim().toLowerCase();
     return chapterUserIdSet.has(receiverId);
   }).length, [chapterSlips, chapterReferralById, chapterUserIdSet]);
 
@@ -295,14 +317,14 @@ export function MyReport() {
     const st = String(m.status || '').toUpperCase();
     if (st === 'CANCELLED' || st === 'CANCELED') return false;
     return [m.organizer_id, m.creatorId, m.creator_id, m.sender_id, m.member_id, m.receiver_id]
-      .some(id => id && chapterUserIdSet.has(String(id))) ||
-      (Array.isArray(m.participantIds) && m.participantIds.some((pid: any) => chapterUserIdSet.has(String(pid))));
+      .some(id => id && chapterUserIdSet.has(String(id).trim().toLowerCase())) ||
+      (Array.isArray(m.participantIds) && m.participantIds.some((pid: any) => chapterUserIdSet.has(String(pid).trim().toLowerCase())));
   }), [effectiveOneToOnes, chapterUserIdSet]);
   
   const oneToOneScheduledCount = chapterO2O.length;
   const oneToOneMeetingsCount = useMemo(() => chapterO2O.filter(m => String(m.status || '').toUpperCase() === 'COMPLETED').length, [chapterO2O]);
 
-  const chapterMeetings = useMemo(() => effectiveMeetings.filter(m => String(m.chapter_id || m.chapterId) === String(userChapterId) && !isMeetingCancelled(m)), [effectiveMeetings, userChapterId]);
+  const chapterMeetings = useMemo(() => effectiveMeetings.filter(m => String(m.chapter_id || m.chapterId || '').trim().toLowerCase() === String(userChapterId || '').trim().toLowerCase() && !isMeetingCancelled(m)), [effectiveMeetings, userChapterId]);
   const meetingsCount = chapterMeetings.length;
   const meetingsAttendedCount = useMemo(() => chapterMeetings.filter(m => m.status === 'COMPLETED' || m.isCompleted === true || (m.isCompleted as any) === 'true').length, [chapterMeetings]);
   const upcomingSyncsCount = useMemo(() => {
@@ -315,15 +337,16 @@ export function MyReport() {
   }, [chapterMeetings]);
 
   const chapterGuests = useMemo(() => effectiveGuests.filter(g => {
-    const gChap = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || (g as any).chapterId || '').trim();
-    if (gChap && gChap === String(userChapterId)) return true;
+    const gChap = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || (g as any).chapterId || '').trim().toLowerCase();
+    const targetChap = String(userChapterId || '').trim().toLowerCase();
+    if (gChap && targetChap && gChap === targetChap) return true;
     
-    const inviterId = String(g.invited_by_user_id || (g as any).invitedByUserId || g.invited_by || (g as any).invitedBy || g.createdBy || (g as any).created_by || g.inviterId || (g as any).inviter_id || g.user_id || (g as any).memberId || '').trim();
-    return chapterUserIdSet.has(inviterId);
+    const inviterId = String(g.invited_by_user_id || (g as any).invitedByUserId || g.invited_by || (g as any).invitedBy || g.createdBy || (g as any).created_by || g.inviterId || (g as any).inviter_id || g.user_id || (g as any).memberId || '').trim().toLowerCase();
+    return Boolean(inviterId && chapterUserIdSet.has(inviterId));
   }), [effectiveGuests, userChapterId, chapterUserIdSet]);
   const guestsInvitedCount = chapterGuests.length;
   
-  const visitorsAttendedCount = useMemo(() => guestInvitations.filter(g => {
+  const visitorsAttendedCount = useMemo(() => dedupedAllGuests.filter(g => {
     const st = String(g.status || g.attendance_status || '').toLowerCase();
     if (st !== 'present' && st !== 'attended') return false;
     
@@ -332,23 +355,24 @@ export function MyReport() {
       if (!d || !isDateInRange(d, activeDateRange.start, activeDateRange.end)) return false;
     }
     
-    const gChap = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || (g as any).chapterId || '').trim();
-    if (gChap && gChap === String(userChapterId)) return true;
+    const gChap = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || (g as any).chapterId || '').trim().toLowerCase();
+    const targetChap = String(userChapterId || '').trim().toLowerCase();
+    if (gChap && targetChap && gChap === targetChap) return true;
     
-    const inviterId = String(g.invited_by_user_id || (g as any).invitedByUserId || g.invited_by || (g as any).invitedBy || g.createdBy || (g as any).created_by || g.inviterId || (g as any).inviter_id || g.user_id || (g as any).memberId || '').trim();
-    return chapterUserIdSet.has(inviterId);
-  }).length, [guestInvitations, activeDateRange, userChapterId, chapterUserIdSet]);
+    const inviterId = String(g.invited_by_user_id || (g as any).invitedByUserId || g.invited_by || (g as any).invitedBy || g.createdBy || (g as any).created_by || g.inviterId || (g as any).inviter_id || g.user_id || (g as any).memberId || '').trim().toLowerCase();
+    return Boolean(inviterId && chapterUserIdSet.has(inviterId));
+  }).length, [dedupedAllGuests, activeDateRange, userChapterId, chapterUserIdSet]);
   
   const thankYouSlipsSentCount = businessReceivedCount;
   const thankYouSlipsReceivedCount = businessSentCount;
 
   const chapterTestimonials = useMemo(() => effectiveTestimonials.filter(t =>
-    chapterUserIdSet.has(String(t.authorMemberId || t.author_id || ''))
+    chapterUserIdSet.has(String(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId || '').trim().toLowerCase())
   ), [effectiveTestimonials, chapterUserIdSet]);
   const testimonialsGivenCount = chapterTestimonials.length;
   
   const testimonialsReceivedCount = useMemo(() => effectiveTestimonials.filter(t =>
-    chapterUserIdSet.has(String(t.receiverMemberId || t.receiver_id || ''))
+    chapterUserIdSet.has(String(t.receiverMemberId || t.receiver_id || t.recipient_id || t.to_user_id || t.toUserId || '').trim().toLowerCase())
   ).length, [effectiveTestimonials, chapterUserIdSet]);
 
   const handleGenerateReportData = () => {

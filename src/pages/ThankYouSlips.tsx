@@ -12,7 +12,8 @@ import {
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
-  Loader2
+  Loader2,
+  Pencil
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { databaseService } from '../services/databaseService';
@@ -20,6 +21,7 @@ import { supabase } from '../lib/supabaseClient';
 import { ThankYouSlip, Referral, UserProfile, Category, isOfflineReferral, isNormalReferral } from '../types';
 import { Modal } from '../components/Modal';
 import { BusinessValueDetailsModal } from '../components/modals/BusinessValueDetailsModal';
+import { SubmitThankYouSlipModal } from '../components/modals/SubmitThankYouSlipModal';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import {
   buildBusinessTransactions,
@@ -61,6 +63,7 @@ export function ThankYouSlips() {
   const [showTestimonialPrompt, setShowTestimonialPrompt] = useState(false);
   const [showWriteModal, setShowWriteModal] = useState(false);
   const [slipToDelete, setSlipToDelete] = useState<ThankYouSlip | null>(null);
+  const [editingSlip, setEditingSlip] = useState<ThankYouSlip | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [testimonialReceiver, setTestimonialReceiver] = useState<UserProfile | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -262,7 +265,7 @@ export function ThankYouSlips() {
         ]);
 
         if (refsJoinRes?.data) {
-          setAllReferralsForJoin(deduplicateReferrals(refsJoinRes.data));
+          setAllReferralsForJoin(refsJoinRes.data);
         }
 
         if (sentRes.error) {
@@ -462,11 +465,18 @@ export function ThankYouSlips() {
       err => console.warn("ThankYouSlips load sbUsers notice:", err)
     );
 
+    const handleSlipsUpdated = () => {
+      fetchSupabaseSlips();
+      fetchConvertedReferrals();
+    };
+    window.addEventListener('slips-updated', handleSlipsUpdated);
+
     return () => {
       unsubscribeSent();
       unsubscribeReceived();
       unsubscribeAll();
       realtimeChannel.unsubscribe();
+      window.removeEventListener('slips-updated', handleSlipsUpdated);
     };
   }, [profile, isMasterAdmin]);
 
@@ -806,64 +816,103 @@ export function ThankYouSlips() {
     }
   };
 
-  const filteredSlips = useMemo(() => {
-    const dedupedAll = deduplicateSlips(allSlips);
-    return dedupedAll.filter(slip => {
-      if (isChapterAdmin) {
-        const associatedMemberIds = [
-          ...allUsers.filter(m => m.chapter_id === profile?.chapter_id || m.adminId === profile?.uid).flatMap(m => [String(m.uid || ''), String((m as any).id || '')]),
-          String(profile?.uid || ''),
-          String(profile?.id || '')
-        ].filter(Boolean);
-        if (!associatedMemberIds.includes(String(slip.fromUserId || '')) && !associatedMemberIds.includes(String(slip.toUserId || ''))) return false;
-      }
-
+  const matchesSlipFilters = useCallback(
+    (slip: any, skipUserDirectionFilters = false) => {
       if (filters.startDate) {
-        const d = parseSafeDate(slip.createdAt);
+        const d = parseSafeDate(slip.createdAt || slip.created_at || slip.date);
         const { start } = getISTDayBounds(filters.startDate);
-        if (d && d < start) return false;
+        if (!d || d < start) return false;
       }
       if (filters.endDate) {
-        const d = parseSafeDate(slip.createdAt);
+        const d = parseSafeDate(slip.createdAt || slip.created_at || slip.date);
         const { end } = getISTDayBounds(filters.endDate);
-        if (d && d > end) return false;
+        if (!d || d > end) return false;
       }
 
-      if (filters.fromUserId && slip.fromUserId !== filters.fromUserId) return false;
-      if (filters.toUserId && slip.toUserId !== filters.toUserId) return false;
+      if (!skipUserDirectionFilters) {
+        if (filters.fromUserId && String(slip.fromUserId || '').trim().toLowerCase() !== String(filters.fromUserId).trim().toLowerCase()) return false;
+        if (filters.toUserId && String(slip.toUserId || '').trim().toLowerCase() !== String(filters.toUserId).trim().toLowerCase()) return false;
+      }
 
       if (filters.category) {
-        const recipient = allUsers.find(u => String(u.uid || u.id || '') === String(slip.toUserId || ''));
+        const toLower = String(slip.toUserId || '').trim().toLowerCase();
+        const recipient = allUsers.find(
+          u => String(u.uid || '').trim().toLowerCase() === toLower || String(u.id || '').trim().toLowerCase() === toLower
+        );
         if (recipient?.category !== filters.category) return false;
       }
 
       return true;
+    },
+    [filters, allUsers]
+  );
+
+  const filteredSlips = useMemo(() => {
+    const dedupedAll = deduplicateSlips(allSlips);
+    const myChapLower = String(profile?.chapter_id || '').trim().toLowerCase();
+    const myUidLower = String(profile?.uid || '').trim().toLowerCase();
+    const myIdLower = String(profile?.id || '').trim().toLowerCase();
+    const associatedMemberSet = isChapterAdmin
+      ? new Set(
+          [
+            ...allUsers
+              .filter(
+                m =>
+                  (myChapLower && String(m.chapter_id || m.chapterId || '').trim().toLowerCase() === myChapLower) ||
+                  (myUidLower && String(m.adminId || '').trim().toLowerCase() === myUidLower)
+              )
+              .flatMap(m => [String(m.uid || ''), String((m as any).id || '')]),
+            myUidLower,
+            myIdLower
+          ]
+            .map(id => id.trim().toLowerCase())
+            .filter(Boolean)
+        )
+      : null;
+
+    return dedupedAll.filter(slip => {
+      if (associatedMemberSet) {
+        const fromLower = String(slip.fromUserId || '').trim().toLowerCase();
+        const toLower = String(slip.toUserId || '').trim().toLowerCase();
+        if (!associatedMemberSet.has(fromLower) && !associatedMemberSet.has(toLower)) return false;
+      }
+      return matchesSlipFilters(slip);
     });
-  }, [allSlips, isChapterAdmin, allUsers, profile?.chapter_id, profile?.uid, profile?.id, filters]);
+  }, [allSlips, isChapterAdmin, allUsers, profile?.chapter_id, profile?.uid, profile?.id, matchesSlipFilters]);
+
+  const filteredSentSlips = useMemo(
+    () => deduplicateSlips(slips).filter(slip => matchesSlipFilters(slip, true)),
+    [slips, matchesSlipFilters]
+  );
+
+  const filteredReceivedSlips = useMemo(
+    () => deduplicateSlips(receivedSlips).filter(slip => matchesSlipFilters(slip, true)),
+    [receivedSlips, matchesSlipFilters]
+  );
 
   const referralJoinMap = useMemo(() => {
     const map = new Map<string, any>();
     [...referrals, ...allReferralsForJoin].forEach((r) => {
-      if (r?.id) map.set(String(r.id), r);
+      if (r?.id) map.set(String(r.id).trim().toLowerCase(), r);
     });
     return map;
   }, [referrals, allReferralsForJoin]);
 
   const authorizedTransactions = useMemo(() => {
-    const combinedSlips = isMasterAdmin ? filteredSlips : deduplicateSlips([...slips, ...receivedSlips]);
+    const combinedSlips = isMasterAdmin ? filteredSlips : deduplicateSlips([...filteredSentSlips, ...filteredReceivedSlips]);
     return buildBusinessTransactions({
       slips: combinedSlips,
       referrals: allReferralsForJoin.length > 0 ? allReferralsForJoin : referrals,
       users: allUsers,
       viewerProfile: profile,
     });
-  }, [isMasterAdmin, filteredSlips, slips, receivedSlips, allReferralsForJoin, referrals, allUsers, profile]);
+  }, [isMasterAdmin, filteredSlips, filteredSentSlips, filteredReceivedSlips, allReferralsForJoin, referrals, allUsers, profile]);
 
   // Business Generated & Business Sent: Total business sent by the user (slips received from referrals user gave)
   const totalBusinessSent = isMasterAdmin
-    ? filteredSlips.reduce((acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || ''))), 0)
-    : deduplicateSlips(receivedSlips).reduce((acc, slip) => {
-        const ref = referralJoinMap.get(String(slip.referralId || slip.referral_id || ''));
+    ? filteredSlips.reduce((acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || '').trim().toLowerCase())), 0)
+    : filteredReceivedSlips.reduce((acc, slip) => {
+        const ref = referralJoinMap.get(String(slip.referralId || slip.referral_id || '').trim().toLowerCase());
         return acc + resolveSlipAmount(slip, ref);
       }, 0);
 
@@ -872,14 +921,14 @@ export function ThankYouSlips() {
 
   // Business Received: Total business received by the user (slips submitted by user)
   const totalBusinessReceived = isMasterAdmin
-    ? filteredSlips.reduce((acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || ''))), 0)
-    : deduplicateSlips(slips).reduce((acc, slip) => {
-        const ref = referralJoinMap.get(String(slip.referralId || slip.referral_id || ''));
+    ? filteredSlips.reduce((acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || '').trim().toLowerCase())), 0)
+    : filteredSentSlips.reduce((acc, slip) => {
+        const ref = referralJoinMap.get(String(slip.referralId || slip.referral_id || '').trim().toLowerCase());
         return acc + resolveSlipAmount(slip, ref);
       }, 0);
 
   const totalBusinessReceivedFiltered = filteredSlips.reduce(
-    (acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || ''))),
+    (acc, slip) => acc + resolveSlipAmount(slip, referralJoinMap.get(String(slip.referralId || slip.referral_id || '').trim().toLowerCase())),
     0
   );
 
@@ -890,9 +939,9 @@ export function ThankYouSlips() {
       isMasterAdmin || activeTab === 'chapter'
         ? filteredSlips
         : activeTab === 'sent'
-        ? slips
+        ? filteredSentSlips
         : activeTab === 'received'
-        ? receivedSlips
+        ? filteredReceivedSlips
         : filteredSlips;
 
     const tabLabel =
@@ -1066,7 +1115,7 @@ export function ThankYouSlips() {
               </div>
               <div className="flex flex-col items-center justify-center gap-0.5 w-full mt-0.5">
                 <span className="text-[7.5px] sm:text-[9px] font-bold text-[#9CA3AF] leading-none uppercase truncate w-full">
-                  {receivedSlips.length} slips received
+                  {filteredReceivedSlips.length} slips received
                 </span>
               </div>
             </button>
@@ -1088,7 +1137,7 @@ export function ThankYouSlips() {
               </div>
               <div className="flex flex-col items-center justify-center gap-0.5 w-full mt-0.5">
                 <span className="text-[7.5px] sm:text-[9px] font-bold text-[#9CA3AF] leading-none uppercase truncate w-full">
-                  {slips.length} slips submitted
+                  {filteredSentSlips.length} slips submitted
                 </span>
               </div>
             </button>
@@ -1212,9 +1261,9 @@ export function ThankYouSlips() {
             <div className="w-12 h-12 sm:w-16 sm:h-16 border-4 border-primary/10 border-t-primary rounded-full animate-spin mx-auto mb-3 sm:mb-4" />
             <p className="text-[10px] sm:text-xs font-bold text-neutral-400 uppercase tracking-widest">Loading Slips...</p>
           </div>
-        ) : (activeTab === 'sent' ? slips : activeTab === 'received' ? receivedSlips : filteredSlips).length > 0 ? (
+        ) : (activeTab === 'sent' ? filteredSentSlips : activeTab === 'received' ? filteredReceivedSlips : filteredSlips).length > 0 ? (
           <div className="flex flex-col sm:grid sm:grid-cols-1 md:grid-cols-2 gap-0 sm:gap-6 divide-y divide-white/10 sm:divide-y-0 w-full">
-            {(activeTab === 'sent' ? slips : activeTab === 'received' ? receivedSlips : filteredSlips).map((slip) => {
+            {(activeTab === 'sent' ? filteredSentSlips : activeTab === 'received' ? filteredReceivedSlips : filteredSlips).map((slip) => {
               const targetUser = activeTab === 'sent'
                 ? allUsers.find(u => String(u.uid) === String(slip.toUserId) || String(u.id) === String(slip.toUserId))
                 : allUsers.find(u => String(u.uid) === String(slip.fromUserId) || String(u.id) === String(slip.fromUserId));
@@ -1346,6 +1395,29 @@ export function ThankYouSlips() {
                       <p className="text-xs text-neutral-300 italic line-clamp-1 leading-relaxed max-w-[70%]">"{slip.notes}"</p>
                     ) : <div />}
                     <div className="flex items-center gap-4 shrink-0 ml-auto">
+                      {(() => {
+                        const viewerIds = getCandidateUserIds(profile).map((id) => id.toLowerCase());
+                        const slipSenderIds = [
+                          slip.fromUserId,
+                          (slip as any).from_user_id,
+                          (slip as any).sender_id,
+                          (slip as any).submitted_by,
+                        ]
+                          .filter(Boolean)
+                          .map((id) => String(id).trim().toLowerCase());
+                        return slipSenderIds.some((id) => viewerIds.includes(id));
+                      })() && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingSlip(slip);
+                          }}
+                          className="text-xs font-bold text-emerald-400 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Pencil size={12} /> Edit
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1754,21 +1826,47 @@ export function ThankYouSlips() {
                   </p>
                 </div>
               </div>
-              <div className="flex items-center justify-between pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedSlipForDetails(null);
-                    setSlipToDelete(selectedSlipForDetails);
-                  }}
-                  className="px-5 py-2.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 font-bold text-xs rounded-xl transition-all cursor-pointer border border-red-500/20"
-                >
-                  Delete Slip
-                </button>
+              <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+                <div className="flex items-center gap-2">
+                  {(() => {
+                    const viewerIds = getCandidateUserIds(profile).map((id) => id.toLowerCase());
+                    const slipSenderIds = [
+                      selectedSlipForDetails.fromUserId,
+                      (selectedSlipForDetails as any).from_user_id,
+                      (selectedSlipForDetails as any).sender_id,
+                      (selectedSlipForDetails as any).submitted_by,
+                    ]
+                      .filter(Boolean)
+                      .map((id) => String(id).trim().toLowerCase());
+                    return slipSenderIds.some((id) => viewerIds.includes(id));
+                  })() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const slipToEdit = selectedSlipForDetails;
+                        setSelectedSlipForDetails(null);
+                        setEditingSlip(slipToEdit);
+                      }}
+                      className="px-4 py-2.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 font-bold text-xs rounded-xl transition-all cursor-pointer border border-emerald-500/30 flex items-center gap-1.5"
+                    >
+                      <Pencil size={13} /> Edit Slip
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSlipForDetails(null);
+                      setSlipToDelete(selectedSlipForDetails);
+                    }}
+                    className="px-4 py-2.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 font-bold text-xs rounded-xl transition-all cursor-pointer border border-red-500/20"
+                  >
+                    Delete Slip
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={() => setSelectedSlipForDetails(null)}
-                  className="px-5 py-2.5 bg-white/10 hover:bg-white/15 text-white font-bold text-xs rounded-xl transition-all cursor-pointer"
+                  className="px-5 py-2.5 bg-white/10 hover:bg-white/15 text-white font-bold text-xs rounded-xl transition-all cursor-pointer ml-auto"
                 >
                   Close
                 </button>
@@ -1831,6 +1929,15 @@ export function ThankYouSlips() {
         transactions={authorizedTransactions}
         initialDirection={businessDetailsDirection}
         loading={loading}
+      />
+
+      <SubmitThankYouSlipModal
+        isOpen={editingSlip !== null}
+        editingSlip={editingSlip}
+        onClose={() => setEditingSlip(null)}
+        onSuccess={() => {
+          setEditingSlip(null);
+        }}
       />
     </div>
   );
