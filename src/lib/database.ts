@@ -83,14 +83,27 @@ function snakeToCamel(str: string): string {
   );
 }
 
-export function keysToSnake(obj: any): any {
+const JSONB_PASSTHROUGH_KEYS = new Set([
+  'member_notes',
+  'attendance',
+  'amount_collected',
+  'payment_status',
+  'payment_methods',
+]);
+
+export function keysToSnake(obj: any, isTopLevel = true): any {
   if (obj === null || obj === undefined) return obj;
-  if (Array.isArray(obj)) return obj.map(keysToSnake);
+  if (Array.isArray(obj)) return obj.map(item => keysToSnake(item, false));
   if (typeof obj === 'object') {
     if (obj instanceof Date) return obj;
     const n: any = {};
     Object.keys(obj).forEach(k => {
-      n[camelToSnake(k)] = keysToSnake(obj[k]);
+      const snakeKey = camelToSnake(k);
+      if (isTopLevel && JSONB_PASSTHROUGH_KEYS.has(snakeKey)) {
+        n[snakeKey] = obj[k];
+      } else {
+        n[snakeKey] = keysToSnake(obj[k], false);
+      }
     });
     return n;
   }
@@ -129,20 +142,71 @@ export function keysToCamel(obj: any): any {
   return n;
 }
 
+function parseFiniteCount(val: any): number | undefined {
+  if (val === undefined || val === null || val === '') return undefined;
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? num : undefined;
+}
+
 export function normalizeMeetingRecord(m: any): any {
   if (!m || typeof m !== 'object') return m;
   const mNotes = m.memberNotes || m.member_notes || {};
   const counts = mNotes.__counts || {};
-  const mCount = m.memberCount !== undefined ? m.memberCount : (counts.memberCount !== undefined ? counts.memberCount : mNotes.__memberCount);
-  const gCount = m.guestCount !== undefined ? m.guestCount : (counts.guestCount !== undefined ? counts.guestCount : mNotes.__guestCount);
-  if (mCount !== undefined) {
-    m.memberCount = Number(mCount);
-    m.member_count = Number(mCount);
+  const countsSaved = Boolean(mNotes.__countsSaved ?? mNotes.__counts_saved);
+
+  const dbMCount = parseFiniteCount(m.member_count ?? m.memberCount);
+  const metaMCount = parseFiniteCount(
+    counts.memberCount ?? counts.member_count ?? mNotes.__memberCount ?? mNotes.__member_count
+  );
+  const resolvedMCount = countsSaved
+    ? (dbMCount !== undefined ? dbMCount : metaMCount)
+    : ((dbMCount !== undefined && dbMCount > 0)
+        ? dbMCount
+        : ((metaMCount !== undefined && metaMCount > 0)
+            ? metaMCount
+            : (dbMCount !== undefined ? dbMCount : metaMCount)));
+
+  const dbGCount = parseFiniteCount(m.guest_count ?? m.guestCount);
+  const metaGCount = parseFiniteCount(
+    counts.guestCount ?? counts.guest_count ?? mNotes.__guestCount ?? mNotes.__guest_count
+  );
+  const resolvedGCount = countsSaved
+    ? (dbGCount !== undefined ? dbGCount : metaGCount)
+    : ((dbGCount !== undefined && dbGCount > 0)
+        ? dbGCount
+        : ((metaGCount !== undefined && metaGCount > 0)
+            ? metaGCount
+            : (dbGCount !== undefined ? dbGCount : metaGCount)));
+
+  if (resolvedMCount !== undefined) {
+    m.memberCount = resolvedMCount;
+    m.member_count = resolvedMCount;
   }
-  if (gCount !== undefined) {
-    m.guestCount = Number(gCount);
-    m.guest_count = Number(gCount);
+  if (resolvedGCount !== undefined) {
+    m.guestCount = resolvedGCount;
+    m.guest_count = resolvedGCount;
   }
+
+  const rawDbNotes = typeof m.notes === 'string' ? m.notes : '';
+  const rawMetaRemarks = typeof mNotes.__meetingRemarks === 'string'
+    ? mNotes.__meetingRemarks
+    : (typeof mNotes.__meeting_remarks === 'string' ? mNotes.__meeting_remarks : '');
+  const resolvedNotes = rawDbNotes.trim() !== '' ? rawDbNotes : rawMetaRemarks;
+  if (resolvedNotes !== '' || m.notes !== undefined) {
+    m.notes = resolvedNotes;
+  }
+
+  // Normalize payment details / structured metadata aliases for legacy rows
+  if (mNotes.__paymentDetails === undefined && mNotes.__payment_details !== undefined) {
+    mNotes.__paymentDetails = mNotes.__payment_details;
+  }
+  if (mNotes.__paymentMeta === undefined && mNotes.__payment_meta !== undefined) {
+    mNotes.__paymentMeta = mNotes.__payment_meta;
+  }
+  if (mNotes.__meetingRemarks === undefined && rawMetaRemarks !== '') {
+    mNotes.__meetingRemarks = rawMetaRemarks;
+  }
+
   if (mNotes.__status) {
     m.status = String(mNotes.__status).toUpperCase();
   }
@@ -866,22 +930,26 @@ export async function setDoc(docRef: any, data: any, options?: any) {
     const mAmt = cleanData.meetingAmount !== undefined ? cleanData.meetingAmount : cleanData.meeting_amount;
     const pStatus = cleanData.paymentStatus || cleanData.payment_status;
     const pMethods = cleanData.paymentMethods || cleanData.payment_methods;
+    const resolvedMCount = Number(mCount) || 0;
+    const resolvedGCount = Number(gCount) || 0;
+    cleanData.member_count = resolvedMCount;
+    cleanData.guest_count = resolvedGCount;
     cleanData.member_notes = {
       ...existingNotes,
       ...(mAmt !== undefined ? { __meetingAmount: Number(mAmt) } : {}),
       ...(pStatus !== undefined ? { __paymentStatus: pStatus } : {}),
       ...(pMethods !== undefined ? { __paymentMethods: pMethods } : {}),
+      ...(cleanData.notes !== undefined ? { __meetingRemarks: String(cleanData.notes ?? '') } : {}),
       __counts: {
-        memberCount: Number(mCount) || 0,
-        guestCount: Number(gCount) || 0
+        memberCount: resolvedMCount,
+        guestCount: resolvedGCount
       },
-      __memberCount: Number(mCount) || 0,
-      __guestCount: Number(gCount) || 0
+      __memberCount: resolvedMCount,
+      __guestCount: resolvedGCount,
+      ...(mCount !== undefined || gCount !== undefined ? { __countsSaved: true } : {})
     };
     delete cleanData.memberCount;
-    delete cleanData.member_count;
     delete cleanData.guestCount;
-    delete cleanData.guest_count;
     delete cleanData.memberNotes;
 
     if (cleanData.isCancelled === true || cleanData.is_cancelled === true) {
@@ -1175,22 +1243,26 @@ export async function addDoc(collectionRef: any, data: any) {
     const mAmt = cleanData.meetingAmount !== undefined ? cleanData.meetingAmount : cleanData.meeting_amount;
     const pStatus = cleanData.paymentStatus || cleanData.payment_status;
     const pMethods = cleanData.paymentMethods || cleanData.payment_methods;
+    const resolvedMCount = Number(mCount) || 0;
+    const resolvedGCount = Number(gCount) || 0;
+    cleanData.member_count = resolvedMCount;
+    cleanData.guest_count = resolvedGCount;
     cleanData.member_notes = {
       ...existingNotes,
       ...(mAmt !== undefined ? { __meetingAmount: Number(mAmt) } : {}),
       ...(pStatus !== undefined ? { __paymentStatus: pStatus } : {}),
       ...(pMethods !== undefined ? { __paymentMethods: pMethods } : {}),
+      ...(cleanData.notes !== undefined ? { __meetingRemarks: String(cleanData.notes ?? '') } : {}),
       __counts: {
-        memberCount: Number(mCount) || 0,
-        guestCount: Number(gCount) || 0
+        memberCount: resolvedMCount,
+        guestCount: resolvedGCount
       },
-      __memberCount: Number(mCount) || 0,
-      __guestCount: Number(gCount) || 0
+      __memberCount: resolvedMCount,
+      __guestCount: resolvedGCount,
+      ...(mCount !== undefined || gCount !== undefined ? { __countsSaved: true } : {})
     };
     delete cleanData.memberCount;
-    delete cleanData.member_count;
     delete cleanData.guestCount;
-    delete cleanData.guest_count;
     delete cleanData.memberNotes;
 
     if (cleanData.isCancelled === true || cleanData.is_cancelled === true) {
@@ -1209,6 +1281,8 @@ export async function addDoc(collectionRef: any, data: any) {
     delete fallbackData.meeting_amount;
     delete fallbackData.payment_status;
     delete fallbackData.payment_methods;
+    delete fallbackData.member_count;
+    delete fallbackData.guest_count;
     const retry = await supabase.from(collectionPath).insert(fallbackData).select().single();
     if (!retry.error) {
       result = retry.data;
@@ -1415,19 +1489,28 @@ export async function updateDoc(docRef: any, partialData: any) {
   }
 
   if (path === 'meetings') {
+    let existingDbRow: any = null;
     let existingDbNotes: Record<string, any> = {};
     try {
-      const { data: existingRow } = await supabase.from('meetings').select('member_notes').eq('id', id).maybeSingle();
-      if (existingRow && existingRow.member_notes && typeof existingRow.member_notes === 'object') {
-        existingDbNotes = existingRow.member_notes;
+      const { data: existingRow } = await supabase
+        .from('meetings')
+        .select('member_notes, notes, member_count, guest_count')
+        .eq('id', id)
+        .maybeSingle();
+      if (existingRow) {
+        existingDbRow = existingRow;
+        if (existingRow.member_notes && typeof existingRow.member_notes === 'object') {
+          existingDbNotes = existingRow.member_notes;
+        }
       }
     } catch (e) {}
 
-    const mCount = cleanData.memberCount !== undefined ? cleanData.memberCount : cleanData.member_count;
-    const gCount = cleanData.guestCount !== undefined ? cleanData.guestCount : cleanData.guest_count;
+    const incomingMCount = cleanData.memberCount !== undefined ? cleanData.memberCount : cleanData.member_count;
+    const incomingGCount = cleanData.guestCount !== undefined ? cleanData.guestCount : cleanData.guest_count;
+    const incomingNotesObj = cleanData.memberNotes || cleanData.member_notes || {};
     const existingNotes = {
       ...existingDbNotes,
-      ...(cleanData.memberNotes || cleanData.member_notes || {})
+      ...incomingNotesObj
     };
     const mAmt = cleanData.meetingAmount !== undefined ? cleanData.meetingAmount : cleanData.meeting_amount;
     const pStatus = cleanData.paymentStatus || cleanData.payment_status;
@@ -1449,8 +1532,39 @@ export async function updateDoc(docRef: any, partialData: any) {
       delete cleanData.isCompleted;
     }
 
-    const effectiveMCount = mCount !== undefined ? Number(mCount) : (existingNotes.__counts?.memberCount ?? existingNotes.__memberCount ?? 0);
-    const effectiveGCount = gCount !== undefined ? Number(gCount) : (existingNotes.__counts?.guestCount ?? existingNotes.__guestCount ?? 0);
+    const existingCounts = existingDbNotes.__counts || {};
+    const prevMCount = parseFiniteCount(existingCounts.memberCount ?? existingCounts.member_count ?? existingDbNotes.__memberCount ?? existingDbNotes.__member_count ?? existingDbRow?.member_count);
+    const prevGCount = parseFiniteCount(existingCounts.guestCount ?? existingCounts.guest_count ?? existingDbNotes.__guestCount ?? existingDbNotes.__guest_count ?? existingDbRow?.guest_count);
+    const hasIncomingCounts = incomingMCount !== undefined || incomingGCount !== undefined;
+
+    const effectiveMCount = incomingMCount !== undefined ? (parseFiniteCount(incomingMCount) ?? 0) : (prevMCount ?? 0);
+    const effectiveGCount = incomingGCount !== undefined ? (parseFiniteCount(incomingGCount) ?? 0) : (prevGCount ?? 0);
+
+    if (incomingMCount !== undefined) {
+      cleanData.member_count = effectiveMCount;
+    }
+    if (incomingGCount !== undefined) {
+      cleanData.guest_count = effectiveGCount;
+    }
+
+    // Preserve remarks / payment metadata on partial updates so existing saved data is never wiped
+    const hasIncomingNotesText = cleanData.notes !== undefined || incomingNotesObj.__meetingRemarks !== undefined;
+    const resolvedNotesText = cleanData.notes !== undefined
+      ? String(cleanData.notes ?? '')
+      : (incomingNotesObj.__meetingRemarks !== undefined
+          ? String(incomingNotesObj.__meetingRemarks ?? '')
+          : String(existingDbRow?.notes ?? existingDbNotes.__meetingRemarks ?? ''));
+
+    if (hasIncomingNotesText) {
+      cleanData.notes = resolvedNotesText;
+    }
+
+    const nextPaymentDetails = incomingNotesObj.__paymentDetails !== undefined
+      ? incomingNotesObj.__paymentDetails
+      : (existingDbNotes.__paymentDetails ?? existingDbNotes.__payment_details);
+    const nextPaymentMeta = incomingNotesObj.__paymentMeta !== undefined
+      ? incomingNotesObj.__paymentMeta
+      : (existingDbNotes.__paymentMeta ?? existingDbNotes.__payment_meta);
 
     cleanData.member_notes = {
       ...existingNotes,
@@ -1462,17 +1576,19 @@ export async function updateDoc(docRef: any, partialData: any) {
       ...(cleanData.status !== undefined ? { __status: String(cleanData.status).toUpperCase() } : {}),
       ...(cleanData.is_completed !== undefined ? { __isCompleted: Boolean(cleanData.is_completed) } : {}),
       ...(cleanData.status !== undefined ? { __isCancelled: String(cleanData.status).toUpperCase() === 'CANCELLED' } : {}),
+      ...(hasIncomingNotesText ? { __meetingRemarks: resolvedNotesText } : {}),
+      ...(nextPaymentDetails !== undefined ? { __paymentDetails: nextPaymentDetails } : {}),
+      ...(nextPaymentMeta !== undefined ? { __paymentMeta: nextPaymentMeta } : {}),
       __counts: {
-        memberCount: Number(effectiveMCount) || 0,
-        guestCount: Number(effectiveGCount) || 0
+        memberCount: effectiveMCount,
+        guestCount: effectiveGCount
       },
-      __memberCount: Number(effectiveMCount) || 0,
-      __guestCount: Number(effectiveGCount) || 0
+      __memberCount: effectiveMCount,
+      __guestCount: effectiveGCount,
+      ...(hasIncomingCounts || existingDbNotes.__countsSaved || incomingNotesObj.__countsSaved ? { __countsSaved: true } : {})
     };
     delete cleanData.memberCount;
-    delete cleanData.member_count;
     delete cleanData.guestCount;
-    delete cleanData.guest_count;
     delete cleanData.memberNotes;
     delete cleanData.meetingAmount;
     delete cleanData.meeting_amount;
@@ -1494,6 +1610,8 @@ export async function updateDoc(docRef: any, partialData: any) {
     delete fallbackData.status;
     delete fallbackData.is_completed;
     delete fallbackData.attendance;
+    delete fallbackData.member_count;
+    delete fallbackData.guest_count;
     const retry = await supabase.from(path).update(fallbackData).eq('id', id);
     if (!retry.error) {
       error = null;

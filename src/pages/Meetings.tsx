@@ -28,7 +28,10 @@ import {
   QrCode,
   X,
   Check,
-  Search
+  Search,
+  Pencil,
+  RefreshCw,
+  Receipt
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { Avatar } from '../components/Avatar';
@@ -89,6 +92,91 @@ export {
   formatMeetingDateDisplay,
   getMeetingExactDateTime
 };
+
+interface MeetingPaymentMeta {
+  receiptNumber: string;
+  upiTransactionId: string;
+  upiPaymentNote: string;
+  cashHandoverDetails: string;
+  otherPaymentReferences: string;
+}
+
+const EMPTY_PAYMENT_META: MeetingPaymentMeta = {
+  receiptNumber: '',
+  upiTransactionId: '',
+  upiPaymentNote: '',
+  cashHandoverDetails: '',
+  otherPaymentReferences: '',
+};
+
+function extractMeetingPaymentMeta(rawNotes: any): MeetingPaymentMeta {
+  const safe = rawNotes && typeof rawNotes === 'object' ? rawNotes : {};
+  const meta = safe.__paymentMeta || safe.__payment_meta;
+  if (meta && typeof meta === 'object') {
+    return {
+      receiptNumber: String(meta.receiptNumber ?? meta.receipt_number ?? ''),
+      upiTransactionId: String(meta.upiTransactionId ?? meta.upi_transaction_id ?? ''),
+      upiPaymentNote: String(meta.upiPaymentNote ?? meta.upi_payment_note ?? ''),
+      cashHandoverDetails: String(meta.cashHandoverDetails ?? meta.cash_handover_details ?? ''),
+      otherPaymentReferences: String(meta.otherPaymentReferences ?? meta.other_payment_references ?? ''),
+    };
+  }
+  const legacyText = String(safe.__paymentDetails ?? safe.__payment_details ?? '').trim();
+  return {
+    ...EMPTY_PAYMENT_META,
+    ...(legacyText ? { otherPaymentReferences: legacyText } : {}),
+  };
+}
+
+function formatMeetingPaymentMeta(meta: MeetingPaymentMeta): string {
+  const parts: string[] = [];
+  if (meta.receiptNumber.trim()) parts.push(`Receipt #: ${meta.receiptNumber.trim()}`);
+  if (meta.upiTransactionId.trim()) parts.push(`UPI Txn ID: ${meta.upiTransactionId.trim()}`);
+  if (meta.upiPaymentNote.trim()) parts.push(`UPI Note: ${meta.upiPaymentNote.trim()}`);
+  if (meta.cashHandoverDetails.trim()) parts.push(`Cash Handover: ${meta.cashHandoverDetails.trim()}`);
+  if (meta.otherPaymentReferences.trim()) parts.push(`Other Ref: ${meta.otherPaymentReferences.trim()}`);
+  return parts.join(' | ');
+}
+
+function hasAnyPaymentMeta(meta: MeetingPaymentMeta): boolean {
+  return Boolean(
+    meta.receiptNumber.trim() ||
+    meta.upiTransactionId.trim() ||
+    meta.upiPaymentNote.trim() ||
+    meta.cashHandoverDetails.trim() ||
+    meta.otherPaymentReferences.trim()
+  );
+}
+
+function getSavedMeetingCount(meeting: any, field: 'member' | 'guest'): { value: number | undefined; explicitlySaved: boolean } {
+  if (!meeting || typeof meeting !== 'object') return { value: undefined, explicitlySaved: false };
+  const rawNotes = meeting.memberNotes || meeting.member_notes || {};
+  const countsObj = rawNotes.__counts || {};
+  const explicitlySaved = Boolean(rawNotes.__countsSaved ?? rawNotes.__counts_saved);
+
+  const rawDb = field === 'member'
+    ? (meeting.member_count ?? meeting.memberCount)
+    : (meeting.guest_count ?? meeting.guestCount);
+  const rawMeta = field === 'member'
+    ? (countsObj.memberCount ?? countsObj.member_count ?? rawNotes.__memberCount ?? rawNotes.__member_count)
+    : (countsObj.guestCount ?? countsObj.guest_count ?? rawNotes.__guestCount ?? rawNotes.__guest_count);
+
+  const parseNum = (v: any): number | undefined => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
+
+  const dbNum = parseNum(rawDb);
+  const metaNum = parseNum(rawMeta);
+
+  if (explicitlySaved) {
+    return { value: dbNum !== undefined ? dbNum : metaNum, explicitlySaved: true };
+  }
+  if (dbNum !== undefined && dbNum > 0) return { value: dbNum, explicitlySaved: false };
+  if (metaNum !== undefined && metaNum > 0) return { value: metaNum, explicitlySaved: false };
+  return { value: undefined, explicitlySaved: false };
+}
 
 export function getAttendanceDisplay(status?: string) {
   if (!status || status.trim() === '' || status.toUpperCase() === 'PENDING' || status.toUpperCase() === 'NOT MARKED') {
@@ -567,12 +655,16 @@ export function Meetings() {
   const [tempAmount, setTempAmount] = useState<Record<string, number>>({});
   const [tempMemberNotes, setTempMemberNotes] = useState<Record<string, string>>({});
   const [tempNotes, setTempNotes] = useState('');
+  const [tempPaymentDetails, setTempPaymentDetails] = useState('');
+  const [tempPaymentMeta, setTempPaymentMeta] = useState<MeetingPaymentMeta>({ ...EMPTY_PAYMENT_META });
+  const [pendingSaveAction, setPendingSaveAction] = useState<{ completeRequested: boolean } | null>(null);
   const [tempDate, setTempDate] = useState('');
   const [tempTime, setTempTime] = useState('');
   const [tempLocation, setTempLocation] = useState('');
   const [tempStatus, setTempStatus] = useState<'UPCOMING' | 'PENDING' | 'COMPLETED' | 'CANCELLED'>('UPCOMING');
   const [tempMemberCount, setTempMemberCount] = useState<number | ''>('');
   const [tempGuestCount, setTempGuestCount] = useState<number | ''>('');
+  const countsTouchedRef = useRef<{ member: boolean; guest: boolean }>({ member: false, guest: false });
   const [meetingGuests, setMeetingGuests] = useState<any[]>([]);
   const [tempGuestAttendance, setTempGuestAttendance] = useState<Record<string, string>>({});
   const [guestInviters, setGuestInviters] = useState<Record<string, any>>({});
@@ -1074,8 +1166,9 @@ export function Meetings() {
             }
           }
 
-          // Run chapter members and meeting guests concurrently
-          const [cUsersRes, guestsRes] = await Promise.all([
+          // Fetch latest meeting row, chapter members, and meeting-specific guests concurrently
+          const [freshMeetingRes, cUsersRes, guestsRes] = await Promise.all([
+            supabase.from('meetings').select('*').eq('id', selectedMeeting.id).maybeSingle(),
             meetingChapId
               ? supabase.from('users').select('*').eq('chapter_id', meetingChapId)
               : Promise.resolve({ data: null }),
@@ -1083,6 +1176,32 @@ export function Meetings() {
           ]);
 
           if (isCancelled) return;
+
+          const latestMeetingRecord: any = freshMeetingRes?.data
+            ? normalizeMeetingRecord({ ...freshMeetingRes.data })
+            : selectedMeeting;
+          const latestRawNotes: any = latestMeetingRecord?.memberNotes || latestMeetingRecord?.member_notes || {};
+
+          if (freshMeetingRes?.data) {
+            // Re-hydrate remarks and structured payment details from fresh DB row so refresh/reopen always reflects latest saved values
+            const freshRemarks = String(
+              latestMeetingRecord.notes ||
+              latestRawNotes.__meetingRemarks ||
+              latestRawNotes.__meeting_remarks ||
+              ''
+            );
+            const freshPaymentMeta = extractMeetingPaymentMeta(latestRawNotes);
+            const freshPaymentDetails = formatMeetingPaymentMeta(freshPaymentMeta) || String(latestRawNotes.__paymentDetails || '');
+            setTempNotes(prev => (prev !== '' ? prev : freshRemarks));
+            setTempPaymentMeta(prev => (hasAnyPaymentMeta(prev) ? prev : freshPaymentMeta));
+            setTempPaymentDetails(prev => (prev !== '' ? prev : freshPaymentDetails));
+            setTempMemberNotes(prev => ({ ...(prev || {}), ...latestRawNotes }));
+            if (latestMeetingRecord.date) setTempDate(prev => prev || latestMeetingRecord.date);
+            if (latestMeetingRecord.time) setTempTime(prev => prev || latestMeetingRecord.time);
+            if (latestMeetingRecord.location !== undefined && latestMeetingRecord.location !== null) {
+              setTempLocation(prev => (prev !== '' ? prev : String(latestMeetingRecord.location || '')));
+            }
+          }
 
           if (meetingChapId) {
             const fetchedList: any[] = cUsersRes?.data ? [...cUsersRes.data] : [];
@@ -1143,35 +1262,35 @@ export function Meetings() {
               });
               return updated;
             });
-            const mCount = selectedMeeting.memberCount !== undefined 
-              ? selectedMeeting.memberCount 
-              : ((selectedMeeting as any).member_count !== undefined 
-                  ? (selectedMeeting as any).member_count 
-                  : ((selectedMeeting.memberNotes as any)?.__counts?.memberCount ?? (selectedMeeting.memberNotes as any)?.__memberCount));
-            if (mCount !== undefined && mCount !== null) {
-              setTempMemberCount(mCount);
-            } else {
-              setTempMemberCount(prev => (prev !== '' ? prev : chapterMembersList.length));
+
+            if (!countsTouchedRef.current.member) {
+              const savedM = getSavedMeetingCount(latestMeetingRecord, 'member');
+              if (savedM.value !== undefined) {
+                setTempMemberCount(savedM.value);
+              } else {
+                setTempMemberCount(chapterMembersList.length);
+              }
             }
           } else {
             setModalChapterMembers([]);
           }
 
-          const guests = guestsRes?.data;
-          if (guests) {
-            setMeetingGuests(guests);
-            const gCount = selectedMeeting.guestCount !== undefined 
-              ? selectedMeeting.guestCount 
-              : ((selectedMeeting as any).guest_count !== undefined 
-                  ? (selectedMeeting as any).guest_count 
-                  : ((selectedMeeting.memberNotes as any)?.__counts?.guestCount ?? (selectedMeeting.memberNotes as any)?.__guestCount));
-            if (gCount !== undefined && gCount !== null) {
-              setTempGuestCount(gCount);
+          const guests = (guestsRes?.data || []).filter(
+            (g: any) => String(g?.meeting_id || '') === String(selectedMeeting.id)
+          );
+          setMeetingGuests(guests);
+
+          if (!countsTouchedRef.current.guest) {
+            const savedG = getSavedMeetingCount(latestMeetingRecord, 'guest');
+            if (savedG.value !== undefined) {
+              setTempGuestCount(savedG.value);
             } else {
-              setTempGuestCount(prev => (prev !== '' ? prev : guests.length));
+              setTempGuestCount(guests.length);
             }
-            
-            const inviterIds = [...new Set(guests.map(g => g.invited_by).filter(Boolean))];
+          }
+
+          if (guests.length > 0) {
+            const inviterIds = [...new Set(guests.map((g: any) => g.invited_by).filter(Boolean))];
             if (inviterIds.length > 0) {
               const resolvedFromCache: Record<string, any> = {};
               const missingIds: string[] = [];
@@ -1196,7 +1315,7 @@ export function Meetings() {
             }
             
             const initialGuestAttendance: Record<string, string> = {};
-            guests.forEach(g => {
+            guests.forEach((g: any) => {
               const raw = String(g.status || g.attendance_status || '').trim();
               const rawUpper = raw.toUpperCase();
               if (rawUpper === 'PRESENT' || rawUpper === 'YES') {
@@ -1208,6 +1327,8 @@ export function Meetings() {
               }
             });
             setTempGuestAttendance(initialGuestAttendance);
+          } else {
+            setTempGuestAttendance({});
           }
         } catch (err) {
           console.error("Error fetching modal data:", err);
@@ -1990,8 +2111,14 @@ export function Meetings() {
         ? 'COMPLETED'
         : (isDateTimeInPast || tempStatus === 'PENDING' ? 'PENDING' : 'UPCOMING');
 
-      const finalMemberCount = tempMemberCount === '' ? meetingMembers.length : Number(tempMemberCount);
-      const finalGuestCount = tempGuestCount === '' ? meetingGuests.length : Number(tempGuestCount);
+      const finalMemberCount =
+        tempMemberCount === '' || tempMemberCount === undefined || tempMemberCount === null
+          ? meetingMembers.length
+          : Math.max(0, Number(tempMemberCount) || 0);
+      const finalGuestCount =
+        tempGuestCount === '' || tempGuestCount === undefined || tempGuestCount === null
+          ? meetingGuests.length
+          : Math.max(0, Number(tempGuestCount) || 0);
 
       const finalAmountCollected: Record<string, number> = {};
       const finalPaymentStatus: Record<string, string> = {};
@@ -2067,6 +2194,15 @@ export function Meetings() {
         }
       });
 
+      const cleanPaymentMeta: MeetingPaymentMeta = {
+        receiptNumber: tempPaymentMeta.receiptNumber.trim(),
+        upiTransactionId: tempPaymentMeta.upiTransactionId.trim(),
+        upiPaymentNote: tempPaymentMeta.upiPaymentNote.trim(),
+        cashHandoverDetails: tempPaymentMeta.cashHandoverDetails.trim(),
+        otherPaymentReferences: tempPaymentMeta.otherPaymentReferences.trim(),
+      };
+      const formattedPaymentDetails = formatMeetingPaymentMeta(cleanPaymentMeta) || tempPaymentDetails.trim();
+
       const updatedMemberNotes = {
         ...(tempMemberNotes || {}),
         __status: finalStatus,
@@ -2079,11 +2215,15 @@ export function Meetings() {
         },
         __memberCount: finalMemberCount,
         __guestCount: finalGuestCount,
+        __countsSaved: true,
         __meetingAmount: configuredMeetingAmt,
         __paymentStatus: finalPaymentStatus,
         __paymentMethods: finalPaymentMethods,
         __amountCollected: finalAmountCollected,
-        __upiPaymentRecords: syncedUpiRecords
+        __upiPaymentRecords: syncedUpiRecords,
+        __meetingRemarks: tempNotes,
+        __paymentDetails: formattedPaymentDetails,
+        __paymentMeta: cleanPaymentMeta
       };
 
       const targetMeetingId = selectedMeeting.id;
@@ -2129,8 +2269,11 @@ export function Meetings() {
         meeting_amount: configuredMeetingAmt,
         meetingAmount: configuredMeetingAmt,
         member_notes: updatedMemberNotes,
+        notes: tempNotes,
         memberCount: finalMemberCount,
-        guestCount: finalGuestCount
+        member_count: finalMemberCount,
+        guestCount: finalGuestCount,
+        guest_count: finalGuestCount
       };
       if (tempDate) updatePayload.date = tempDate;
       if (tempTime) updatePayload.time = tempTime;
@@ -2156,6 +2299,10 @@ export function Meetings() {
             paymentStatus: finalPaymentStatus,
             paymentMethods: finalPaymentMethods,
             memberNotes: updatedMemberNotes,
+            notes: tempNotes,
+            paymentDetails: formattedPaymentDetails,
+            paymentMeta: cleanPaymentMeta,
+            countsSaved: true,
             isCompleted: shouldComplete,
             guestUpdates,
             memberCount: finalMemberCount,
@@ -2296,18 +2443,23 @@ export function Meetings() {
 
       if (refreshProfile) await refreshProfile();
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
+      window.dispatchEvent(new CustomEvent('wallet-updated'));
 
       const successToastMsg = shouldComplete
         ? 'Meeting completed and all attendance records saved successfully!'
         : hasPendingMembers
           ? 'Attendance updates saved. Meeting remains in Pending status until all members are updated.'
-          : 'Meeting attendance saved successfully!';
+          : 'Meeting updates saved successfully!';
       triggerSuccessToast(successToastMsg);
+      setPendingSaveAction(null);
       setIsUpdateModalOpen(false);
       setSuccess(null);
       setSelectedMeeting(refreshedMeeting && !isMeetingDone(refreshedMeeting) ? refreshedMeeting : null);
       setTempMemberCount('');
       setTempGuestCount('');
+      setTempPaymentDetails('');
+      setTempPaymentMeta({ ...EMPTY_PAYMENT_META });
+      countsTouchedRef.current = { member: false, guest: false };
     } catch (err: any) {
       console.error("Error updating meeting:", err);
       const errMsg = err?.message || "Failed to update meeting. Please try again.";
@@ -2325,8 +2477,20 @@ export function Meetings() {
     try {
       await databaseService.update('meetings', selectedMeeting.id, { 
         notes: tempNotes,
+        memberNotes: {
+          ...(selectedMeeting.memberNotes || (selectedMeeting as any).member_notes || {}),
+          __meetingRemarks: tempNotes
+        },
         updatedAt: new Date().toISOString()
       });
+      setMeetings(prev => prev.map(m => String(m.id) === String(selectedMeeting.id)
+        ? {
+            ...m,
+            notes: tempNotes,
+            memberNotes: { ...(m.memberNotes || {}), __meetingRemarks: tempNotes }
+          }
+        : m
+      ));
       setSuccess('Meeting notes updated!');
       triggerSuccessToast('Meeting notes updated!');
       window.dispatchEvent(new CustomEvent('dashboard-refresh'));
@@ -3258,9 +3422,15 @@ export function Meetings() {
       }
     });
 
+    const initialMeta = extractMeetingPaymentMeta(rawNotes);
     setTempAmount(initAmount);
     setTempPaymentOptions(initPaymentOptions);
     setTempMemberNotes(rawNotes);
+    setTempNotes(String(meeting.notes || rawNotes.__meetingRemarks || rawNotes.__meeting_remarks || ''));
+    setTempPaymentMeta(initialMeta);
+    setTempPaymentDetails(formatMeetingPaymentMeta(initialMeta) || String(rawNotes.__paymentDetails || rawNotes.__payment_details || ''));
+    setPendingSaveAction(null);
+    countsTouchedRef.current = { member: false, guest: false };
     setTempDate(meeting.date || '');
     setTempTime(meeting.time || '');
     setTempLocation(meeting.location || '');
@@ -3274,20 +3444,13 @@ export function Meetings() {
       setTempStatus('UPCOMING');
     }
 
-    const mCount =
-      meeting.memberCount !== undefined
-        ? meeting.memberCount
-        : (meeting as any).member_count !== undefined
-          ? (meeting as any).member_count
-          : rawNotes.__counts?.memberCount ?? rawNotes.__memberCount ?? rawNotes.__member_count;
-    const gCount =
-      meeting.guestCount !== undefined
-        ? meeting.guestCount
-        : (meeting as any).guest_count !== undefined
-          ? (meeting as any).guest_count
-          : rawNotes.__counts?.guestCount ?? rawNotes.__guestCount ?? rawNotes.__guest_count;
-    setTempMemberCount(mCount !== undefined && mCount !== null ? mCount : '');
-    setTempGuestCount(gCount !== undefined && gCount !== null ? gCount : '');
+    const savedM = getSavedMeetingCount(meeting, 'member');
+    const savedG = getSavedMeetingCount(meeting, 'guest');
+    const fallbackAttCount = Object.keys(normalizedAttendance).filter(k => !k.startsWith('_')).length;
+    setTempMemberCount(savedM.value !== undefined ? savedM.value : (fallbackAttCount > 0 ? fallbackAttCount : ''));
+    setTempGuestCount(savedG.value !== undefined ? savedG.value : '');
+    setMeetingGuests([]);
+    setTempGuestAttendance({});
     setIsUpdateModalOpen(true);
   };
 
@@ -4112,19 +4275,51 @@ export function Meetings() {
                 const meetingTimeStr = meeting.time ? formatTime12h(meeting.time) : '';
                 const dateTimeCombined = [meetingDateStr, meetingTimeStr].filter(Boolean).join(' · ');
 
+                const canEditMeeting = canUserUpdateMeeting(meeting);
+
                 return (
                   <div
                     key={meeting.id}
                     onClick={() => handleOpenAttendanceReport(meeting)}
-                    className="px-4 py-3.5 flex flex-col justify-between gap-1 hover:bg-[#151C2E] transition-colors cursor-pointer group"
+                    className="px-4 py-3.5 flex flex-col justify-between gap-1.5 hover:bg-[#151C2E] transition-colors cursor-pointer group"
                   >
-                    <h4 className="text-[13px] sm:text-sm font-bold text-white uppercase tracking-tight truncate group-hover:text-primary transition-colors leading-tight">
-                      {meetingTitle}
-                    </h4>
-                    <div className="flex items-center justify-between gap-2 mt-0.5">
-                      <p className="text-[11px] sm:text-xs text-neutral-400 font-medium truncate">
-                        {dateTimeCombined}
-                      </p>
+                    <div className="flex items-start justify-between gap-2">
+                      <h4 className="text-[13px] sm:text-sm font-bold text-white uppercase tracking-tight break-words sm:truncate group-hover:text-primary transition-colors leading-tight flex-1 min-w-0">
+                        {meetingTitle}
+                      </h4>
+                      {canEditMeeting && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenUpdateMeetingModal(meeting);
+                          }}
+                          title="Edit Meeting"
+                          aria-label={`Edit ${meetingTitle}`}
+                          className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[30px] rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/25 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                        >
+                          <Pencil size={12} />
+                          <span>Edit</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mt-0.5">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] sm:text-xs text-neutral-400 font-medium min-w-0">
+                        <span className="truncate">{dateTimeCombined}</span>
+                        {(() => {
+                          const savedM = getSavedMeetingCount(meeting, 'member');
+                          const savedG = getSavedMeetingCount(meeting, 'guest');
+                          const attFallback = Object.keys(meeting.attendance || {}).filter(k => !k.startsWith('_')).length;
+                          const displayM = savedM.value !== undefined ? savedM.value : (attFallback > 0 ? attFallback : undefined);
+                          const displayG = savedG.value;
+                          if (displayM === undefined && displayG === undefined) return null;
+                          return (
+                            <span className="text-[10px] font-bold text-neutral-300/90 whitespace-nowrap">
+                              &bull; {displayM !== undefined ? `${displayM} Members` : ''}{displayM !== undefined && displayG !== undefined ? ' · ' : ''}{displayG !== undefined ? `${displayG} Guests` : ''}
+                            </span>
+                          );
+                        })()}
+                      </div>
                       <span className={cn("px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-black uppercase tracking-wider border shrink-0", badge.color)}>
                         {badge.label}
                       </span>
@@ -4305,40 +4500,93 @@ export function Meetings() {
                   />
                 </div>
               </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Member Count</label>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider flex items-center justify-between gap-2">
+                  <span>Member Count</span>
+                  {tempMemberCount !== '' && Number(tempMemberCount) !== preparedModalMembers.length && preparedModalMembers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        countsTouchedRef.current.member = true;
+                        setTempMemberCount(preparedModalMembers.length);
+                      }}
+                      className="inline-flex items-center gap-1 text-[9px] font-bold text-emerald-400 hover:text-emerald-300 uppercase tracking-wider cursor-pointer"
+                    >
+                      <RefreshCw size={10} />
+                      <span>Use {preparedModalMembers.length}</span>
+                    </button>
+                  )}
+                </label>
                 <div className="relative">
                   <Users className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" size={14} />
                   <input
                     type="number"
                     min="0"
-                    placeholder="Enter member count"
+                    placeholder={`Actual: ${preparedModalMembers.length}`}
                     value={tempMemberCount}
                     onChange={(e) => {
+                      countsTouchedRef.current.member = true;
                       const val = e.target.value;
                       setTempMemberCount(val === '' ? '' : Math.max(0, parseInt(val, 10) || 0));
                     }}
                     className="w-full pl-9 pr-3 py-2 rounded-xl border border-white/5 bg-[#151C2E] text-white text-sm placeholder-neutral-500 focus:ring-1 focus:ring-emerald-500 outline-none"
                   />
                 </div>
+                <p className="text-[10px] text-neutral-400 font-medium">
+                  Member list: <span className="text-neutral-200 font-bold">{preparedModalMembers.length}</span> ({modalPaymentSummary.presentMembersCount} present)
+                </p>
               </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Guest Count</label>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider flex items-center justify-between gap-2">
+                  <span>Guest Count</span>
+                  {tempGuestCount !== '' && Number(tempGuestCount) !== meetingGuests.length && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        countsTouchedRef.current.guest = true;
+                        setTempGuestCount(meetingGuests.length);
+                      }}
+                      className="inline-flex items-center gap-1 text-[9px] font-bold text-emerald-400 hover:text-emerald-300 uppercase tracking-wider cursor-pointer"
+                    >
+                      <RefreshCw size={10} />
+                      <span>Use {meetingGuests.length}</span>
+                    </button>
+                  )}
+                </label>
                 <div className="relative">
                   <UserPlus className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" size={14} />
                   <input
                     type="number"
                     min="0"
-                    placeholder="Enter guest count"
+                    placeholder={`Actual: ${meetingGuests.length}`}
                     value={tempGuestCount}
                     onChange={(e) => {
+                      countsTouchedRef.current.guest = true;
                       const val = e.target.value;
                       setTempGuestCount(val === '' ? '' : Math.max(0, parseInt(val, 10) || 0));
                     }}
                     className="w-full pl-9 pr-3 py-2 rounded-xl border border-white/5 bg-[#151C2E] text-white text-sm placeholder-neutral-500 focus:ring-1 focus:ring-emerald-500 outline-none"
                   />
                 </div>
+                <p className="text-[10px] text-neutral-400 font-medium">
+                  Invited guests: <span className="text-neutral-200 font-bold">{meetingGuests.length}</span> ({modalPaymentSummary.presentGuestsCount} present)
+                </p>
               </div>
+            </div>
+
+            {/* Meeting Remarks / Notes */}
+            <div className="space-y-1.5 pt-1">
+              <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider flex items-center gap-1.5">
+                <FileText size={12} className="text-emerald-400" />
+                <span>Meeting Remarks / Notes</span>
+              </label>
+              <textarea
+                rows={3}
+                placeholder="Enter meeting remarks, decisions, attendance notes, or corrections..."
+                value={tempNotes}
+                onChange={(e) => setTempNotes(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl border border-white/5 bg-[#151C2E] text-white text-sm placeholder-neutral-500 focus:ring-1 focus:ring-emerald-500 outline-none resize-y leading-relaxed"
+              />
             </div>
           </div>
           
@@ -4518,6 +4766,7 @@ export function Meetings() {
                       <th className="py-3 px-4">Guest Name</th>
                       <th className="py-3 px-4">Guest Phone Number</th>
                       <th className="py-3 px-4">Inviter Name</th>
+                      <th className="py-3 px-4">Attendance</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5">
@@ -4531,17 +4780,40 @@ export function Meetings() {
                         guest.invited_by_name ||
                         (guest as any).inviterName ||
                         '—';
+                      const guestAttStatus = tempGuestAttendance[guest.id] || 'Pending';
 
                       return (
                         <tr key={guest.id} className="hover:bg-[#151C2E]/70 transition-colors">
-                          <td className="py-3 px-4 text-xs font-bold text-white">
+                          <td className="py-3 px-4 text-xs font-bold text-white whitespace-nowrap">
                             {guestName}
                           </td>
-                          <td className="py-3 px-4 text-xs font-medium text-neutral-300">
+                          <td className="py-3 px-4 text-xs font-medium text-neutral-300 whitespace-nowrap">
                             {guestPhone}
                           </td>
-                          <td className="py-3 px-4 text-xs font-bold text-emerald-300">
+                          <td className="py-3 px-4 text-xs font-bold text-emerald-300 whitespace-nowrap">
                             {inviterName}
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <select
+                              value={guestAttStatus}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setTempGuestAttendance(prev => ({ ...prev, [guest.id]: val }));
+                              }}
+                              aria-label={`Attendance for guest ${guestName}`}
+                              className={cn(
+                                "px-2.5 py-1.5 rounded-lg border text-[11px] font-bold uppercase tracking-wider outline-none cursor-pointer transition-colors min-w-[104px]",
+                                guestAttStatus === 'Present'
+                                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
+                                  : guestAttStatus === 'Absent'
+                                    ? "bg-red-500/10 text-red-400 border-red-500/30"
+                                    : "bg-amber-500/10 text-amber-400 border-amber-500/30"
+                              )}
+                            >
+                              <option value="Pending" className="bg-[#111827] text-white">Pending</option>
+                              <option value="Present" className="bg-[#111827] text-white">Present</option>
+                              <option value="Absent" className="bg-[#111827] text-white">Absent</option>
+                            </select>
                           </td>
                         </tr>
                       );
@@ -4582,7 +4854,21 @@ export function Meetings() {
               </div>
             </div>
           </div>
-          <div className="flex flex-wrap sm:flex-nowrap gap-3">
+          <div className="flex flex-col-reverse sm:flex-row sm:flex-nowrap gap-2.5 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                if (!isSubmitting) {
+                  setPendingSaveAction(null);
+                  setIsUpdateModalOpen(false);
+                  setError(null);
+                }
+              }}
+              disabled={isSubmitting}
+              className="px-4 py-3.5 sm:py-4 bg-[#151C2E] hover:bg-[#1C2538] text-neutral-300 border border-white/10 rounded-[12px] font-bold transition-all disabled:opacity-50 uppercase tracking-widest text-xs shrink-0 cursor-pointer"
+            >
+              Cancel
+            </button>
             {selectedMeeting && !isMeetingDone(selectedMeeting) && (
               <button
                 type="button"
@@ -4593,22 +4879,40 @@ export function Meetings() {
                 Cancel Meeting
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => handleSaveUpdate(false)}
-              disabled={isSubmitting}
-              className="flex-1 py-3.5 sm:py-4 bg-[#151C2E] hover:bg-[#1C2538] text-white border border-white/10 rounded-[12px] font-bold transition-all disabled:opacity-50 flex items-center justify-center gap-2 uppercase tracking-widest text-xs cursor-pointer"
-            >
-              {isSubmitting ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : 'Save Progress'}
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSaveUpdate(true)}
-              disabled={isSubmitting}
-              className="flex-1 py-3.5 sm:py-4 bg-primary text-white rounded-[12px] font-bold hover:bg-primary/90 transition-all disabled:opacity-50 flex items-center justify-center gap-2 uppercase tracking-widest text-xs cursor-pointer shadow-lg shadow-primary/20"
-            >
-              {isSubmitting ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : 'Submit & Complete'}
-            </button>
+            {selectedMeeting && isMeetingCompleted(selectedMeeting) ? (
+              <button
+                type="button"
+                onClick={() => setPendingSaveAction({ completeRequested: tempStatus === 'COMPLETED' })}
+                disabled={isSubmitting}
+                className="flex-1 py-3.5 sm:py-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-[12px] font-bold transition-all disabled:opacity-50 flex items-center justify-center gap-2 uppercase tracking-widest text-xs cursor-pointer shadow-lg shadow-emerald-600/20"
+              >
+                {isSubmitting ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : (
+                  <>
+                    <Save size={14} />
+                    <span>Save Changes</span>
+                  </>
+                )}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setPendingSaveAction({ completeRequested: false })}
+                  disabled={isSubmitting}
+                  className="flex-1 py-3.5 sm:py-4 bg-[#151C2E] hover:bg-[#1C2538] text-white border border-white/10 rounded-[12px] font-bold transition-all disabled:opacity-50 flex items-center justify-center gap-2 uppercase tracking-widest text-xs cursor-pointer"
+                >
+                  {isSubmitting ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : 'Save Progress'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingSaveAction({ completeRequested: true })}
+                  disabled={isSubmitting}
+                  className="flex-1 py-3.5 sm:py-4 bg-primary text-white rounded-[12px] font-bold hover:bg-primary/90 transition-all disabled:opacity-50 flex items-center justify-center gap-2 uppercase tracking-widest text-xs cursor-pointer shadow-lg shadow-primary/20"
+                >
+                  {isSubmitting ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : 'Submit & Complete'}
+                </button>
+              </>
+            )}
           </div>
         </div>
       </Modal>
@@ -5405,10 +5709,64 @@ export function Meetings() {
               </div>
             )}
 
-            {reportMeeting.notes && (
+            {(() => {
+              const rNotes = (reportMeeting as any)?.memberNotes || (reportMeeting as any)?.member_notes || {};
+              const rMeta = extractMeetingPaymentMeta(rNotes);
+              const hasStructured = hasAnyPaymentMeta(rMeta);
+              const legacyPd = String(rNotes.__paymentDetails || rNotes.__payment_details || '').trim();
+              if (!hasStructured && !legacyPd) return null;
+              return (
+                <div className="p-4 bg-[#151C2E] rounded-[12px] border border-white/5 space-y-2">
+                  <h4 className="text-xs font-bold text-neutral-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <Receipt size={13} className="text-emerald-400" />
+                    <span>Payment Details / Reference</span>
+                  </h4>
+                  {hasStructured ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                      {rMeta.receiptNumber && (
+                        <div>
+                          <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">Receipt Number</span>
+                          <span className="text-neutral-100 font-semibold break-words">{rMeta.receiptNumber}</span>
+                        </div>
+                      )}
+                      {rMeta.upiTransactionId && (
+                        <div>
+                          <span className="text-[10px] font-bold text-blue-400 uppercase tracking-wider block">UPI Transaction ID / Ref</span>
+                          <span className="text-neutral-100 font-semibold break-words">{rMeta.upiTransactionId}</span>
+                        </div>
+                      )}
+                      {rMeta.upiPaymentNote && (
+                        <div>
+                          <span className="text-[10px] font-bold text-blue-400 uppercase tracking-wider block">UPI Payment Note</span>
+                          <span className="text-neutral-200 break-words">{rMeta.upiPaymentNote}</span>
+                        </div>
+                      )}
+                      {rMeta.cashHandoverDetails && (
+                        <div>
+                          <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider block">Cash Handover Details</span>
+                          <span className="text-neutral-200 break-words">{rMeta.cashHandoverDetails}</span>
+                        </div>
+                      )}
+                      {rMeta.otherPaymentReferences && (
+                        <div className="sm:col-span-2">
+                          <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">Other Payment References</span>
+                          <span className="text-neutral-200 break-words">{rMeta.otherPaymentReferences}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-neutral-200 whitespace-pre-wrap leading-relaxed">{legacyPd}</p>
+                  )}
+                </div>
+              );
+            })()}
+
+            {(reportMeeting.notes || (reportMeeting as any)?.memberNotes?.__meetingRemarks || (reportMeeting as any)?.member_notes?.__meetingRemarks) && (
               <div className="p-4 bg-[#151C2E] rounded-[12px] border border-white/5 space-y-1">
-                <h4 className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Meeting Notes</h4>
-                <p className="text-xs text-neutral-200 whitespace-pre-wrap leading-relaxed">{reportMeeting.notes}</p>
+                <h4 className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Meeting Notes / Remarks</h4>
+                <p className="text-xs text-neutral-200 whitespace-pre-wrap leading-relaxed break-words">
+                  {reportMeeting.notes || String((reportMeeting as any)?.memberNotes?.__meetingRemarks || (reportMeeting as any)?.member_notes?.__meetingRemarks || '')}
+                </p>
               </div>
             )}
 
@@ -5422,8 +5780,8 @@ export function Meetings() {
                   }}
                   className="w-full sm:w-auto px-5 py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-[12px] font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer"
                 >
-                  <Settings size={14} />
-                  Edit Meeting Attendance
+                  <Pencil size={14} />
+                  Edit Meeting
                 </button>
               </div>
             )}
@@ -5492,10 +5850,12 @@ export function Meetings() {
 
 
 
-              {(readOnlyMeeting.description || readOnlyMeeting.notes) && (
+              {(readOnlyMeeting.description || readOnlyMeeting.notes || (readOnlyMeeting as any)?.memberNotes?.__meetingRemarks || (readOnlyMeeting as any)?.member_notes?.__meetingRemarks) && (
                 <div className="p-4 bg-[#151C2E] rounded-[16px] border border-white/5 space-y-1.5">
-                  <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Description / Agenda</p>
-                  <p className="text-xs text-neutral-300 font-medium leading-relaxed">{readOnlyMeeting.description || readOnlyMeeting.notes}</p>
+                  <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Description / Remarks</p>
+                  <p className="text-xs text-neutral-300 font-medium leading-relaxed whitespace-pre-wrap break-words">
+                    {readOnlyMeeting.description || readOnlyMeeting.notes || String((readOnlyMeeting as any)?.memberNotes?.__meetingRemarks || (readOnlyMeeting as any)?.member_notes?.__meetingRemarks || '')}
+                  </p>
                 </div>
               )}
 
@@ -5562,6 +5922,119 @@ export function Meetings() {
                 <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
               ) : (
                 'CONFIRM CANCELLATION'
+              )}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Confirm Save Meeting Changes Modal */}
+      <Modal
+        isOpen={pendingSaveAction !== null}
+        onClose={() => {
+          if (!isSubmitting) setPendingSaveAction(null);
+        }}
+        title={pendingSaveAction?.completeRequested && selectedMeeting && !isMeetingCompleted(selectedMeeting) ? 'Confirm Complete Meeting' : 'Confirm Save Changes'}
+      >
+        <div className="space-y-5">
+          <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-[14px] flex items-start gap-3 text-emerald-300">
+            <Info size={18} className="shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm font-medium leading-relaxed">
+              This will update the existing meeting record and automatically recalculate attendance, payments, wallet balances, and reports. No duplicate meeting will be created.
+            </div>
+          </div>
+
+          <div className="bg-[#151C2E] rounded-[14px] border border-white/5 p-4 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">Date</span>
+              <span className="text-white font-bold text-right">{tempDate ? formatMeetingDateDisplay(tempDate, tempTime, 'short') : '—'}</span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">Location</span>
+              <span className="text-white font-bold text-right break-words max-w-[65%]">{tempLocation || '—'}</span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">Status</span>
+              <span className="text-emerald-400 font-bold uppercase tracking-wider">
+                {pendingSaveAction?.completeRequested ? 'COMPLETED' : tempStatus}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">Member Count</span>
+              <span className="text-white font-bold">
+                {tempMemberCount === '' ? preparedModalMembers.length : Number(tempMemberCount)} Members
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">Guest Count</span>
+              <span className="text-white font-bold">
+                {tempGuestCount === '' ? meetingGuests.length : Number(tempGuestCount)} Guests
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">Present</span>
+              <span className="text-white font-bold">
+                {modalPaymentSummary.presentMembersCount} Members
+                {modalPaymentSummary.presentGuestsCount > 0 ? ` (+${modalPaymentSummary.presentGuestsCount} Guests)` : ''}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px]">Total Collected</span>
+              <span className="text-white font-bold">₹{modalPaymentSummary.totalCollected.toLocaleString()}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 text-[10px] font-bold uppercase tracking-wider pt-0.5 border-t border-white/5">
+              <span className="text-blue-400">UPI: ₹{modalPaymentSummary.totalUpiPayment.toLocaleString()}</span>
+              <span className="text-neutral-600">+</span>
+              <span className="text-amber-400">Cash: ₹{modalPaymentSummary.totalCashPayment.toLocaleString()}</span>
+              <span className="text-neutral-600">+</span>
+              <span className="text-emerald-400">Wallet: ₹{modalPaymentSummary.totalWalletPayment.toLocaleString()}</span>
+            </div>
+            {(hasAnyPaymentMeta(tempPaymentMeta) || tempPaymentDetails.trim()) && (
+              <div className="flex items-start justify-between gap-4 pt-1 border-t border-white/5">
+                <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px] shrink-0">Payment Details</span>
+                <span className="text-neutral-200 font-medium text-right break-words max-w-[65%]">
+                  {formatMeetingPaymentMeta(tempPaymentMeta) || tempPaymentDetails}
+                </span>
+              </div>
+            )}
+            {tempNotes.trim() && (
+              <div className="flex items-start justify-between gap-4 pt-1 border-t border-white/5">
+                <span className="text-neutral-400 font-semibold uppercase tracking-wider text-[10px] shrink-0">Remarks / Notes</span>
+                <span className="text-neutral-200 font-medium text-right whitespace-pre-wrap break-words max-w-[65%]">
+                  {tempNotes}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={() => setPendingSaveAction(null)}
+              className="px-4 py-2.5 rounded-[12px] bg-[#151C2E] hover:bg-[#1C2538] text-neutral-300 border border-white/10 font-bold text-xs uppercase tracking-wider transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={() => {
+                const action = pendingSaveAction;
+                setPendingSaveAction(null);
+                if (action) {
+                  void handleSaveUpdate(action.completeRequested);
+                }
+              }}
+              className="px-5 py-2.5 rounded-[12px] bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs uppercase tracking-wider transition-colors flex items-center justify-center gap-2 cursor-pointer"
+            >
+              {isSubmitting ? (
+                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+              ) : (
+                <>
+                  <Save size={14} />
+                  <span>Confirm &amp; Save</span>
+                </>
               )}
             </button>
           </div>

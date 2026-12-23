@@ -1726,7 +1726,7 @@ async function startServer() {
   // Meeting Attendance & Collection Update Endpoint
   app.post("/api/meetings/update", async (req, res) => {
     try {
-      const { meetingId, callerId, attendance, amountCollected, paymentStatus, paymentMethods, meetingAmount, memberNotes, isCompleted, guestUpdates, newGuests, date, time, location, memberCount, guestCount } = req.body || {};
+      const { meetingId, callerId, attendance, amountCollected, paymentStatus, paymentMethods, meetingAmount, memberNotes, notes, paymentDetails, paymentMeta, countsSaved, isCompleted, guestUpdates, newGuests, date, time, location, memberCount, guestCount } = req.body || {};
       if (!meetingId || !callerId) {
         return res.status(400).json({
           success: false,
@@ -1949,6 +1949,12 @@ async function startServer() {
       if (paymentStatus) updatePayload.payment_status = paymentStatus;
       if (paymentMethods) updatePayload.payment_methods = paymentMethods;
       if (meetingAmount !== undefined) updatePayload.meeting_amount = Number(meetingAmount) || 0;
+      const incomingRemarks = notes !== undefined
+        ? String(notes ?? '')
+        : (incomingNotes.__meetingRemarks !== undefined ? String(incomingNotes.__meetingRemarks ?? '') : undefined);
+      if (incomingRemarks !== undefined) updatePayload.notes = incomingRemarks;
+      if (memberCount !== undefined) updatePayload.member_count = Math.max(0, Number(memberCount) || 0);
+      if (guestCount !== undefined) updatePayload.guest_count = Math.max(0, Number(guestCount) || 0);
 
       let targetStatus = req.body.status ? String(req.body.status).toUpperCase() : undefined;
       let targetIsCompleted: boolean | undefined = isCompleted;
@@ -1975,8 +1981,25 @@ async function startServer() {
         updatePayload.is_completed = targetIsCompleted;
       }
 
-      const mCount = memberCount !== undefined ? (Number(memberCount) || 0) : existingNotes.__counts?.memberCount;
-      const gCount = guestCount !== undefined ? (Number(guestCount) || 0) : existingNotes.__counts?.guestCount;
+      const existingCountsObj = existingMeetingNotes.__counts || {};
+      const mCount = memberCount !== undefined
+        ? Math.max(0, Number(memberCount) || 0)
+        : (existingCountsObj.memberCount ?? existingCountsObj.member_count ?? existingMeetingNotes.__memberCount ?? existingMeetingNotes.__member_count ?? meeting.member_count);
+      const gCount = guestCount !== undefined
+        ? Math.max(0, Number(guestCount) || 0)
+        : (existingCountsObj.guestCount ?? existingCountsObj.guest_count ?? existingMeetingNotes.__guestCount ?? existingMeetingNotes.__guest_count ?? meeting.guest_count);
+
+      const resolvedPaymentDetails = paymentDetails !== undefined
+        ? paymentDetails
+        : (incomingNotes.__paymentDetails !== undefined
+            ? incomingNotes.__paymentDetails
+            : (existingMeetingNotes.__paymentDetails ?? existingMeetingNotes.__payment_details));
+      const resolvedPaymentMeta = paymentMeta !== undefined
+        ? paymentMeta
+        : (incomingNotes.__paymentMeta !== undefined
+            ? incomingNotes.__paymentMeta
+            : (existingMeetingNotes.__paymentMeta ?? existingMeetingNotes.__payment_meta));
+      const resolvedCountsSaved = Boolean(countsSaved || incomingNotes.__countsSaved || existingMeetingNotes.__countsSaved || memberCount !== undefined || guestCount !== undefined);
 
       updatePayload.member_notes = {
         ...existingNotes,
@@ -1987,13 +2010,17 @@ async function startServer() {
         ...(attendance ? { __attendance: attendance } : {}),
         ...(targetStatus !== undefined ? { __status: targetStatus } : {}),
         ...(targetIsCompleted !== undefined ? { __isCompleted: targetIsCompleted } : {}),
+        ...(incomingRemarks !== undefined ? { __meetingRemarks: incomingRemarks } : {}),
+        ...(resolvedPaymentDetails !== undefined ? { __paymentDetails: resolvedPaymentDetails } : {}),
+        ...(resolvedPaymentMeta !== undefined ? { __paymentMeta: resolvedPaymentMeta } : {}),
+        ...(resolvedCountsSaved ? { __countsSaved: true } : {}),
         __isCancelled: targetIsCancelled,
         __counts: {
-          memberCount: mCount !== undefined ? mCount : 0,
-          guestCount: gCount !== undefined ? gCount : 0
+          memberCount: mCount !== undefined ? Number(mCount) || 0 : 0,
+          guestCount: gCount !== undefined ? Number(gCount) || 0 : 0
         },
-        ...(mCount !== undefined ? { __memberCount: mCount } : {}),
-        ...(gCount !== undefined ? { __guestCount: gCount } : {})
+        ...(mCount !== undefined ? { __memberCount: Number(mCount) || 0 } : {}),
+        ...(gCount !== undefined ? { __guestCount: Number(gCount) || 0 } : {})
       };
 
       let updateErr: any = null;
@@ -2016,6 +2043,9 @@ async function startServer() {
         delete fallbackPayload.payment_status;
         delete fallbackPayload.payment_methods;
         delete fallbackPayload.meeting_amount;
+        delete fallbackPayload.notes;
+        delete fallbackPayload.member_count;
+        delete fallbackPayload.guest_count;
         const { data: secondData, error: secondErr } = await adminSupabase
           .from('meetings')
           .update(fallbackPayload)
