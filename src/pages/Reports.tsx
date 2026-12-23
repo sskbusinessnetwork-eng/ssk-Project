@@ -48,6 +48,7 @@ import { getDirectorySnapshot, invalidateDirectoryCache, withTimeout } from '../
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ExportSection, ReportExportPayload } from '../utils/reportExport';
 import { InlinePerformanceDrilldown } from '../components/InlinePerformanceDrilldown';
+import { TopPerformerDetailsModals } from '../components/modals/TopPerformerDetailsModals';
 import {
   computeContributorsWithRecords,
   computeEntireChapterPerformanceWithRecords,
@@ -4503,136 +4504,10 @@ export function Reports() {
           </div>
         ) : (
           <div className="space-y-4">
-            {/* Top Performance Cards with inline per-card expand/collapse */}
+            {/* Top 3 Performance Cards — existing ranking design preserved; clicking opens Member Details popup */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {topPerformanceOfTheWeek.topPerformers.map(performer => {
                 const isSelected = selectedTopPerformerId === performer.memberId;
-                const weekPeriodLabel = `Last Week (${topPerformanceOfTheWeek.dateLabel})`;
-                const performerTabs = isSelected
-                  ? [
-                      {
-                        key: 'referrals' as PerformanceMetricTabKey,
-                        label: 'Referrals Given',
-                        count: performer.referralsCount,
-                      },
-                      {
-                        key: 'business_given' as PerformanceMetricTabKey,
-                        label: 'Business Given',
-                        count: performer.businessSlipsCount,
-                        totalAmount: performer.businessAmount,
-                      },
-                      {
-                        key: 'one_to_ones' as PerformanceMetricTabKey,
-                        label: '1-to-1 Meetings',
-                        count: performer.oneToOnesCount,
-                      },
-                      {
-                        key: 'visitors' as PerformanceMetricTabKey,
-                        label: 'Visitors (Present)',
-                        count: performer.visitorsCount,
-                      },
-                      {
-                        key: 'tasks' as PerformanceMetricTabKey,
-                        label: 'Workspace Tasks',
-                        count: performer.completedTasks,
-                      },
-                    ]
-                  : [];
-
-                const performerDataset: PerformanceDetailDataset | null = !isSelected
-                  ? null
-                  : (() => {
-                      if (selectedTopPerformerTab === 'referrals') {
-                        return {
-                          key: `top-perf-ref-${performer.memberId}`,
-                          activeTab: 'referrals',
-                          title: `${performer.name} — Weekly Referral Activity`,
-                          subtitle: `${performer.businessName} • ${performer.category} • Chapter: ${performer.chapterName}`,
-                          performancePeriod: weekPeriodLabel,
-                          records: performer.referralRecords,
-                          totalCount: performer.referralsCount,
-                          totalAmount: null,
-                          showAmountColumn: performer.referralRecords.some(
-                            r => r.amount !== null && r.amount > 0
-                          ),
-                          showTotalAmount: false,
-                          showDirectionColumn: true,
-                          memberColumnLabel: 'Member Name',
-                          detailsColumnLabel: 'Referral Details',
-                          tabs: performerTabs,
-                        };
-                      }
-                      if (selectedTopPerformerTab === 'business_given') {
-                        return {
-                          key: `top-perf-biz-${performer.memberId}`,
-                          activeTab: 'business_given',
-                          title: `${performer.name} — Weekly Business Given`,
-                          subtitle: `${performer.businessName} • ${performer.category} • Chapter: ${performer.chapterName}`,
-                          performancePeriod: weekPeriodLabel,
-                          records: performer.businessRecords,
-                          totalCount: performer.businessSlipsCount,
-                          totalAmount: performer.businessAmount,
-                          showAmountColumn: true,
-                          showTotalAmount: true,
-                          showDirectionColumn: true,
-                          memberColumnLabel: 'Member Name',
-                          detailsColumnLabel: 'Business / Slip Details',
-                          tabs: performerTabs,
-                        };
-                      }
-                      if (selectedTopPerformerTab === 'one_to_ones') {
-                        return {
-                          key: `top-perf-o2o-${performer.memberId}`,
-                          activeTab: 'one_to_ones',
-                          title: `${performer.name} — Weekly 1-to-1 Meetings`,
-                          subtitle: `${performer.businessName} • ${performer.category} • Chapter: ${performer.chapterName}`,
-                          performancePeriod: weekPeriodLabel,
-                          records: performer.oneToOneRecords,
-                          totalCount: performer.oneToOnesCount,
-                          totalAmount: null,
-                          showAmountColumn: false,
-                          showTotalAmount: false,
-                          showDirectionColumn: false,
-                          memberColumnLabel: 'Member Name',
-                          detailsColumnLabel: '1-to-1 Meeting Details',
-                          tabs: performerTabs,
-                        };
-                      }
-                      if (selectedTopPerformerTab === 'visitors') {
-                        return {
-                          key: `top-perf-vis-${performer.memberId}`,
-                          activeTab: 'visitors',
-                          title: `${performer.name} — Weekly Visitors (Present)`,
-                          subtitle: `${performer.businessName} • ${performer.category} • Chapter: ${performer.chapterName}`,
-                          performancePeriod: weekPeriodLabel,
-                          records: performer.visitorRecords,
-                          totalCount: performer.visitorsCount,
-                          totalAmount: null,
-                          showAmountColumn: false,
-                          showTotalAmount: false,
-                          showDirectionColumn: true,
-                          memberColumnLabel: 'Invited By (Member)',
-                          detailsColumnLabel: 'Visitor & Meeting Details',
-                          tabs: performerTabs,
-                        };
-                      }
-                      return {
-                        key: `top-perf-tasks-${performer.memberId}`,
-                        activeTab: 'tasks',
-                        title: `${performer.name} — Weekly Workspace Tasks (${performer.completedTasks}/${performer.totalTasks} Completed)`,
-                        subtitle: `${performer.businessName} • ${performer.category} • Chapter: ${performer.chapterName}`,
-                        performancePeriod: weekPeriodLabel,
-                        records: performer.taskRecords,
-                        totalCount: performer.taskRecords.length,
-                        totalAmount: null,
-                        showAmountColumn: false,
-                        showTotalAmount: false,
-                        showDirectionColumn: true,
-                        memberColumnLabel: 'Member Name',
-                        detailsColumnLabel: 'Workspace Task & Criteria',
-                        tabs: performerTabs,
-                      };
-                    })();
 
                 return (
                   <div
@@ -4640,19 +4515,18 @@ export function Reports() {
                     className={cn(
                       'w-full bg-[#0B1220] border rounded-2xl transition-all overflow-hidden',
                       isSelected
-                        ? 'md:col-span-2 lg:col-span-3 border-amber-500/60 ring-1 ring-amber-500/30'
+                        ? 'border-amber-500/60 ring-1 ring-amber-500/30'
                         : 'border-white/5 hover:border-amber-500/30'
                     )}
                   >
                     <div
                       role="button"
                       tabIndex={0}
-                      aria-expanded={isSelected}
-                      onClick={() => selectTopPerformerSmart(performer)}
+                      onClick={() => setSelectedTopPerformerId(performer.memberId)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          selectTopPerformerSmart(performer);
+                          setSelectedTopPerformerId(performer.memberId);
                         }
                       }}
                       className={cn(
@@ -4672,37 +4546,16 @@ export function Reports() {
                             {performer.businessName} • {performer.category}
                           </span>
                           <div className="flex flex-wrap items-center gap-2 mt-2">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                selectTopPerformerSmart(performer, 'tasks');
-                              }}
-                              className="inline-flex items-center min-h-[28px] px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/20 text-[11px] sm:text-[10px] font-bold text-amber-400 hover:underline cursor-pointer tabular-nums"
-                            >
+                            <span className="inline-flex items-center min-h-[28px] px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/20 text-[11px] sm:text-[10px] font-bold text-amber-400 tabular-nums">
                               Tasks: {performer.completedTasks}/{performer.totalTasks}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                selectTopPerformerSmart(performer, 'referrals');
-                              }}
-                              className="inline-flex items-center min-h-[28px] px-2 py-0.5 rounded-md bg-[#E53935]/10 border border-[#E53935]/20 text-[11px] sm:text-[10px] font-bold text-[#E53935] hover:underline cursor-pointer tabular-nums"
-                            >
+                            </span>
+                            <span className="inline-flex items-center min-h-[28px] px-2 py-0.5 rounded-md bg-[#E53935]/10 border border-[#E53935]/20 text-[11px] sm:text-[10px] font-bold text-[#E53935] tabular-nums">
                               Refs: {performer.referralsCount}
-                            </button>
+                            </span>
                           </div>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          selectTopPerformerSmart(performer, 'tasks');
-                        }}
-                        className="flex sm:block items-center justify-between w-full sm:w-auto pt-2.5 sm:pt-0 border-t sm:border-t-0 border-white/5 text-left sm:text-right shrink-0 cursor-pointer"
-                      >
+                      <div className="flex sm:block items-center justify-between w-full sm:w-auto pt-2.5 sm:pt-0 border-t sm:border-t-0 border-white/5 text-left sm:text-right shrink-0">
                         <span className="text-[10px] font-semibold text-[#9CA3AF] uppercase sm:hidden">
                           Growth Score
                         </span>
@@ -4712,236 +4565,34 @@ export function Reports() {
                         <span className="hidden sm:block text-[10px] font-semibold text-[#9CA3AF] uppercase">
                           Growth Score
                         </span>
-                      </button>
-                    </div>
-
-                    {isSelected && performerDataset && (
-                      <div className="border-t border-amber-500/20 p-3.5 sm:p-5 md:p-6 space-y-4 sm:space-y-5 bg-[#0B1220]">
-                        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-white/5">
-                          <div className="flex items-start gap-3 sm:gap-4 min-w-0 flex-1">
-                            <div className="relative shrink-0">
-                              {performer.photoURL ? (
-                                <img
-                                  src={performer.photoURL}
-                                  alt={performer.name}
-                                  className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl object-cover border-2 border-amber-500/40"
-                                  referrerPolicy="no-referrer"
-                                />
-                              ) : (
-                                <div className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/15 border-2 border-amber-500/30 flex items-center justify-center text-amber-400 text-base sm:text-xl font-black">
-                                  {performer.name
-                                    .split(' ')
-                                    .filter(Boolean)
-                                    .slice(0, 2)
-                                    .map(part => part[0]?.toUpperCase())
-                                    .join('')}
-                                </div>
-                              )}
-                              <span className="absolute -top-1.5 -right-1.5 sm:-top-2 sm:-right-2 px-1.5 sm:px-2 py-0.5 rounded-lg bg-amber-500 text-neutral-950 text-[10px] font-black shadow">
-                                #{performer.rank}
-                              </span>
-                            </div>
-
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                                  Top Performer of the Week
-                                </span>
-                                <span
-                                  className={cn(
-                                    'px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border',
-                                    performer.statusColor
-                                  )}
-                                >
-                                  {performer.status}
-                                </span>
-                              </div>
-                              <h3 className="text-lg sm:text-2xl font-black text-white mt-1.5 leading-snug break-words">
-                                {performer.name}
-                              </h3>
-                              <p className="text-xs font-semibold text-[#9CA3AF] leading-relaxed mt-1 break-words">
-                                {performer.businessName
-                                  ? `${performer.businessName} • `
-                                  : ''}
-                                Category: {performer.category} • Chapter: {performer.chapterName}
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 w-full md:w-auto shrink-0">
-                            {/* Growth Score Badge */}
-                            <div className="bg-[#111827] border border-emerald-500/30 rounded-2xl px-4 sm:px-5 py-3 sm:py-3.5 flex items-center justify-between gap-4 flex-1 sm:flex-none">
-                              <div className="min-w-0">
-                                <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
-                                  Growth Score
-                                </span>
-                                <span className="text-2xl sm:text-3xl font-black text-emerald-400 mt-0.5 block tabular-nums">
-                                  {performer.growthScore}%
-                                </span>
-                                <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block">
-                                  Tasks: {performer.completedTasks} /{' '}
-                                  {performer.totalTasks} completed
-                                </span>
-                              </div>
-                              <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
-                                <TrendingUp size={22} />
-                              </div>
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTopPerformerId(null)}
-                              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-neutral-200 hover:text-white transition-colors cursor-pointer shrink-0"
-                            >
-                              <X size={14} />
-                              <span>Close</span>
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Clickable Weekly Metric Counts — Single Column on Mobile */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTopPerformerTab('tasks')}
-                            className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
-                              selectedTopPerformerTab === 'tasks'
-                                ? 'border-amber-500/60 ring-1 ring-amber-500/30'
-                                : 'border-white/5 hover:border-amber-500/35'
-                            )}
-                          >
-                            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
-                              Tasks Completed
-                            </span>
-                            <span className="text-lg sm:text-xl font-black text-amber-400 mt-1 block tabular-nums">
-                              {performer.completedTasks} / {performer.totalTasks}
-                            </span>
-                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Tap to view tasks
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTopPerformerTab('referrals')}
-                            className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
-                              selectedTopPerformerTab === 'referrals'
-                                ? 'border-[#E53935]/60 ring-1 ring-[#E53935]/30'
-                                : 'border-white/5 hover:border-[#E53935]/35'
-                            )}
-                          >
-                            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
-                              Referrals Given
-                            </span>
-                            <span className="text-lg sm:text-xl font-black text-[#E53935] mt-1 block tabular-nums">
-                              {performer.referralsCount}
-                            </span>
-                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Tap to view referrals
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTopPerformerTab('business_given')}
-                            className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
-                              selectedTopPerformerTab === 'business_given'
-                                ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
-                                : 'border-white/5 hover:border-emerald-500/35'
-                            )}
-                          >
-                            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
-                              Business Given
-                            </span>
-                            <span className="text-lg sm:text-xl font-black text-emerald-400 mt-1 block tabular-nums break-words">
-                              ₹{performer.businessAmount.toLocaleString('en-IN')}
-                            </span>
-                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              {performer.businessSlipsCount} {performer.businessSlipsCount === 1 ? 'slip' : 'slips'} • Tap to view
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTopPerformerTab('one_to_ones')}
-                            className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] transition-all cursor-pointer',
-                              selectedTopPerformerTab === 'one_to_ones'
-                                ? 'border-purple-500/60 ring-1 ring-purple-500/30'
-                                : 'border-white/5 hover:border-purple-500/35'
-                            )}
-                          >
-                            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
-                              1-to-1 Meetings
-                            </span>
-                            <span className="text-lg sm:text-xl font-black text-purple-400 mt-1 block tabular-nums">
-                              {performer.oneToOnesCount}
-                            </span>
-                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Tap to view 1-to-1s
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTopPerformerTab('visitors')}
-                            className={cn(
-                              'text-left bg-[#111827] border rounded-xl p-3.5 min-h-[72px] sm:col-span-2 md:col-span-1 transition-all cursor-pointer',
-                              selectedTopPerformerTab === 'visitors'
-                                ? 'border-blue-500/60 ring-1 ring-blue-500/30'
-                                : 'border-white/5 hover:border-blue-500/35'
-                            )}
-                          >
-                            <span className="text-[10px] font-extrabold text-[#9CA3AF] uppercase tracking-wider block">
-                              Visitors (Present)
-                            </span>
-                            <span className="text-lg sm:text-xl font-black text-blue-400 mt-1 block tabular-nums">
-                              {performer.visitorsCount}
-                            </span>
-                            <span className="text-[11px] sm:text-[10px] font-semibold text-[#9CA3AF] block mt-0.5">
-                              Tap to view visitors
-                            </span>
-                          </button>
-                        </div>
-
-                        {/* Detailed Weekly Activity Table for Selected Member */}
-                        <InlinePerformanceDrilldown
-                          embedded
-                          dataset={performerDataset}
-                          onClose={() => setSelectedTopPerformerId(null)}
-                          onSelectTab={(tab) => {
-                            if (
-                              tab === 'referrals' ||
-                              tab === 'business_given' ||
-                              tab === 'one_to_ones' ||
-                              tab === 'visitors' ||
-                              tab === 'tasks'
-                            ) {
-                              setSelectedTopPerformerTab(tab);
-                            }
-                          }}
-                          accentColor={
-                            selectedTopPerformerTab === 'business_given'
-                              ? 'emerald'
-                              : selectedTopPerformerTab === 'one_to_ones'
-                                ? 'purple'
-                                : selectedTopPerformerTab === 'visitors'
-                                  ? 'blue'
-                                  : selectedTopPerformerTab === 'tasks'
-                                    ? 'amber'
-                                    : 'red'
-                          }
-                          generatedBy={profile?.name || 'Member'}
-                        />
                       </div>
-                    )}
+                    </div>
                   </div>
                 );
               })}
             </div>
+
+            <TopPerformerDetailsModals
+              performer={
+                selectedTopPerformerId
+                  ? topPerformanceOfTheWeek.topPerformers.find(
+                      (p) => p.memberId === selectedTopPerformerId
+                    ) || null
+                  : null
+              }
+              weekStart={lastCompletedWeekRangeInfo.start}
+              weekEnd={lastCompletedWeekRangeInfo.end}
+              dateLabel={topPerformanceOfTheWeek.dateLabel}
+              ctx={contributorHelpersCtx}
+              rankBadgeStyle={
+                getRankBadgeStyle(
+                  topPerformanceOfTheWeek.topPerformers.find(
+                    (p) => p.memberId === selectedTopPerformerId
+                  )?.rank || 1
+                )
+              }
+              onClose={() => setSelectedTopPerformerId(null)}
+            />
           </div>
         )}
       </section>
