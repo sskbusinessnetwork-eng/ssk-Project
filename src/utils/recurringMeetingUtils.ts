@@ -438,3 +438,81 @@ export function getMeetingExactDateTime(meeting: { date?: any; time?: string } |
   return new Date();
 }
 
+/**
+ * Sorts non-done (upcoming & pending) meetings for the Member view:
+ * 1. Nearest upcoming meeting (closest future date/time >= nowMs, not explicitly Pending) first, ascending.
+ * 2. Pending meetings (past due or explicitly Pending) afterwards, most recent first.
+ * Preserves all records without hiding or dropping any meeting.
+ */
+export function sortMemberUpcomingAndPendingMeetings<
+  T extends {
+    date?: any;
+    time?: string;
+    status?: any;
+    isCompleted?: any;
+    is_completed?: any;
+    isCancelled?: any;
+    is_cancelled?: any;
+    memberNotes?: any;
+    member_notes?: any;
+  }
+>(meetings: T[], nowMs: number = Date.now()): T[] {
+  const isPendingItem = (m: T): boolean => {
+    const notes = m.memberNotes || m.member_notes || {};
+    const statusStr = String(notes.__status || m.status || '').trim().toUpperCase();
+    if (statusStr === 'PENDING') return true;
+    if (!m.date) return false;
+    const ts = getMeetingTimestampInIST(m.date, m.time || '07:30');
+    return ts > 0 && ts < nowMs;
+  };
+
+  return [...meetings].sort((a, b) => {
+    const aPending = isPendingItem(a);
+    const bPending = isPendingItem(b);
+
+    if (aPending !== bPending) {
+      return aPending ? 1 : -1;
+    }
+
+    const aTs = getMeetingTimestampInIST(a.date, a.time || '07:30');
+    const bTs = getMeetingTimestampInIST(b.date, b.time || '07:30');
+
+    // Upcoming meetings: nearest future date first (ascending)
+    if (!aPending) {
+      return aTs - bTs;
+    }
+
+    // Pending meetings: most recent pending date first (descending)
+    return bTs - aTs;
+  });
+}
+
+/**
+ * Returns true for Member accounts (excluding Master Admin and Chapter Admin accounts).
+ * Members who hold chapter positions (President / VP / Treasurer) still have role === 'MEMBER'
+ * and should receive the Member collapsible Upcoming & Pending Meetings view.
+ */
+export function isMemberUpcomingDashboardRole(
+  profile: { role?: string; position?: string; chapter_position?: string } | null | undefined
+): boolean {
+  if (!profile) return true;
+  const role = String(profile.role || '').toUpperCase().trim();
+  if (role === 'MASTER_ADMIN' || role === 'CHAPTER_ADMIN') return false;
+  const pos = String(profile.position || profile.chapter_position || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[\s-]+/g, '_');
+  if (pos === 'chapter_admin') return false;
+  return true;
+}
+
+/**
+ * Returns the exact list of Upcoming & Pending meetings to render for a Member:
+ * - When expanded is false (default): ONLY the single nearest upcoming/pending meeting.
+ * - When expanded is true: all sorted Upcoming & Pending meetings.
+ */
+export function getMemberUpcomingMeetingsDisplay<T>(sortedMeetings: T[], isExpanded: boolean): T[] {
+  if (!Array.isArray(sortedMeetings) || sortedMeetings.length === 0) return [];
+  return isExpanded ? sortedMeetings : sortedMeetings.slice(0, 1);
+}
+

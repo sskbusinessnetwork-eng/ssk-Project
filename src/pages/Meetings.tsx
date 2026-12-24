@@ -9,6 +9,8 @@ import {
   UserPlus, 
   Clock, 
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Users,
   MapPin,
   FileText,
@@ -67,7 +69,10 @@ import {
   isMeetingUpcomingInIST,
   isSameMeetingDate,
   formatMeetingDateDisplay,
-  getMeetingExactDateTime
+  getMeetingExactDateTime,
+  sortMemberUpcomingAndPendingMeetings,
+  isMemberUpcomingDashboardRole,
+  getMemberUpcomingMeetingsDisplay
 } from '../utils/recurringMeetingUtils';
 import {
   MEETING_UPI_QR_IMAGE_URL,
@@ -697,6 +702,7 @@ export function Meetings() {
 
   const [currentTime, setCurrentTime] = useState(new Date());
   const [showAllFutureMeetings, setShowAllFutureMeetings] = useState(false);
+  const [isMemberUpcomingExpanded, setIsMemberUpcomingExpanded] = useState(false);
 
   const [chaptersMap, setChaptersMap] = useState<Record<string, any>>({});
   const [chaptersList, setChaptersList] = useState<any[]>([]);
@@ -715,7 +721,12 @@ export function Meetings() {
   // --- 2. Roles & Active Chapter ID ---
   const isChapterAdmin = isChapterLeaderRole(profile);
   const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
+  const isMemberUpcomingView = isMemberUpcomingDashboardRole(profile);
   const isPending = profile?.membershipStatus === 'PENDING' && !isMasterAdmin;
+
+  useEffect(() => {
+    setIsMemberUpcomingExpanded(false);
+  }, [profile?.uid, profile?.id, profile?.role]);
 
   const userChapId = profile?.chapter_id || (profile as any)?.chapterId;
   const activeChapterId = isMasterAdmin ? selectedAdminId : userChapId;
@@ -2792,6 +2803,17 @@ export function Meetings() {
   
   const totalUpcomingPages = Math.ceil(upcomingTableMeetings.length / upcomingPerPage);
 
+  const memberUpcomingMeetings = React.useMemo(() => {
+    return sortMemberUpcomingAndPendingMeetings(upcomingTableMeetings);
+  }, [upcomingTableMeetings]);
+
+  const displayedUpcomingMeetings = React.useMemo(() => {
+    if (!isMemberUpcomingView) {
+      return paginatedUpcomingTableMeetings;
+    }
+    return getMemberUpcomingMeetingsDisplay(memberUpcomingMeetings, isMemberUpcomingExpanded);
+  }, [isMemberUpcomingView, isMemberUpcomingExpanded, memberUpcomingMeetings, paginatedUpcomingTableMeetings]);
+
   const configuredModalMeetingAmt = useMemo(() => {
     if (tempMeetingAmount !== '' && tempMeetingAmount !== undefined) {
       return Number(tempMeetingAmount) || 0;
@@ -4038,7 +4060,7 @@ export function Meetings() {
           {upcomingTableMeetings.length > 0 ? (
             <div className="w-full space-y-4">
               <div className="flex flex-col gap-3 sm:gap-4 w-full">
-              {paginatedUpcomingTableMeetings.map((meeting) => {
+              {displayedUpcomingMeetings.map((meeting) => {
                 const dateFormatted = meeting.date ? formatMeetingDateDisplay(meeting.date, meeting.time, 'standard') : 'N/A';
                 const timeFormatted = formatTime12h(meeting.time || '07:30');
                 const canUpdate = canUserUpdateMeeting(meeting);
@@ -4164,8 +4186,31 @@ export function Meetings() {
               })}
             </div>
 
-              {/* Pagination */}
-              {totalUpcomingPages > 1 && (
+              {/* Member View More / View Less toggle */}
+              {isMemberUpcomingView && memberUpcomingMeetings.length > 1 && (
+                <div className="flex justify-center sm:justify-start pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsMemberUpcomingExpanded(prev => !prev)}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#151C2E] hover:bg-[#1C2538] text-white border border-white/10 hover:border-primary/40 text-xs font-bold uppercase tracking-wider transition-all cursor-pointer shadow-sm"
+                  >
+                    {isMemberUpcomingExpanded ? (
+                      <>
+                        <ChevronUp size={15} className="text-primary" />
+                        <span>View Less</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown size={15} className="text-primary" />
+                        <span>View More</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {/* Pagination (Admins Only) */}
+              {!isMemberUpcomingView && totalUpcomingPages > 1 && (
                 <div className="border-t border-white/5 px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#151C2E]/30">
                   <span className="text-[11px] text-neutral-400">
                     Showing {(upcomingPage - 1) * upcomingPerPage + 1} to {Math.min(upcomingPage * upcomingPerPage, upcomingTableMeetings.length)} of {upcomingTableMeetings.length} meetings
