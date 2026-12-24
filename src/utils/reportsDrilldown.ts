@@ -17,6 +17,7 @@ import {
   deduplicateGuests,
   deduplicateReferrals,
   formatReferralReference,
+  isDeletedOrArchivedUser,
   resolveSlipAmount,
 } from './referralAnalytics';
 
@@ -80,6 +81,7 @@ export interface ContributorHelpersContext {
   loggedInChapterObj?: any;
   chapters: any[];
   usersByIdMap: Map<string, any>;
+  allUsersByIdMap?: Map<string, any>;
   chaptersByIdMap: Map<string, any>;
   scopedChapterMembers: any[];
   scopedChapterMemberIdsSet: Set<string>;
@@ -127,14 +129,22 @@ function resolveChapterLabelFromId(
 function resolveMemberSnapshot(
   rawUserId: string,
   ctx: ContributorHelpersContext,
-  fallbackName: string = 'Member',
+  fallbackName: string = 'Unavailable Member',
   fallbackChapterName: string = 'Not Available'
 ) {
   const cleanId = String(rawUserId || '').trim();
-  const u = cleanId ? ctx.usersByIdMap.get(cleanId) : undefined;
+  const u = cleanId
+    ? ctx.usersByIdMap.get(cleanId) || ctx.allUsersByIdMap?.get(cleanId)
+    : undefined;
   const canonicalId = u ? String(u.uid || u.id || cleanId).trim() : cleanId;
   const name = u
-    ? getCleanFullName(u.name || u.full_name || u.displayName || fallbackName)
+    ? (() => {
+        const clean = getCleanFullName(u.name || u.full_name || u.displayName || '');
+        if (clean && !['member', 'unknown member', 'unknown'].includes(clean.toLowerCase())) {
+          return isDeletedOrArchivedUser(u) ? `${clean} (Unavailable)` : clean;
+        }
+        return isDeletedOrArchivedUser(u) ? 'Unavailable Member' : ctx.resolveMemberName(cleanId, fallbackName);
+      })()
     : ctx.resolveMemberName(cleanId, fallbackName);
   const { companyName, businessCategory } = resolveMemberCompanyAndCategory(u);
   const resolvedChapId = u ? ctx.resolveUserChapterId(u) : '';
@@ -689,8 +699,8 @@ export function computeContributorsWithRecords(params: {
       const meta = getMemberMeta(memberId);
       const receiverRawId = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim();
       const receiverName = receiverRawId
-        ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Member')
-        : String(r.receiverName || r.receiver_name || 'Member');
+        ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Unavailable Member')
+        : String(r.receiverName || r.receiver_name || 'Unavailable Member');
       const leadName = String(r.contact_name || r.contactName || r.customer_name || 'N/A').trim();
       const leadPhone = String(r.contact_phone || r.contactPhone || r.customer_mobile || '').trim();
       const req = String(r.business_requirement || r.requirement || '').trim();
@@ -698,7 +708,8 @@ export function computeContributorsWithRecords(params: {
       const refAmt = Number(r.business_amount || r.businessAmount || 0);
       const { dateStr, rawDateMs } = formatRecordDateDMY(rDate);
       const details = [
-        `To: ${receiverName}`,
+        `Referred By: ${meta.name}`,
+        `Referred To: ${receiverName}`,
         `Lead: ${leadName}${leadPhone ? ` (${leadPhone})` : ''}`,
         req ? `Req: ${req}` : '',
         refCode !== 'N/A' ? `Ref: ${refCode}` : '',
@@ -786,7 +797,30 @@ export function computeContributorsWithRecords(params: {
       const receiverRawId = linkedRef
         ? String(linkedRef.toUserId || linkedRef.to_user_id || linkedRef.receiver_id || '')
         : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '');
-      const receivedByName = receiverRawId ? ctx.resolveMemberName(receiverRawId) : 'Member';
+      const receivedByName = receiverRawId
+        ? ctx.resolveMemberName(
+            receiverRawId,
+            linkedRef?.receiverName || linkedRef?.receiver_name || s.fromUserName || s.sender_name || 'Unavailable Member'
+          )
+        : 'Unavailable Member';
+      const slipGivenById = String(
+        s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || linkedRef?.toUserId || linkedRef?.to_user_id || linkedRef?.receiver_id || ''
+      ).trim();
+      const slipReceivedById = String(
+        s.toUserId || s.to_user_id || s.receiver_id || linkedRef?.fromUserId || linkedRef?.from_user_id || linkedRef?.sender_id || ''
+      ).trim();
+      const tysGivenByName = slipGivenById
+        ? ctx.resolveMemberName(
+            slipGivenById,
+            s.fromUserName || s.sender_name || linkedRef?.receiverName || linkedRef?.receiver_name || 'Unavailable Member'
+          )
+        : 'Unavailable Member';
+      const tysReceivedByName = slipReceivedById
+        ? ctx.resolveMemberName(
+            slipReceivedById,
+            s.toUserName || s.receiver_name || linkedRef?.senderName || linkedRef?.sender_name || 'Unavailable Member'
+          )
+        : 'Unavailable Member';
       const parsedSlipDate = parseSafeDate(sDate);
       const { dateStr, rawDateMs } = formatRecordDateDMY(sDate);
       const customerName = String(
@@ -824,7 +858,8 @@ export function computeContributorsWithRecords(params: {
       });
 
       const details = [
-        `Given To: ${receivedByName}`,
+        `Given By (TYS): ${tysGivenByName}`,
+        `Received By (TYS): ${tysReceivedByName}`,
         `Customer: ${customerName}`,
         refCode !== 'N/A' ? `Ref: ${refCode}` : '',
         desc || '',
@@ -1194,13 +1229,13 @@ export function computeEntireChapterPerformanceWithRecords(params: {
     const senderSnap = resolveMemberSnapshot(
       fromId,
       ctx,
-      r.senderName || r.sender_name || 'Member',
+      r.senderName || r.sender_name || 'Unavailable Member',
       resolveChapterLabelFromId(String(r.chapter_id || r.chapterId || '').trim(), ctx.chaptersByIdMap)
     );
     const receiverRawId = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim();
     const receiverName = receiverRawId
-      ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Member')
-      : String(r.receiverName || r.receiver_name || 'Member');
+      ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Unavailable Member')
+      : String(r.receiverName || r.receiver_name || 'Unavailable Member');
     const leadName = String(r.contact_name || r.contactName || r.customer_name || 'N/A').trim();
     const leadPhone = String(r.contact_phone || r.contactPhone || r.customer_mobile || '').trim();
     const req = String(r.business_requirement || r.requirement || '').trim();
@@ -1208,7 +1243,8 @@ export function computeEntireChapterPerformanceWithRecords(params: {
     const refAmt = Number(r.business_amount || r.businessAmount || 0);
     const { dateStr, rawDateMs } = formatRecordDateDMY(rDate);
     const details = [
-      `To: ${receiverName}`,
+      `Referred By: ${senderSnap.name}`,
+      `Referred To: ${receiverName}`,
       `Lead: ${leadName}${leadPhone ? ` (${leadPhone})` : ''}`,
       req ? `Req: ${req}` : '',
       refCode !== 'N/A' ? `Ref: ${refCode}` : '',
@@ -1267,13 +1303,27 @@ export function computeEntireChapterPerformanceWithRecords(params: {
     const giverSnap = resolveMemberSnapshot(
       giverId,
       ctx,
-      linkedRef?.senderName || s.toUserName || 'Member',
+      linkedRef?.senderName || s.toUserName || 'Unavailable Member',
       resolveChapterLabelFromId(String(s.chapter_id || s.chapterId || '').trim(), ctx.chaptersByIdMap)
     );
-    const receiverRawId = linkedRef
-      ? String(linkedRef.toUserId || linkedRef.to_user_id || linkedRef.receiver_id || '').trim()
-      : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim();
-    const receivedByName = receiverRawId ? ctx.resolveMemberName(receiverRawId) : 'Member';
+    const slipGivenById = String(
+      s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || linkedRef?.toUserId || linkedRef?.to_user_id || linkedRef?.receiver_id || ''
+    ).trim();
+    const slipReceivedById = String(
+      s.toUserId || s.to_user_id || s.receiver_id || linkedRef?.fromUserId || linkedRef?.from_user_id || linkedRef?.sender_id || ''
+    ).trim();
+    const tysGivenByName = slipGivenById
+      ? ctx.resolveMemberName(
+          slipGivenById,
+          s.fromUserName || s.sender_name || linkedRef?.receiverName || linkedRef?.receiver_name || 'Unavailable Member'
+        )
+      : 'Unavailable Member';
+    const tysReceivedByName = slipReceivedById
+      ? ctx.resolveMemberName(
+          slipReceivedById,
+          s.toUserName || s.receiver_name || linkedRef?.senderName || linkedRef?.sender_name || 'Unavailable Member'
+        )
+      : 'Unavailable Member';
     const customerName = String(
       s.customer_name ||
         s.customerName ||
@@ -1296,7 +1346,8 @@ export function computeEntireChapterPerformanceWithRecords(params: {
     const refCode = formatReferralReference(refId);
     const { dateStr, rawDateMs } = formatRecordDateDMY(sDate);
     const details = [
-      `Given To: ${receivedByName}`,
+      `Given By (TYS): ${tysGivenByName}`,
+      `Received By (TYS): ${tysReceivedByName}`,
       `Customer: ${customerName}`,
       refCode !== 'N/A' ? `Ref: ${refCode}` : '',
       desc || '',
@@ -1559,13 +1610,13 @@ export function computeWeeklyChapterWithRecords(params: {
     const senderSnap = resolveMemberSnapshot(
       fromId,
       ctx,
-      r.senderName || r.sender_name || 'Member',
+      r.senderName || r.sender_name || 'Unavailable Member',
       chapterFallback
     );
     const receiverRawId = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim();
     const receiverName = receiverRawId
-      ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Member')
-      : String(r.receiverName || r.receiver_name || 'Member');
+      ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Unavailable Member')
+      : String(r.receiverName || r.receiver_name || 'Unavailable Member');
     const leadName = String(r.contact_name || r.contactName || r.customer_name || 'N/A').trim();
     const leadPhone = String(r.contact_phone || r.contactPhone || r.customer_mobile || '').trim();
     const req = String(r.business_requirement || r.requirement || '').trim();
@@ -1573,7 +1624,8 @@ export function computeWeeklyChapterWithRecords(params: {
     const refAmt = Number(r.business_amount || r.businessAmount || 0);
     const { dateStr, rawDateMs } = formatRecordDateDMY(rawDate);
     const details = [
-      `To: ${receiverName}`,
+      `Referred By: ${senderSnap.name}`,
+      `Referred To: ${receiverName}`,
       `Lead: ${leadName}${leadPhone ? ` (${leadPhone})` : ''}`,
       req ? `Req: ${req}` : '',
       refCode !== 'N/A' ? `Ref: ${refCode}` : '',
@@ -1645,13 +1697,27 @@ export function computeWeeklyChapterWithRecords(params: {
     const giverSnap = resolveMemberSnapshot(
       giverId,
       ctx,
-      linkedRef?.senderName || s.toUserName || 'Member',
+      linkedRef?.senderName || s.toUserName || 'Unavailable Member',
       chapterFallback
     );
-    const receiverId = linkedRef
-      ? String(linkedRef.toUserId || linkedRef.to_user_id || linkedRef.receiver_id || '').trim()
-      : fromId;
-    const receiverName = receiverId ? ctx.resolveMemberName(receiverId) : 'Member';
+    const slipGivenById = String(
+      fromId || linkedRef?.toUserId || linkedRef?.to_user_id || linkedRef?.receiver_id || ''
+    ).trim();
+    const slipReceivedById = String(
+      toId || linkedRef?.fromUserId || linkedRef?.from_user_id || linkedRef?.sender_id || ''
+    ).trim();
+    const tysGivenByName = slipGivenById
+      ? ctx.resolveMemberName(
+          slipGivenById,
+          s.fromUserName || s.sender_name || linkedRef?.receiverName || linkedRef?.receiver_name || 'Unavailable Member'
+        )
+      : 'Unavailable Member';
+    const tysReceivedByName = slipReceivedById
+      ? ctx.resolveMemberName(
+          slipReceivedById,
+          s.toUserName || s.receiver_name || linkedRef?.senderName || linkedRef?.sender_name || 'Unavailable Member'
+        )
+      : 'Unavailable Member';
     const customerName = String(
       s.customer_name ||
         s.customerName ||
@@ -1674,7 +1740,8 @@ export function computeWeeklyChapterWithRecords(params: {
     const refCode = formatReferralReference(refId);
     const { dateStr, rawDateMs } = formatRecordDateDMY(rawDate);
     const details = [
-      `Given To: ${receiverName}`,
+      `Given By (TYS): ${tysGivenByName}`,
+      `Received By (TYS): ${tysReceivedByName}`,
       `Customer: ${customerName}`,
       refCode !== 'N/A' ? `Ref: ${refCode}` : '',
       desc || '',
@@ -2164,8 +2231,8 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
       referralsCount += 1;
       const receiverRawId = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim();
       const receiverName = receiverRawId
-        ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Member')
-        : String(r.receiverName || r.receiver_name || 'Member');
+        ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Unavailable Member')
+        : String(r.receiverName || r.receiver_name || 'Unavailable Member');
       const leadName = String(r.contact_name || r.contactName || r.customer_name || 'N/A').trim();
       const leadPhone = String(r.contact_phone || r.contactPhone || r.customer_mobile || '').trim();
       const req = String(r.business_requirement || r.requirement || '').trim();
@@ -2173,7 +2240,8 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
       const refAmt = Number(r.business_amount || r.businessAmount || 0);
       const { dateStr, rawDateMs } = formatRecordDateDMY(rDate);
       const details = [
-        `To: ${receiverName}`,
+        `Referred By: ${memberName}`,
+        `Referred To: ${receiverName}`,
         `Lead: ${leadName}${leadPhone ? ` (${leadPhone})` : ''}`,
         req ? `Req: ${req}` : '',
         refCode !== 'N/A' ? `Ref: ${refCode}` : '',
@@ -2225,10 +2293,24 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
       seenSlipKeys.add(key);
 
       businessAmount += val;
-      const receiverId = linkedRef
-        ? String(linkedRef.toUserId || linkedRef.to_user_id || linkedRef.receiver_id || '').trim()
-        : String(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || '').trim();
-      const receiverName = receiverId ? ctx.resolveMemberName(receiverId) : 'Member';
+      const slipGivenById = String(
+        s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id || linkedRef?.toUserId || linkedRef?.to_user_id || linkedRef?.receiver_id || ''
+      ).trim();
+      const slipReceivedById = String(
+        s.toUserId || s.to_user_id || s.receiver_id || linkedRef?.fromUserId || linkedRef?.from_user_id || linkedRef?.sender_id || ''
+      ).trim();
+      const tysGivenByName = slipGivenById
+        ? ctx.resolveMemberName(
+            slipGivenById,
+            s.fromUserName || s.sender_name || linkedRef?.receiverName || linkedRef?.receiver_name || 'Unavailable Member'
+          )
+        : 'Unavailable Member';
+      const tysReceivedByName = slipReceivedById
+        ? ctx.resolveMemberName(
+            slipReceivedById,
+            s.toUserName || s.receiver_name || linkedRef?.senderName || linkedRef?.sender_name || 'Unavailable Member'
+          )
+        : 'Unavailable Member';
       const customerName = String(
         s.customer_name ||
           s.customerName ||
@@ -2251,7 +2333,8 @@ export function computeTopPerformanceOfWeekWithRecords(params: {
       const refCode = formatReferralReference(refId);
       const { dateStr, rawDateMs } = formatRecordDateDMY(sDate);
       const details = [
-        `Given To: ${receiverName}`,
+        `Given By (TYS): ${tysGivenByName}`,
+        `Received By (TYS): ${tysReceivedByName}`,
         `Customer: ${customerName}`,
         refCode !== 'N/A' ? `Ref: ${refCode}` : '',
         desc || '',

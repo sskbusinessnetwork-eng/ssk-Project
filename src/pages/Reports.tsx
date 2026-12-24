@@ -14,7 +14,12 @@ import { getISTDayBounds, calculateMemberGrowthScoreData } from '../utils/growth
 import { getISTNow, isSameMeetingDate, isMeetingCancelled } from '../utils/recurringMeetingUtils';
 import { isMemberActive } from '../utils/memberStatus';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
-import { deduplicateById, deduplicateGuests, deduplicateReferrals } from '../utils/referralAnalytics';
+import {
+  deduplicateById,
+  deduplicateGuests,
+  deduplicateReferrals,
+  isDeletedOrArchivedUser,
+} from '../utils/referralAnalytics';
 import { getCleanFullName, getDisplayPosition } from '../utils/authUtils';
 import {
   isExcludedAdminMember,
@@ -233,6 +238,7 @@ export function Reports() {
 
   // Supabase Data States
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [allDirectoryUsers, setAllDirectoryUsers] = useState<UserProfile[]>([]);
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [referrals, setReferrals] = useState<Referral[]>([]);
@@ -478,6 +484,21 @@ export function Reports() {
         loadedUsers = await databaseService.list<UserProfile>('users');
       }
       setUsers(loadedUsers || []);
+      if (snapshot.allUsers && snapshot.allUsers.length > 0) {
+        const mappedAll = snapshot.allUsers.map((u: any) => ({
+          ...u,
+          uid: String(u.uid || u.id || ''),
+          id: String(u.id || u.uid || ''),
+          name: u.name || u.full_name || u.displayName || 'Unavailable Member',
+          chapter_id: u.chapter_id || u.chapterId || '',
+          adminId: u.admin_id || u.adminId || '',
+          membershipStatus: u.membership_status || u.membershipStatus || u.status || '',
+          status: u.status || u.membership_status || u.membershipStatus || ''
+        })) as UserProfile[];
+        setAllDirectoryUsers(mappedAll);
+      } else {
+        setAllDirectoryUsers(loadedUsers || []);
+      }
 
       // 2. Chapters
       let loadedChapters: Chapter[] = [];
@@ -677,6 +698,20 @@ export function Reports() {
     return map;
   }, [users]);
 
+  // Complete lookup map including deleted/archived users for historical referral & TYS name resolution
+  const allUsersLookupMap = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    allDirectoryUsers.forEach(u => {
+      if (u.id) map.set(String(u.id).trim(), u);
+      if (u.uid) map.set(String(u.uid).trim(), u);
+    });
+    users.forEach(u => {
+      if (u.id) map.set(String(u.id).trim(), u);
+      if (u.uid) map.set(String(u.uid).trim(), u);
+    });
+    return map;
+  }, [allDirectoryUsers, users]);
+
   const chaptersByIdMap = useMemo(() => {
     const map = new Map<string, Chapter>();
     chapters.forEach(c => {
@@ -848,16 +883,28 @@ export function Reports() {
 
   const resolveMemberName = useCallback(
     (id?: string | null, fallback?: string): string => {
-      if (!id) return fallback ? getCleanFullName(fallback) : 'Member';
-      const u = usersByIdMap.get(String(id).trim());
+      const cleanFallback = fallback ? getCleanFullName(fallback) : '';
+      const resolvedFallback =
+        cleanFallback &&
+        !['member', 'unknown member', 'unknown', 'referrer', 'recipient', 'sender', 'receiver'].includes(
+          cleanFallback.toLowerCase()
+        )
+          ? cleanFallback
+          : 'Unavailable Member';
+      if (!id) return resolvedFallback;
+      const key = String(id).trim();
+      const u = usersByIdMap.get(key) || allUsersLookupMap.get(key);
       if (u) {
-        return getCleanFullName(
-          u.name || (u as any).full_name || (u as any).displayName || fallback || 'Member'
-        );
+        const rawName = u.name || (u as any).full_name || (u as any).displayName || '';
+        const clean = getCleanFullName(rawName);
+        if (clean && !['member', 'unknown member', 'unknown'].includes(clean.toLowerCase())) {
+          return isDeletedOrArchivedUser(u) ? `${clean} (Unavailable)` : clean;
+        }
+        if (isDeletedOrArchivedUser(u)) return 'Unavailable Member';
       }
-      return fallback ? getCleanFullName(fallback) : 'Member';
+      return resolvedFallback;
     },
-    [usersByIdMap]
+    [usersByIdMap, allUsersLookupMap]
   );
 
   // Helper: Resolve which chapter ID a meeting belongs to
@@ -956,6 +1003,7 @@ export function Reports() {
       loggedInChapterObj,
       chapters,
       usersByIdMap,
+      allUsersByIdMap: allUsersLookupMap,
       chaptersByIdMap,
       scopedChapterMembers,
       scopedChapterMemberIdsSet,
@@ -969,6 +1017,7 @@ export function Reports() {
       loggedInChapterObj,
       chapters,
       usersByIdMap,
+      allUsersLookupMap,
       chaptersByIdMap,
       scopedChapterMembers,
       scopedChapterMemberIdsSet,

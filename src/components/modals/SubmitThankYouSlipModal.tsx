@@ -16,7 +16,7 @@ import {
   normalizeMemberOption,
 } from '../OfflineReferralMemberSelect';
 import { getDirectorySnapshot, withTimeout } from '../../utils/directoryCache';
-import { getCandidateUserIds, idsMatch, normalizeId } from '../../utils/referralAnalytics';
+import { getCandidateUserIds, idsMatch, isDeletedOrArchivedUser, normalizeId } from '../../utils/referralAnalytics';
 import { isExcludedAdminMember } from '../../utils/adminExclusion';
 
 interface SubmitThankYouSlipModalProps {
@@ -153,24 +153,29 @@ export function SubmitThankYouSlipModal({
         }
         if (isMounted) setCategoryMap(catMap);
 
-        const usersData = snapshot.users;
+        const activeUsersData = snapshot.users || [];
+        const allLookupUsers = snapshot.allUsers || activeUsersData;
         const uMap: Record<string, any> = {};
-        if (usersData) {
-          if (isMounted) setAllUsersList(usersData);
-          usersData.forEach((u: any) => {
-            if (u.id) uMap[String(u.id).toLowerCase()] = u;
-            if (u.uid) uMap[String(u.uid).toLowerCase()] = u;
-          });
+        if (activeUsersData) {
+          if (isMounted) setAllUsersList(activeUsersData);
         }
+        allLookupUsers.forEach((u: any) => {
+          if (u.id) uMap[String(u.id).toLowerCase()] = u;
+          if (u.uid) uMap[String(u.uid).toLowerCase()] = u;
+        });
         if (isMounted) setUsersMap(uMap);
 
         if (editingSlip) {
           const rawToId = String(editingSlip.toUserId || editingSlip.to_user_id || editingSlip.receiver_id || '').trim();
           const refObj = rawToId ? uMap[rawToId.toLowerCase()] : null;
           if (isMounted && refObj) {
+            const rawName = String(refObj.name || refObj.displayName || refObj.full_name || '').trim();
+            const resolved = rawName
+              ? (isDeletedOrArchivedUser(refObj) ? `${rawName} (Unavailable)` : rawName)
+              : 'Unavailable Member';
             setFormData(prev => ({
               ...prev,
-              senderName: refObj.name || refObj.displayName || refObj.full_name || prev.senderName || 'Member'
+              senderName: resolved
             }));
           }
           return;
@@ -199,7 +204,10 @@ export function SubmitThankYouSlipModal({
             .map((r: any) => {
               const sId = r.sender_id || r.from_user_id || '';
               const senderObj = uMap[String(sId).toLowerCase()];
-              const sName = senderObj?.name || senderObj?.displayName || r.sender_name || 'Member';
+              const rawSName = String(senderObj?.name || senderObj?.displayName || senderObj?.full_name || r.sender_name || '').trim();
+              const sName = senderObj && isDeletedOrArchivedUser(senderObj)
+                ? (rawSName ? `${rawSName} (Unavailable)` : 'Unavailable Member')
+                : (rawSName || 'Unavailable Member');
               return {
                 id: r.id,
                 contactName: r.contact_name || r.customer_name || 'Client',
@@ -799,12 +807,18 @@ export function SubmitThankYouSlipModal({
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Referral Sender</span>
-                <span className="text-white font-bold">{formData.senderName || 'Member'}</span>
+                <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Given By (Thank You Slip)</span>
+                <span className="text-white font-bold">
+                  {String(effectiveSender?.name || (effectiveSender as any)?.full_name || (effectiveSender as any)?.displayName || 'Unavailable Member')}
+                </span>
               </div>
               <div>
+                <span className="text-neutral-400 block text-[10px] uppercase font-semibold">Received By (Referred By)</span>
+                <span className="text-white font-bold">{formData.senderName || 'Unavailable Member'}</span>
+              </div>
+              <div className="sm:col-span-2">
                 <span className="text-neutral-400 block text-[10px] uppercase font-semibold">
-                  {isEditMode ? 'Slip Date' : 'Date Received'}
+                  {isEditMode ? 'Slip Date' : 'Referral Date'}
                 </span>
                 <span className="text-neutral-300 font-medium">{formData.referralDate || 'N/A'}</span>
               </div>

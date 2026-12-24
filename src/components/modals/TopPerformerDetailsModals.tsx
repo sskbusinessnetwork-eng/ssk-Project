@@ -43,6 +43,7 @@ interface CompletedTaskRow {
 interface ReferralGivenRow {
   id: string;
   referralDate: string;
+  referredBy: string;
   referralGivenTo: string;
   referralDescription: string;
   status: string;
@@ -310,10 +311,16 @@ export function TopPerformerDetailsModals({
         if (seenRefIds.has(key)) continue;
         seenRefIds.add(key);
 
+        const senderRawId = String(
+          r.fromUserId || r.from_user_id || r.sender_id || r.authorMemberId || ''
+        ).trim();
+        const referredByName = senderRawId
+          ? ctx.resolveMemberName(senderRawId, r.senderName || r.sender_name || performer.name)
+          : performer.name || 'Unavailable Member';
         const receiverRawId = String(r.toUserId || r.to_user_id || r.receiver_id || '').trim();
         const receiverName = receiverRawId
-          ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Member')
-          : String(r.receiverName || r.receiver_name || 'Member');
+          ? ctx.resolveMemberName(receiverRawId, r.receiverName || r.receiver_name || 'Unavailable Member')
+          : String(r.receiverName || r.receiver_name || 'Unavailable Member');
         const contactName = String(r.contact_name || r.contactName || r.customer_name || '').trim();
         const contactPhone = String(r.contact_phone || r.contactPhone || r.customer_mobile || '').trim();
         const req = String(r.business_requirement || r.requirement || '').trim();
@@ -328,6 +335,7 @@ export function TopPerformerDetailsModals({
         referralsGiven.push({
           id: String(r.id || `ref-${idx}`),
           referralDate: dateStr,
+          referredBy: referredByName,
           referralGivenTo: receiverName,
           referralDescription: descParts.join(' • ') || 'No description provided',
           status: String(r.status || 'Pending').trim(),
@@ -792,7 +800,8 @@ export function TopPerformerDetailsModals({
                       <thead className="bg-[#111827] text-[11px] font-extrabold uppercase tracking-wider text-[#9CA3AF]">
                         <tr>
                           <th className="px-4 py-3 border-b border-white/10 whitespace-nowrap">Referral Date</th>
-                          <th className="px-4 py-3 border-b border-white/10">Referral Given To</th>
+                          <th className="px-4 py-3 border-b border-white/10">Referred By</th>
+                          <th className="px-4 py-3 border-b border-white/10">Referred To</th>
                           <th className="px-4 py-3 border-b border-white/10">Referral Description</th>
                           <th className="px-4 py-3 border-b border-white/10">Status</th>
                         </tr>
@@ -801,6 +810,7 @@ export function TopPerformerDetailsModals({
                         {metrics.referralsGiven.map((row) => (
                           <tr key={row.id} className="hover:bg-white/[0.02]">
                             <td className="px-4 py-3 text-neutral-300 whitespace-nowrap">{row.referralDate}</td>
+                            <td className="px-4 py-3 font-semibold text-neutral-200">{row.referredBy}</td>
                             <td className="px-4 py-3 font-bold text-white">{row.referralGivenTo}</td>
                             <td className="px-4 py-3 text-neutral-300">{row.referralDescription}</td>
                             <td className="px-4 py-3 whitespace-nowrap">
@@ -817,7 +827,14 @@ export function TopPerformerDetailsModals({
                     {metrics.referralsGiven.map((row) => (
                       <div key={row.id} className="bg-[#111827] border border-white/10 rounded-xl p-3.5 space-y-1.5">
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-sm font-bold text-white break-words">{row.referralGivenTo}</span>
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-[11px] font-semibold text-[#9CA3AF]">
+                              Referred By: <span className="text-neutral-200">{row.referredBy}</span>
+                            </p>
+                            <p className="text-sm font-bold text-white break-words">
+                              Referred To: {row.referralGivenTo}
+                            </p>
+                          </div>
                           <span className={cn('px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0', getStatusBadgeClasses(row.status))}>
                             {row.status}
                           </span>

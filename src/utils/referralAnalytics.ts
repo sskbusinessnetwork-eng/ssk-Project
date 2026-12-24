@@ -393,21 +393,37 @@ const INVALID_NAME_VALUES = new Set([
   'null',
   'undefined',
   '[object object]',
+  'referrer',
+  'recipient',
+  'sender',
+  'receiver',
 ]);
+
+export function isDeletedOrArchivedUser(u: any): boolean {
+  if (!u || typeof u !== 'object') return false;
+  const isDeletedFlag = u.deleted === true || u.deleted === 'true';
+  const st = String(u.status || '').trim().toUpperCase();
+  const ms = String(u.membershipStatus || u.membership_status || '').trim().toUpperCase();
+  return isDeletedFlag || st === 'DELETED' || ms === 'DELETED';
+}
 
 export function resolveUserDisplayName(
   userId: string | number | null | undefined,
   usersMap: Map<string, any>,
   candidateName?: string | null,
-  fallback = 'Network Member'
+  fallback = 'Unavailable Member'
 ): string {
   const idStr = userId !== null && userId !== undefined ? String(userId).trim() : '';
   if (idStr) {
     const u = usersMap.get(idStr.toLowerCase());
     if (u) {
       const name = String(u.name || u.displayName || u.full_name || '').trim();
+      const deleted = isDeletedOrArchivedUser(u);
       if (name && !INVALID_NAME_VALUES.has(name.toLowerCase())) {
-        return name;
+        return deleted ? `${name} (Unavailable)` : name;
+      }
+      if (deleted) {
+        return 'Unavailable Member';
       }
     }
   }
@@ -418,6 +434,112 @@ export function resolveUserDisplayName(
     }
   }
   return fallback;
+}
+
+export interface ResolvedReferralParticipants {
+  referredById: string;
+  referredByName: string;
+  referredToId: string;
+  referredToName: string;
+  isReferredByUnavailable: boolean;
+  isReferredToUnavailable: boolean;
+}
+
+/**
+ * Authoritative name + ID resolution for Referrals:
+ * - Referred By: sender_id / from_user_id (member who gave the referral)
+ * - Referred To: receiver_id / to_user_id (member who received the referral)
+ */
+export function resolveReferralParticipants(
+  ref: any,
+  usersMap: Map<string, any>,
+  fallback = 'Unavailable Member'
+): ResolvedReferralParticipants {
+  const { senderId, receiverId } = getReferralParticipantIds(ref);
+  const senderUser = senderId ? usersMap.get(senderId.toLowerCase()) : undefined;
+  const receiverUser = receiverId ? usersMap.get(receiverId.toLowerCase()) : undefined;
+
+  const senderCandidate =
+    ref?.sender?.name ||
+    ref?.sender_name ||
+    ref?.senderName ||
+    ref?.fromUserName ||
+    ref?.from_user_name ||
+    null;
+  const receiverCandidate =
+    ref?.receiver?.name ||
+    ref?.receiver_name ||
+    ref?.receiverName ||
+    ref?.toUserName ||
+    ref?.to_user_name ||
+    null;
+
+  const referredByName = resolveUserDisplayName(senderId, usersMap, senderCandidate, fallback);
+  const referredToName = resolveUserDisplayName(receiverId, usersMap, receiverCandidate, fallback);
+
+  return {
+    referredById: senderId,
+    referredByName,
+    referredToId: receiverId,
+    referredToName,
+    isReferredByUnavailable:
+      !senderId || isDeletedOrArchivedUser(senderUser) || referredByName === fallback,
+    isReferredToUnavailable:
+      !receiverId || isDeletedOrArchivedUser(receiverUser) || referredToName === fallback,
+  };
+}
+
+export interface ResolvedSlipDisplayParticipants {
+  givenById: string;
+  givenByName: string;
+  receivedById: string;
+  receivedByName: string;
+  isGivenByUnavailable: boolean;
+  isReceivedByUnavailable: boolean;
+}
+
+/**
+ * Authoritative name + ID resolution for Thank You Slips:
+ * - Given By: from_user_id / submitted_by / sender_id (member who sent the Thank You Slip)
+ * - Received By: to_user_id / receiver_id (member who received the Thank You Slip)
+ */
+export function resolveSlipDisplayParticipants(
+  slip: any,
+  usersMap: Map<string, any>,
+  fallback = 'Unavailable Member'
+): ResolvedSlipDisplayParticipants {
+  const { slipSenderId, slipReceiverId } = getSlipParticipantIds(slip);
+  const senderUser = slipSenderId ? usersMap.get(slipSenderId.toLowerCase()) : undefined;
+  const receiverUser = slipReceiverId ? usersMap.get(slipReceiverId.toLowerCase()) : undefined;
+
+  const givenByCandidate =
+    slip?.fromUserName ||
+    slip?.from_user_name ||
+    slip?.senderName ||
+    slip?.sender_name ||
+    slip?.submittedByName ||
+    slip?.submitted_by_name ||
+    null;
+  const receivedByCandidate =
+    slip?.toUserName ||
+    slip?.to_user_name ||
+    slip?.receiverName ||
+    slip?.receiver_name ||
+    null;
+
+  const givenByName = resolveUserDisplayName(slipSenderId, usersMap, givenByCandidate, fallback);
+  const receivedByName = resolveUserDisplayName(slipReceiverId, usersMap, receivedByCandidate, fallback);
+
+  return {
+    givenById: slipSenderId,
+    givenByName,
+    receivedById: slipReceiverId,
+    receivedByName,
+    isGivenByUnavailable:
+      !slipSenderId || isDeletedOrArchivedUser(senderUser) || givenByName === fallback,
+    isReceivedByUnavailable:
+      !slipReceiverId || isDeletedOrArchivedUser(receiverUser) || receivedByName === fallback,
+  };
 }
 
 /**
@@ -656,14 +778,26 @@ export function buildBusinessTransactions(options: BuildTransactionsOptions): Bu
     const givenByName = resolveUserDisplayName(
       businessGivenById,
       usersMap,
-      linkedRef?.senderName || linkedRef?.sender_name || s.toUserName || s.receiver_name,
-      'Member'
+      linkedRef?.senderName ||
+        linkedRef?.sender_name ||
+        linkedRef?.fromUserName ||
+        s.toUserName ||
+        s.to_user_name ||
+        s.receiverName ||
+        s.receiver_name,
+      'Unavailable Member'
     );
     const receivedByName = resolveUserDisplayName(
       businessReceivedById,
       usersMap,
-      linkedRef?.receiverName || linkedRef?.receiver_name || s.fromUserName || s.sender_name,
-      'Member'
+      linkedRef?.receiverName ||
+        linkedRef?.receiver_name ||
+        linkedRef?.toUserName ||
+        s.fromUserName ||
+        s.from_user_name ||
+        s.senderName ||
+        s.sender_name,
+      'Unavailable Member'
     );
 
     const customerName = String(

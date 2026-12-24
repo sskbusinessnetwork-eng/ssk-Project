@@ -217,12 +217,13 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
                     }
                   } else if (act.type === 'referral') {
                     if (act.senderName && act.receiverName) {
-                      actName = `${act.senderName} referred ${act.receiverName}`;
-                      memName = `${act.senderName} ➔ ${act.receiverName}`;
+                      actName = `Referral: ${act.senderName} ➔ ${act.receiverName}`;
+                      memName = `Referred By: ${act.senderName} • Referred To: ${act.receiverName}`;
                     }
                   } else if (act.type === 'business') {
                     if (act.senderName && act.receiverName) {
-                      memName = `${act.senderName} ➔ ${act.receiverName}`;
+                      actName = act.amount > 0 ? `Thank You Slip • ₹${Number(act.amount).toLocaleString('en-IN')}` : 'Thank You Slip Submitted';
+                      memName = `Given By: ${act.senderName} • Received By: ${act.receiverName}`;
                     }
                   } else if (act.type === 'testimonial') {
                     if (act.authorName && act.recipientName) {

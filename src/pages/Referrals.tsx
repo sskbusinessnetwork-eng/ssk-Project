@@ -43,6 +43,7 @@ import {
   findDuplicateReferral,
   getCandidateUserIds,
   idsMatch,
+  isDeletedOrArchivedUser,
   normalizeId,
   resolveSlipAmount,
 } from '../utils/referralAnalytics';
@@ -350,14 +351,24 @@ export function Referrals() {
           continue;
         }
 
-        const senderFullName = senderUser ? getUserFullName(senderUser) : 'Member';
+        const senderBaseName = senderUser ? getUserFullName(senderUser) : '';
+        const senderFullName = senderUser
+          ? (isDeletedOrArchivedUser(senderUser)
+              ? (senderBaseName ? `${senderBaseName} (Unavailable)` : 'Unavailable Member')
+              : (senderBaseName || 'Unavailable Member'))
+          : 'Unavailable Member';
         const senderRoleFormatted = senderUser ? formatUserRoleOrPosition(senderUser) : '';
         const senderChapId = senderUser?.chapter_id || senderUser?.chapterId || '';
         const senderChapterName = senderChapId ? (chapterMap.get(String(senderChapId).trim().toLowerCase()) || '') : '';
         const senderCategoryName = senderUser ? getUserCategoryName(senderUser) : 'Business Owner';
         const senderPhotoUrl = senderUser ? (senderUser.photo_url || senderUser.photoURL || senderUser.avatar_url || senderUser.profile_photo || senderUser.image_url || '') : '';
 
-        const receiverFullName = receiverUser ? getUserFullName(receiverUser) : 'Member';
+        const receiverBaseName = receiverUser ? getUserFullName(receiverUser) : '';
+        const receiverFullName = receiverUser
+          ? (isDeletedOrArchivedUser(receiverUser)
+              ? (receiverBaseName ? `${receiverBaseName} (Unavailable)` : 'Unavailable Member')
+              : (receiverBaseName || 'Unavailable Member'))
+          : 'Unavailable Member';
         const receiverRoleFormatted = receiverUser ? formatUserRoleOrPosition(receiverUser) : '';
         const receiverChapId = receiverUser?.chapter_id || receiverUser?.chapterId || '';
         const receiverChapterName = receiverChapId ? (chapterMap.get(String(receiverChapId).trim().toLowerCase()) || '') : '';
@@ -1508,8 +1519,8 @@ export function Referrals() {
                   <thead>
                     <tr className="border-b border-white/10 bg-[#05070D]/50 text-[10px] font-bold uppercase tracking-wider text-neutral-400">
                       <th className="p-4">Date & ID</th>
-                      <th className="p-4">Referral Sender</th>
-                      <th className="p-4">Referral Receiver</th>
+                      <th className="p-4">Referred By</th>
+                      <th className="p-4">Referred To</th>
                       <th className="p-4">Contact & Requirement</th>
                       <th className="p-4 text-center">Status</th>
                       <th className="p-4 text-right">Business Value</th>
@@ -1584,9 +1595,10 @@ export function Referrals() {
           referrals.map((ref, i) => {
             const fromLower = String(ref.fromUserId || '').trim().toLowerCase();
             const isSender = filter === 'passed' || (fromLower !== '' && (fromLower === String(profile?.id || '').trim().toLowerCase() || fromLower === String(profile?.uid || '').trim().toLowerCase()));
-            const otherMemberName = isSender ? (ref.receiverFullName || ref.receiverName || 'Member') : (ref.senderFullName || ref.senderName || 'Member');
+            const referredByName = ref.senderFullName || ref.senderName || 'Unavailable Member';
+            const referredToName = ref.receiverFullName || ref.receiverName || 'Unavailable Member';
+            const otherMemberName = isSender ? referredToName : referredByName;
             const otherMemberCategory = isSender ? (ref.receiverCategory || 'Business Owner') : (ref.senderCategory || 'Business Owner');
-            const sentReceivedTag = isSender ? 'Sent' : 'Received';
             const statusLabel = (ref.status || 'Pending').replace('_', ' ');
 
             return (
@@ -1612,11 +1624,11 @@ export function Referrals() {
                     <h4 className="text-xs sm:text-sm font-bold text-white tracking-tight truncate group-hover:text-primary transition-colors">
                       {otherMemberName}
                     </h4>
-                    <p className="text-[11px] text-primary font-semibold mt-0.5 truncate">
-                      {otherMemberCategory}
+                    <p className="text-[11px] text-neutral-300 font-semibold mt-0.5 truncate">
+                      Referred By: <span className="text-white">{referredByName}</span> &bull; Referred To: <span className="text-white">{referredToName}</span>
                     </p>
                     <p className="text-[10px] text-neutral-400 font-medium mt-0.5 truncate">
-                      Client: {ref.contactName || 'Referral Contact'} &bull; <span className="text-white font-semibold">{sentReceivedTag}</span>
+                      {formatDateSafely(ref.createdAt)} &bull; {ref.requirement && ref.requirement !== 'N/A' ? ref.requirement : `Client: ${ref.contactName || 'Referral Contact'}`} &bull; <span className="text-primary font-semibold">{otherMemberCategory}</span>
                     </p>
                   </div>
                 </div>
@@ -2148,24 +2160,24 @@ export function Referrals() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
                   <div className="p-3 bg-[#111827] rounded-[12px] border border-white/5 space-y-2">
                     <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">
-                      Sender
+                      Referred By
                     </p>
                     <div className="flex items-center gap-2.5">
                       {selectedReferral.senderPhoto ? (
                         <img 
                           src={selectedReferral.senderPhoto} 
-                          alt={selectedReferral.senderFullName || 'Sender'} 
+                          alt={selectedReferral.senderFullName || 'Referred By'} 
                           className="w-9 h-9 rounded-full object-cover border border-white/10 shrink-0" 
                           referrerPolicy="no-referrer"
                         />
                       ) : (
                         <div className="w-9 h-9 rounded-full bg-primary/20 text-primary text-xs font-bold flex items-center justify-center shrink-0">
-                          {(selectedReferral.senderFullName || 'M').charAt(0).toUpperCase()}
+                          {(selectedReferral.senderFullName || 'U').charAt(0).toUpperCase()}
                         </div>
                       )}
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-white leading-tight truncate">
-                          {selectedReferral.senderFullName || selectedReferral.senderName || 'Member'}
+                          {selectedReferral.senderFullName || selectedReferral.senderName || 'Unavailable Member'}
                         </p>
                         <p className="text-xs font-semibold text-primary truncate">
                           {selectedReferral.senderCategory || 'Business Owner'}
@@ -2186,24 +2198,24 @@ export function Referrals() {
 
                   <div className="p-3 bg-[#111827] rounded-[12px] border border-white/5 space-y-2">
                     <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">
-                      Receiver
+                      Referred To
                     </p>
                     <div className="flex items-center gap-2.5">
                       {selectedReferral.receiverPhoto ? (
                         <img 
                           src={selectedReferral.receiverPhoto} 
-                          alt={selectedReferral.receiverFullName || 'Receiver'} 
+                          alt={selectedReferral.receiverFullName || 'Referred To'} 
                           className="w-9 h-9 rounded-full object-cover border border-white/10 shrink-0" 
                           referrerPolicy="no-referrer"
                         />
                       ) : (
                         <div className="w-9 h-9 rounded-full bg-primary/20 text-primary text-xs font-bold flex items-center justify-center shrink-0">
-                          {(selectedReferral.receiverFullName || 'M').charAt(0).toUpperCase()}
+                          {(selectedReferral.receiverFullName || 'U').charAt(0).toUpperCase()}
                         </div>
                       )}
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-white leading-tight truncate">
-                          {selectedReferral.receiverFullName || selectedReferral.receiverName || 'Member'}
+                          {selectedReferral.receiverFullName || selectedReferral.receiverName || 'Unavailable Member'}
                         </p>
                         <p className="text-xs font-semibold text-primary truncate">
                           {selectedReferral.receiverCategory || 'Business Owner'}
@@ -2224,7 +2236,7 @@ export function Referrals() {
                 </div>
 
                 <div className="space-y-3 pt-3 border-t border-white/5">
-                  <div className="flex justify-between items-center">
+                  <div className="flex justify-between items-start gap-3">
                     <div>
                       <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest mb-1">Contact Details</p>
                       <p className="text-sm font-bold text-white">{selectedReferral.contactName}</p>
@@ -2237,14 +2249,22 @@ export function Referrals() {
                         )}
                       </div>
                     </div>
-                    <div className="text-right">
-                      <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest mb-1">Created At</p>
-                      <p className="text-xs font-bold text-neutral-300">{formatDateSafely(selectedReferral.createdAt)}</p>
+                    <div className="text-right space-y-1">
+                      <div>
+                        <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Date</p>
+                        <p className="text-xs font-bold text-neutral-300">{formatDateSafely(selectedReferral.createdAt)}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Status</p>
+                        <span className="inline-block text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-white">
+                          {(selectedReferral.status || 'Pending').replace('_', ' ')}
+                        </span>
+                      </div>
                     </div>
                   </div>
 
                   <div>
-                    <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest mb-1">Requirement</p>
+                    <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest mb-1">Description</p>
                     <p className="text-sm font-medium text-white leading-relaxed">{selectedReferral.requirement}</p>
                   </div>
 

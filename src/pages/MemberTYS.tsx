@@ -12,6 +12,7 @@ import { Chapter, isOfflineReferral } from '../types';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ReportExportPayload } from '../utils/reportExport';
 import { isExcludedAdminMember } from '../utils/adminExclusion';
+import { buildUsersLookupMap, resolveUserDisplayName } from '../utils/referralAnalytics';
 
 export interface PendingTysRecord {
   referralId: string;
@@ -122,6 +123,7 @@ export function MemberTYS() {
       if (usersErr) throw usersErr;
 
       const usersMap: Record<string, any> = {};
+      const lookupUsersMap = buildUsersLookupMap(usersData || []);
       const chapterMemberIds = new Set<string>();
 
       (usersData || []).forEach((u: any) => {
@@ -173,8 +175,10 @@ export function MemberTYS() {
         if (isOfflineReferral(r)) return;
 
         const refId = String(r.id);
-        const senderId = String(r.sender_id || r.from_user_id || '').toLowerCase();
-        const receiverId = String(r.receiver_id || r.to_user_id || '').toLowerCase();
+        const rawSenderId = String(r.sender_id || r.from_user_id || '').trim();
+        const rawReceiverId = String(r.receiver_id || r.to_user_id || '').trim();
+        const senderId = rawSenderId.toLowerCase();
+        const receiverId = rawReceiverId.toLowerCase();
 
         // Check if this referral involves a member in this Chapter Admin's chapter
         const isReceiverInChapter = chapterMemberIds.has(receiverId);
@@ -198,16 +202,29 @@ export function MemberTYS() {
 
         // In SSK Business Network, the member who RECEIVED the referral is the one who owes
         // and submits the Thank You Slip to the Referrer (who gave the business lead).
-        const memberObj = isReceiverInChapter ? receiverObj : (receiverObj.id ? receiverObj : senderObj);
-        const referrerObj = isReceiverInChapter ? senderObj : senderObj;
+        const memberName = resolveUserDisplayName(
+          rawReceiverId,
+          lookupUsersMap,
+          r.receiver_name || r.receiverName,
+          'Unavailable Member'
+        );
+        const memberObj =
+          receiverObj.id || receiverObj.uid
+            ? receiverObj
+            : { id: rawReceiverId, uid: rawReceiverId, name: memberName };
+        const referrerObj = senderObj;
 
-        const memberName = memberObj.name || memberObj.displayName || memberObj.full_name || r.receiver_name || 'Member';
         const memberCode = memberObj.member_id || memberObj.memberId || memberObj.unique_id || (memberObj.id ? `#${String(memberObj.id).slice(0, 6).toUpperCase()}` : '');
         const memberCompany = memberObj.companyName || memberObj.company_name || memberObj.businessName || '';
         const memberCategory = memberObj.category || memberObj.businessCategory || '';
         const memberChapter = memberObj.chapter_name || memberObj.chapterName || currentChapter?.chapter_name || '';
 
-        const referrerName = referrerObj.name || referrerObj.displayName || referrerObj.full_name || r.sender_name || 'Referrer';
+        const referrerName = resolveUserDisplayName(
+          rawSenderId,
+          lookupUsersMap,
+          r.sender_name || r.senderName,
+          'Unavailable Member'
+        );
         const referrerCompany = referrerObj.companyName || referrerObj.company_name || referrerObj.businessName || '';
         const referrerCategory = referrerObj.category || referrerObj.businessCategory || '';
         const referrerChapter = referrerObj.chapter_name || referrerObj.chapterName || '';
@@ -221,7 +238,7 @@ export function MemberTYS() {
           notes: r.notes || '',
           rawStatus: r.status || 'Pending',
           member: memberObj,
-          memberId: String(memberObj.uid || memberObj.id || receiverId),
+          memberId: String(memberObj.uid || memberObj.id || rawReceiverId),
           memberName,
           memberCompany,
           memberCategory,
@@ -229,7 +246,7 @@ export function MemberTYS() {
           memberPhoto: memberObj.photoURL || memberObj.avatar_url,
           memberChapter,
           referrer: referrerObj,
-          referrerId: String(referrerObj.uid || referrerObj.id || senderId),
+          referrerId: String(referrerObj.uid || referrerObj.id || rawSenderId),
           referrerName,
           referrerCompany,
           referrerCategory,
@@ -244,7 +261,7 @@ export function MemberTYS() {
     } finally {
       setLoading(false);
     }
-  }, [selectedChapterId, currentChapter]);
+  }, [selectedChapterId, currentChapter, allChapters]);
 
   useEffect(() => {
     loadTysData();
@@ -405,11 +422,11 @@ export function MemberTYS() {
                     columns: [
                       { header: 'Referral Date', key: 'referralDate' },
                       { header: 'Referral ID', key: 'referralId' },
-                      { header: 'TYS Sender (Member)', key: 'memberName' },
+                      { header: 'Thank You Slip Given By', key: 'memberName' },
                       { header: 'Member Code', key: 'memberCode' },
                       { header: 'Member Company', key: 'memberCompany' },
                       { header: 'Member Category', key: 'memberCategory' },
-                      { header: 'Referrer (Given By)', key: 'referrerName' },
+                      { header: 'Thank You Slip Received By (Referred By)', key: 'referrerName' },
                       { header: 'Referrer Category', key: 'referrerCategory' },
                       { header: 'Client Name', key: 'customerName' },
                       { header: 'Client Phone', key: 'contactPhone' },
@@ -582,7 +599,7 @@ export function MemberTYS() {
                     <div className="p-3 rounded-xl bg-white/[0.03] border border-white/5 space-y-1 flex flex-col justify-between">
                       <div>
                         <span className="text-[9px] font-bold uppercase tracking-wider text-primary block">
-                          TYS Sender (Member)
+                          Thank You Slip Given By
                         </span>
                         <p className="font-bold text-white text-xs sm:text-sm break-words line-clamp-1">
                           {record.memberName}
@@ -607,11 +624,11 @@ export function MemberTYS() {
                       </div>
                     </div>
 
-                    {/* Referrer (Who gave the referral) */}
+                    {/* Referrer (Who gave the referral and receives the Thank You Slip) */}
                     <div className="p-3 rounded-xl bg-white/[0.03] border border-white/5 space-y-1 flex flex-col justify-between">
                       <div>
                         <span className="text-[9px] font-bold uppercase tracking-wider text-neutral-400 block">
-                          Given By (Referrer)
+                          Thank You Slip Received By
                         </span>
                         <p className="font-bold text-white text-xs sm:text-sm break-words line-clamp-1">
                           {record.referrerName}
@@ -629,7 +646,7 @@ export function MemberTYS() {
                           </span>
                         ) : (
                           <span className="text-[9px] text-neutral-500 truncate block">
-                            {record.referrerChapter || 'Member'}
+                            {record.referrerChapter || 'Unavailable Member'}
                           </span>
                         )}
                       </div>

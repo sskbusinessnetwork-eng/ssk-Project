@@ -23,7 +23,9 @@ import {
   deduplicateGuests,
   deduplicateReferrals,
   formatReferralReference,
+  resolveReferralParticipants,
   resolveSlipAmount,
+  resolveSlipDisplayParticipants,
   resolveUserDisplayName,
 } from './referralAnalytics';
 
@@ -85,6 +87,7 @@ export interface BuildChapterDrilldownInput {
   userChapterId: string | number | null | undefined;
   chapterNameFallback?: string;
   allUsersList: any[];
+  lookupUsers?: any[];
   chapters?: any[];
   allReferrals: any[];
   allSlips: any[];
@@ -150,7 +153,7 @@ function resolveMemberInfo(
   chaptersMap: Map<string, string>,
   chapterFallback: string,
   candidateName?: string | null,
-  fallbackName: string = 'Network Member'
+  fallbackName: string = 'Unavailable Member'
 ) {
   const userObj =
     userOrId && typeof userOrId === 'object'
@@ -257,6 +260,7 @@ export function buildChapterReportDrilldownDataset(
     userChapterId,
     chapterNameFallback = 'My Chapter',
     allUsersList = [],
+    lookupUsers = [],
     chapters = [],
     allReferrals = [],
     allSlips = [],
@@ -266,7 +270,7 @@ export function buildChapterReportDrilldownDataset(
     activeDateRange,
   } = input;
 
-  const usersMap = buildUsersLookupMap(allUsersList);
+  const usersMap = buildUsersLookupMap([...lookupUsers, ...allUsersList]);
   const chaptersMap = buildChaptersLookupMap(chapters);
   const resolvedChapterLabel = resolveChapterName(
     userChapterId,
@@ -514,10 +518,9 @@ export function buildChapterReportDrilldownDataset(
     direction: 'sent' | 'received'
   ): ChapterDrilldownRecord[] =>
     list.map((r, idx) => {
-      const senderId = String(r.fromUserId || r.from_user_id || r.sender_id || '');
-      const receiverId = String(r.toUserId || r.to_user_id || r.receiver_id || '');
-      const primaryId = direction === 'sent' ? senderId : receiverId;
-      const counterpartId = direction === 'sent' ? receiverId : senderId;
+      const participants = resolveReferralParticipants(r, usersMap, 'Unavailable Member');
+      const primaryId =
+        direction === 'sent' ? participants.referredById : participants.referredToId;
 
       const primaryInfo = resolveMemberInfo(
         primaryId,
@@ -525,16 +528,9 @@ export function buildChapterReportDrilldownDataset(
         chaptersMap,
         resolvedChapterLabel,
         direction === 'sent'
-          ? r.senderName || r.sender_name
-          : r.receiverName || r.receiver_name
-      );
-      const counterpartName = resolveUserDisplayName(
-        counterpartId,
-        usersMap,
-        direction === 'sent'
-          ? r.receiverName || r.receiver_name
-          : r.senderName || r.sender_name,
-        'Member'
+          ? participants.referredByName
+          : participants.referredToName,
+        'Unavailable Member'
       );
 
       const leadName = String(
@@ -549,7 +545,8 @@ export function buildChapterReportDrilldownDataset(
       const refAmt = Number(r.business_amount || r.businessAmount || 0);
 
       const detailParts = [
-        `${direction === 'sent' ? 'To' : 'From'}: ${counterpartName}`,
+        `Referred By: ${participants.referredByName}`,
+        `Referred To: ${participants.referredToName}`,
         `Lead: ${leadName}${leadPhone ? ` (${leadPhone})` : ''}`,
         req ? `Req: ${req}` : '',
       ].filter(Boolean);
@@ -578,7 +575,6 @@ export function buildChapterReportDrilldownDataset(
       // For business_received and tys_sent, the chapter member is the referral receiver / slip submitter.
       const isSenderFocused = mode === 'business_sent' || mode === 'tys_received';
       const primaryId = isSenderFocused ? senderId : receiverId;
-      const counterpartId = isSenderFocused ? receiverId : senderId;
 
       const primaryInfo = resolveMemberInfo(
         primaryId,
@@ -587,16 +583,30 @@ export function buildChapterReportDrilldownDataset(
         resolvedChapterLabel,
         isSenderFocused
           ? ref?.senderName || ref?.sender_name || s.toUserName || s.receiver_name
-          : ref?.receiverName || ref?.receiver_name || s.fromUserName || s.sender_name
+          : ref?.receiverName || ref?.receiver_name || s.fromUserName || s.sender_name,
+        'Unavailable Member'
       );
-      const counterpartName = resolveUserDisplayName(
-        counterpartId,
-        usersMap,
-        isSenderFocused
-          ? ref?.receiverName || ref?.receiver_name || s.fromUserName || s.sender_name
-          : ref?.senderName || ref?.sender_name || s.toUserName || s.receiver_name,
-        'Member'
-      );
+
+      // Resolve authoritative Thank You Slip sender (Given By) and recipient (Received By)
+      const slipParticipants = resolveSlipDisplayParticipants(s, usersMap, 'Unavailable Member');
+      const slipGivenByName =
+        slipParticipants.givenById || !ref
+          ? slipParticipants.givenByName
+          : resolveUserDisplayName(
+              ref.toUserId || ref.to_user_id || ref.receiver_id,
+              usersMap,
+              ref.receiverName || ref.receiver_name,
+              'Unavailable Member'
+            );
+      const slipReceivedByName =
+        slipParticipants.receivedById || !ref
+          ? slipParticipants.receivedByName
+          : resolveUserDisplayName(
+              ref.fromUserId || ref.from_user_id || ref.sender_id,
+              usersMap,
+              ref.senderName || ref.sender_name,
+              'Unavailable Member'
+            );
 
       const customerName = String(
         s.customer_name ||
@@ -625,17 +635,19 @@ export function buildChapterReportDrilldownDataset(
         s.created_at || s.createdAt || s.date
       );
 
-      const relationPrefix =
-        mode === 'business_sent'
-          ? `To: ${counterpartName}`
-          : mode === 'business_received'
-            ? `From: ${counterpartName}`
-            : mode === 'tys_sent'
-              ? `Thank You To: ${counterpartName}`
-              : `Thank You From: ${counterpartName}`;
+      const relationParts =
+        mode === 'business_sent' || mode === 'business_received'
+          ? [
+              `Given By (TYS): ${slipGivenByName}`,
+              `Received By (TYS): ${slipReceivedByName}`,
+            ]
+          : [
+              `Given By: ${slipGivenByName}`,
+              `Received By: ${slipReceivedByName}`,
+            ];
 
       const detailParts = [
-        relationPrefix,
+        ...relationParts,
         `Customer: ${customerName}`,
         refCode !== 'N/A' ? `Ref: ${refCode}` : '',
         desc || '',

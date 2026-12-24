@@ -45,11 +45,13 @@ import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { getISTDayBounds } from '../utils/growthScore';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import {
+  buildUsersLookupMap,
   deduplicateById,
   deduplicateReferrals,
   getCandidateUserIds,
   normalizeId,
   resolveSlipAmount,
+  resolveUserDisplayName,
 } from '../utils/referralAnalytics';
 import { invalidateDocsCache } from '../lib/database';
 import { cn } from '../lib/utils';
@@ -165,12 +167,28 @@ const ActivityRow = memo(function ActivityRow({
           </div>
           <div className="text-[14px] font-bold text-[#E53935] truncate leading-tight flex items-center gap-1.5">
             <span className="truncate">{item.personName}</span>
+            {item.type === 'referral' && item.status && (
+              <span className="text-[9px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/5 text-neutral-300 border border-white/10 shrink-0">
+                {item.status}
+              </span>
+            )}
           </div>
-          {item.personCategory && (
+          {(item.type === 'referral' || item.type === 'thank_you_slip') && (
+            <div className="text-[11px] font-medium text-neutral-300 truncate mt-0.5">
+              {item.type === 'referral'
+                ? `Referred By: ${item.senderName} • Referred To: ${item.receiverName}`
+                : `Given By: ${item.senderName} • Received By: ${item.receiverName}`}
+            </div>
+          )}
+          {(item.requirement || item.notes) && (item.type === 'referral' || item.type === 'thank_you_slip') ? (
+            <div className="text-[11px] text-neutral-400 truncate mt-0.5">
+              {item.requirement || item.notes}
+            </div>
+          ) : item.personCategory ? (
             <div className="text-[11px] font-semibold text-neutral-400 truncate mt-0.5">
               {item.personCategory}
             </div>
-          )}
+          ) : null}
           {item.type === 'testimonial' && item.testimonialContent && (
             <p className="text-[12px] text-neutral-300 mt-1 line-clamp-2 leading-relaxed break-words">
               {item.testimonialContent}
@@ -285,11 +303,13 @@ export function Activity() {
   // Fetch Users Mapping for name resolution using shared TTL directory cache
   const fetchUsers = useCallback(async (forceRefresh = false) => {
     try {
-      const { users: data } = await getDirectorySnapshot({ forceRefresh });
-      if (data && data.length > 0) {
-        setUsersList(data);
+      const { users: data, allUsers } = await getDirectorySnapshot({ forceRefresh });
+      const activeUsers = data || [];
+      setUsersList(activeUsers);
+      const lookupList = (allUsers && allUsers.length > 0 ? allUsers : activeUsers);
+      if (lookupList.length > 0) {
         const map: Record<string, UserProfile> = {};
-        data.forEach((u: any) => {
+        lookupList.forEach((u: any) => {
           const keys = [u.uid, u.id, u.user_id, u.member_id].filter(Boolean);
           keys.forEach((k) => {
             const s = String(k).trim();
@@ -380,8 +400,8 @@ export function Activity() {
             id: String(r.id),
             fromUserId: String(r.sender_id || r.from_user_id || '').trim(),
             toUserId: String(r.receiver_id || r.to_user_id || '').trim(),
-            senderName: r.sender?.name || r.sender?.full_name || r.sender_name || 'Member',
-            receiverName: r.receiver?.name || r.receiver?.full_name || r.receiver_name || 'Member',
+            senderName: r.sender?.name || r.sender?.full_name || r.sender_name || '',
+            receiverName: r.receiver?.name || r.receiver?.full_name || r.receiver_name || '',
             senderFullName: r.sender?.name || r.sender?.full_name || r.sender_name,
             receiverFullName: r.receiver?.name || r.receiver?.full_name || r.receiver_name,
             senderRole: getSpecificRole(r.sender),
@@ -417,8 +437,8 @@ export function Activity() {
             id: String(r.id),
             fromUserId: String(r.sender_id || r.from_user_id || '').trim(),
             toUserId: String(r.receiver_id || r.to_user_id || '').trim(),
-            senderName: r.sender_name || 'Member',
-            receiverName: r.receiver_name || 'Member',
+            senderName: r.sender_name || '',
+            receiverName: r.receiver_name || '',
             contactName: r.contact_name || r.customer_name || 'Client',
             contactPhone: r.contact_phone || r.customer_mobile || '',
             requirement: r.business_requirement || r.requirement || '',
@@ -532,16 +552,15 @@ export function Activity() {
     };
   }, [fetchActivities]);
 
-  // Helper: Resolve Member Name
+  const usersLookupMap = useMemo(
+    () => buildUsersLookupMap(Object.values(usersMap)),
+    [usersMap]
+  );
+
+  // Helper: Resolve Member Name (gracefully handles deleted & missing users)
   const getMemberName = useCallback((userId: string, defaultName?: string) => {
-    if (!userId) return defaultName || 'Member';
-    const key = String(userId).trim();
-    const u = usersMap[key] || usersMap[key.toLowerCase()];
-    if (u) {
-      return u.name || (u as any).full_name || defaultName || 'Member';
-    }
-    return defaultName || 'Member';
-  }, [usersMap]);
+    return resolveUserDisplayName(userId, usersLookupMap, defaultName, 'Unavailable Member');
+  }, [usersLookupMap]);
 
   // Pre-cache parsed user categories once per usersMap update
   const userCategoryMap = useMemo(() => {
@@ -1331,19 +1350,23 @@ export function Activity() {
       >
         {selectedReferralForDetails && (
           <div className="space-y-4 text-left">
-            {/* ID & Type Banner */}
-            <div className="flex items-center justify-between p-3 bg-[#151C2E] rounded-xl border border-white/5">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-[#E53935]/15 text-[#E53935] flex items-center justify-center">
+            {/* ID, Date & Status Banner */}
+            <div className="flex items-center justify-between p-3 bg-[#151C2E] rounded-xl border border-white/5 gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-[#E53935]/15 text-[#E53935] flex items-center justify-center shrink-0">
                   <ReferralNotepadIcon className="w-5 h-5" />
                 </div>
-                <div>
-                  <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">Referral ID</span>
-                  <span className="text-xs font-mono font-bold text-white">#REF-{selectedReferralForDetails.id.slice(-6).toUpperCase()}</span>
+                <div className="min-w-0">
+                  <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                    #REF-{selectedReferralForDetails.id.slice(-6).toUpperCase()}
+                  </span>
+                  <span className="text-xs font-bold text-white block truncate">
+                    Date: {formatActivityDate(selectedReferralForDetails.createdAt)}
+                  </span>
                 </div>
               </div>
               <span className={cn(
-                "text-[10px] font-black uppercase px-2.5 py-1 rounded-full border",
+                "text-[10px] font-black uppercase px-2.5 py-1 rounded-full border shrink-0",
                 selectedReferralForDetails.status === 'Converted to Business' || selectedReferralForDetails.status === 'Completed'
                   ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30"
                   : selectedReferralForDetails.status === 'Closed - Not Converted' || selectedReferralForDetails.status === 'Rejected'
@@ -1354,10 +1377,10 @@ export function Activity() {
               </span>
             </div>
 
-            {/* Sender & Receiver Card */}
+            {/* Referred By & Referred To Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div className="p-3 bg-[#111827] rounded-xl border border-white/5">
-                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-1">From (Sender)</span>
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-1">Referred By</span>
                 <p className="text-sm font-bold text-white">
                   {getMemberName(selectedReferralForDetails.fromUserId, selectedReferralForDetails.senderName)}
                 </p>
@@ -1372,7 +1395,7 @@ export function Activity() {
               </div>
 
               <div className="p-3 bg-[#111827] rounded-xl border border-white/5">
-                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-1">To (Receiver)</span>
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-1">Referred To</span>
                 <p className="text-sm font-bold text-white">
                   {getMemberName(selectedReferralForDetails.toUserId, selectedReferralForDetails.receiverName)}
                 </p>
@@ -1418,12 +1441,12 @@ export function Activity() {
               </div>
             </div>
 
-            {/* Requirement & Notes */}
+            {/* Description & Notes */}
             <div className="p-3.5 bg-[#111827] rounded-xl border border-white/5 space-y-2">
               <div>
-                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Requirement</span>
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block">Description</span>
                 <p className="text-xs text-neutral-200 mt-0.5 leading-relaxed">
-                  {selectedReferralForDetails.requirement || 'No requirement specified.'}
+                  {selectedReferralForDetails.requirement || 'No description specified.'}
                 </p>
               </div>
 
@@ -1519,11 +1542,11 @@ export function Activity() {
               </div>
             </div>
 
-            {/* Sender & Receiver Cards */}
+            {/* Given By & Received By Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div className="p-3 bg-[#111827] rounded-xl border border-white/5">
                 <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-1">
-                  Thanked By (Sender)
+                  Given By
                 </span>
                 <p className="text-sm font-bold text-white">
                   {getMemberName(selectedSlipForDetails.fromUserId)}
@@ -1535,7 +1558,7 @@ export function Activity() {
 
               <div className="p-3 bg-[#111827] rounded-xl border border-white/5">
                 <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-1">
-                  Beneficiary (Receiver)
+                  Received By
                 </span>
                 <p className="text-sm font-bold text-white">
                   {getMemberName(selectedSlipForDetails.toUserId)}
@@ -1546,10 +1569,10 @@ export function Activity() {
               </div>
             </div>
 
-            {/* Slip Date & Reference */}
+            {/* Slip Date & Description */}
             <div className="p-3.5 bg-[#151C2E] rounded-xl border border-white/5 space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-neutral-400 font-semibold">Slip Date:</span>
+                <span className="text-neutral-400 font-semibold">Date:</span>
                 <span className="text-white font-bold">{formatActivityDate(selectedSlipForDetails.createdAt)}</span>
               </div>
 
@@ -1562,16 +1585,16 @@ export function Activity() {
                 </span>
               </div>
 
-              {selectedSlipForDetails.businessRequirement && (
-                <div className="pt-2 border-t border-white/5">
-                  <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-0.5">Requirement</span>
-                  <p className="text-xs text-neutral-200">{selectedSlipForDetails.businessRequirement}</p>
-                </div>
-              )}
+              <div className="pt-2 border-t border-white/5">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-0.5">Description</span>
+                <p className="text-xs text-neutral-200">
+                  {selectedSlipForDetails.businessRequirement || selectedSlipForDetails.notes || 'Thank you'}
+                </p>
+              </div>
 
-              {selectedSlipForDetails.notes && (
+              {selectedSlipForDetails.businessRequirement && selectedSlipForDetails.notes && selectedSlipForDetails.notes !== selectedSlipForDetails.businessRequirement && (
                 <div className="pt-2 border-t border-white/5">
-                  <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-0.5">Notes</span>
+                  <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest block mb-0.5">Remarks</span>
                   <p className="text-xs text-neutral-300 italic">{selectedSlipForDetails.notes}</p>
                 </div>
               )}

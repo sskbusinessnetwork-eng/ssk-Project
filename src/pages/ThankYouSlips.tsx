@@ -25,10 +25,14 @@ import { SubmitThankYouSlipModal } from '../components/modals/SubmitThankYouSlip
 import { deduplicateSlips } from '../utils/deduplicateSlips';
 import {
   buildBusinessTransactions,
+  buildUsersLookupMap,
   deduplicateReferrals,
   getCandidateUserIds,
+  isDeletedOrArchivedUser,
   resolveSlipAmount,
+  resolveUserDisplayName,
 } from '../utils/referralAnalytics';
+import { getDirectorySnapshot } from '../utils/directoryCache';
 import { isValid } from 'date-fns';
 import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
 import { getISTDayBounds, getISTDateString } from '../utils/growthScore';
@@ -70,39 +74,22 @@ export function ThankYouSlips() {
   const [loading, setLoading] = useState(true);
   const [allCategories, setAllCategories] = useState<Category[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [lookupUsers, setLookupUsers] = useState<any[]>([]);
   const [allReferralsForJoin, setAllReferralsForJoin] = useState<any[]>([]);
   const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
   const [businessDetailsDirection, setBusinessDetailsDirection] = useState<'all' | 'given' | 'received'>('all');
   const [chapterMap, setChapterMap] = useState<Map<string, string>>(new Map());
   const [categoryMap, setCategoryMap] = useState<Map<string, string>>(new Map());
 
+  const usersLookupMap = useMemo(
+    () => buildUsersLookupMap([...lookupUsers, ...allUsers]),
+    [lookupUsers, allUsers]
+  );
+
   const getUserName = (userId?: string | null): string => {
-    if (!userId || userId === 'null' || userId === 'undefined') return 'Unknown Member';
-    const target = String(userId).trim();
-    if (!target) return 'Unknown Member';
-
-    // 1. Check memberNames map
-    if (
-      memberNames[target] &&
-      memberNames[target] !== 'Member Not Found' &&
-      memberNames[target] !== 'Unknown Member' &&
-      memberNames[target] !== 'Member' &&
-      memberNames[target] !== 'N/A'
-    ) {
-      return memberNames[target];
-    }
-
-    // 2. Check allUsers list by id or uid
-    const found = allUsers.find(
-      u => String(u.id || '').trim() === target || String(u.uid || '').trim() === target
-    );
-
-    if (found) {
-      const name = found.name || (found as any).full_name || found.displayName;
-      if (name && name.trim()) return name.trim();
-    }
-
-    return 'Unknown Member';
+    const target = userId ? String(userId).trim() : '';
+    const candidate = target ? memberNames[target] || memberNames[target.toLowerCase()] : undefined;
+    return resolveUserDisplayName(userId, usersLookupMap, candidate, 'Unavailable Member');
   };
 
   // Filter state
@@ -434,17 +421,37 @@ export function ThankYouSlips() {
       setMemberNames(prev => ({ ...prev, ...names }));
     }).catch(err => console.warn("ThankYouSlips load members notice:", err));
 
-    // Also fetch users from Supabase for complete name/category/chapter resolution
+    // Fetch complete directory (all chapters + archived users) strictly for name resolution
+    getDirectorySnapshot()
+      .then((snap) => {
+        const directoryAll = snap.allUsers || snap.users || [];
+        setLookupUsers(directoryAll);
+        const dirNames: Record<string, string> = {};
+        directoryAll.forEach((u: any) => {
+          const rawName = String(u.name || u.full_name || u.displayName || '').trim();
+          const resolved = rawName
+            ? (isDeletedOrArchivedUser(u) ? `${rawName} (Unavailable)` : rawName)
+            : 'Unavailable Member';
+          if (u.uid) dirNames[String(u.uid)] = resolved;
+          if (u.id) dirNames[String(u.id)] = resolved;
+        });
+        setMemberNames(prev => ({ ...prev, ...dirNames }));
+      })
+      .catch(() => {});
+
+    // Also fetch users from Supabase for complete active member + historical name resolution
     supabase.from('users').select('*').then(
       ({ data: sbUsers }) => {
         if (sbUsers) {
+          setLookupUsers(prev => [...prev, ...sbUsers]);
+          const activeSbUsers = sbUsers.filter((u: any) => !isDeletedOrArchivedUser(u));
           setAllUsers(prev => {
             const byId = new Map<string, UserProfile>();
             prev.forEach(existing => {
               const eid = String(existing.id || existing.uid || '');
-              if (eid) byId.set(eid, existing);
+              if (eid && !isDeletedOrArchivedUser(existing)) byId.set(eid, existing);
             });
-            sbUsers.forEach((u: any) => {
+            activeSbUsers.forEach((u: any) => {
               const uid = String(u.id || u.uid || '');
               if (uid) {
                 const existing = byId.get(uid) || {};
@@ -455,9 +462,12 @@ export function ThankYouSlips() {
           });
           const sbNames: Record<string, string> = {};
           sbUsers.forEach((u: any) => {
-            const name = u.name || u.full_name || u.displayName || 'Unknown Member';
-            if (u.uid) sbNames[String(u.uid)] = name;
-            if (u.id) sbNames[String(u.id)] = name;
+            const rawName = String(u.name || u.full_name || u.displayName || '').trim();
+            const resolved = rawName
+              ? (isDeletedOrArchivedUser(u) ? `${rawName} (Unavailable)` : rawName)
+              : 'Unavailable Member';
+            if (u.uid) sbNames[String(u.uid)] = resolved;
+            if (u.id) sbNames[String(u.id)] = resolved;
           });
           setMemberNames(prev => ({ ...prev, ...sbNames }));
         }
@@ -982,11 +992,11 @@ export function ThankYouSlips() {
           columns: [
             { header: 'Date & Time', key: 'date' },
             { header: 'Customer / Client', key: 'customer' },
-            { header: 'From Member (Submitted By)', key: 'fromMember' },
-            { header: 'To Member (Referrer)', key: 'toMember' },
+            { header: 'Given By', key: 'fromMember' },
+            { header: 'Received By', key: 'toMember' },
             { header: 'Business Value (INR)', key: 'amount', align: 'right' },
             { header: 'Referral ID', key: 'referralId' },
-            { header: 'Notes', key: 'notes' },
+            { header: 'Description', key: 'notes' },
           ],
           rows: dataToExport.map((slip) => {
             const linkedRef = referralJoinMap.get(String(slip.referralId || slip.referral_id || ''));
@@ -994,11 +1004,11 @@ export function ThankYouSlips() {
             return {
               date: format(slip.createdAt, 'yyyy-MM-dd HH:mm'),
               customer: slip.customerName || linkedRef?.contact_name || linkedRef?.customer_name || 'N/A',
-              fromMember: getUserName(slip.fromUserId) !== 'Unknown Member' ? getUserName(slip.fromUserId) : (memberNames[slip.fromUserId] || slip.fromUserId || 'N/A'),
-              toMember: getUserName(slip.toUserId) !== 'Unknown Member' ? getUserName(slip.toUserId) : (memberNames[slip.toUserId] || slip.toUserId || 'N/A'),
+              fromMember: getUserName(slip.fromUserId),
+              toMember: getUserName(slip.toUserId),
               amount: `₹${Number(resolvedAmt || 0).toLocaleString('en-IN')}`,
               referralId: slip.referralId || slip.referral_id || 'N/A',
-              notes: (slip.notes || '').replace(/\n/g, ' '),
+              notes: ((slip as any).businessRequirement || slip.notes || '').replace(/\n/g, ' '),
             };
           }),
         },
@@ -1279,14 +1289,20 @@ export function ThankYouSlips() {
                 >
                   {/* MOBILE COMPACT LIST (visible only on mobile) */}
                   <div 
-                    className="sm:hidden flex items-center justify-between py-3 px-2 cursor-pointer"
+                    className="sm:hidden flex items-center justify-between py-3 px-2 cursor-pointer gap-2"
                     onClick={() => setSelectedSlipForDetails(slip)}
                   >
-                    <div className="flex flex-col truncate pr-2">
-                      <span className="text-[14px] font-bold text-white truncate leading-tight">
-                        {activeTab === 'sent' ? getUserName(slip.toUserId) : activeTab === 'received' ? getUserName(slip.fromUserId) : `${getUserName(slip.fromUserId)} → ${getUserName(slip.toUserId)}`}
+                    <div className="flex flex-col min-w-0 pr-2">
+                      <span className="text-[13px] font-bold text-white truncate leading-tight">
+                        {`${getUserName(slip.fromUserId)} → ${getUserName(slip.toUserId)}`}
                       </span>
-                      
+                      <span className="text-[11px] text-neutral-400 truncate mt-0.5">
+                        Given By: {getUserName(slip.fromUserId)} • Received By: {getUserName(slip.toUserId)}
+                      </span>
+                      <span className="text-[10px] text-neutral-500 truncate mt-0.5">
+                        {format(new Date(slip.createdAt), 'dd MMM yyyy')}
+                        {(slip as any).businessRequirement || slip.notes ? ` • ${(slip as any).businessRequirement || slip.notes}` : ''}
+                      </span>
                     </div>
                     <div className="shrink-0 text-right">
                       <div className="text-[14px] font-bold text-emerald-400">
@@ -1326,45 +1342,39 @@ export function ThankYouSlips() {
                   {/* Grid Details */}
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-4 py-1 sm:py-2">
                     <div className="space-y-0.5 sm:space-y-1">
-                      <p className="text-[9px] sm:text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Referral</p>
-                      <p className="text-[11px] sm:text-xs font-bold text-primary truncate">
-                        {isOfflineSlip(slip) ? 'Offline Referral' : `#REF-${(slip.referralId || 'N/A').slice(-6).toUpperCase()}`}
-                      </p>
+                      <p className="text-[9px] sm:text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Given By</p>
+                      <Link 
+                        to={`/profile?id=${slip.fromUserId}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="text-[11px] sm:text-xs font-bold text-white hover:text-primary transition-colors truncate block"
+                      >
+                        {getUserName(slip.fromUserId)}
+                      </Link>
                     </div>
 
                     <div className="space-y-0.5 sm:space-y-1">
-                      <p className="text-[9px] sm:text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">
-                        {activeTab === 'sent' ? 'Referral Receiver' : activeTab === 'received' ? 'Referral Sender' : 'Members'}
-                      </p>
-                      {activeTab === 'sent' ? (
-                        <Link 
-                          to={`/profile?id=${slip.toUserId}`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="text-[11px] sm:text-xs font-bold text-white hover:text-primary transition-colors truncate block"
-                        >
-                          {getUserName(slip.toUserId)}
-                        </Link>
-                      ) : activeTab === 'received' ? (
-                        <Link 
-                          to={`/profile?id=${slip.fromUserId}`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="text-[11px] sm:text-xs font-bold text-white hover:text-primary transition-colors truncate block"
-                        >
-                          {getUserName(slip.fromUserId)}
-                        </Link>
-                      ) : (
-                        <div className="text-[10px] sm:text-xs font-medium text-white">
-                          <div className="truncate">From: {getUserName(slip.fromUserId)}</div>
-                          <div className="truncate">To: {getUserName(slip.toUserId)}</div>
-                        </div>
-                      )}
+                      <p className="text-[9px] sm:text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Received By</p>
+                      <Link 
+                        to={`/profile?id=${slip.toUserId}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="text-[11px] sm:text-xs font-bold text-white hover:text-primary transition-colors truncate block"
+                      >
+                        {getUserName(slip.toUserId)}
+                      </Link>
                     </div>
 
                     <div className="space-y-0.5 sm:space-y-1">
-                      <p className="text-[9px] sm:text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Category</p>
-                      <span className="inline-block px-2 py-0.5 text-[9px] sm:text-[10px] font-semibold text-neutral-300 bg-white/5 rounded-md border border-white/10 truncate max-w-full">
-                        {businessCategory}
-                      </span>
+                      <p className="text-[9px] sm:text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Date</p>
+                      <p className="text-[11px] sm:text-xs font-semibold text-white">
+                        {format(new Date(slip.createdAt), 'dd MMM yyyy')}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1">
+                      <p className="text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Amount</p>
+                      <p className="text-sm font-bold text-emerald-400 tracking-tight">
+                        ₹{Number(slip.businessValue || slip.business_value || slip.amount || 0).toLocaleString('en-IN')}
+                      </p>
                     </div>
 
                     <div className="space-y-1">
@@ -1373,26 +1383,19 @@ export function ThankYouSlips() {
                     </div>
 
                     <div className="space-y-1">
-                      <p className="text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Slip Date</p>
-                      <p className="text-xs font-semibold text-white">
-                        {format(new Date(slip.createdAt), 'dd MMM yyyy')}
-                      </p>
-                    </div>
-
-                    <div className="space-y-1">
-                      <p className="text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">
-                        {activeTab === 'sent' ? 'Business Received' : 'Business Amount'}
-                      </p>
-                      <p className="text-sm font-bold text-emerald-400 tracking-tight">
-                        ₹{Number(slip.businessValue || slip.business_value || slip.amount || 0).toLocaleString('en-IN')}
-                      </p>
+                      <p className="text-[10px] font-semibold text-neutral-400 uppercase tracking-wider">Category</p>
+                      <span className="inline-block px-2 py-0.5 text-[9px] sm:text-[10px] font-semibold text-neutral-300 bg-white/5 rounded-md border border-white/10 truncate max-w-full">
+                        {businessCategory}
+                      </span>
                     </div>
                   </div>
 
-                  {/* Notes & View Details Footer */}
+                  {/* Description & View Details Footer */}
                   <div className="pt-3 border-t border-white/5 flex items-center justify-between gap-2">
-                    {slip.notes ? (
-                      <p className="text-xs text-neutral-300 italic line-clamp-1 leading-relaxed max-w-[70%]">"{slip.notes}"</p>
+                    {((slip as any).businessRequirement || slip.notes) ? (
+                      <p className="text-xs text-neutral-300 italic line-clamp-1 leading-relaxed max-w-[70%]">
+                        "{(slip as any).businessRequirement || slip.notes}"
+                      </p>
                     ) : <div />}
                     <div className="flex items-center gap-4 shrink-0 ml-auto">
                       {(() => {
@@ -1768,8 +1771,11 @@ export function ThankYouSlips() {
             ? format(new Date(selectedSlipForDetails.createdAt), 'dd MMM yyyy')
             : 'Unknown Date';
           const formattedAmount = `₹${Number(selectedSlipForDetails.businessValue || (selectedSlipForDetails as any).business_value || (selectedSlipForDetails as any).amount || 0).toLocaleString('en-IN')}`;
-
-          const showToField = isMasterAdmin || isChapterAdmin;
+          const descriptionText =
+            (selectedSlipForDetails as any).businessRequirement ||
+            (selectedSlipForDetails as any).business_requirement ||
+            selectedSlipForDetails.notes ||
+            'Thank you';
 
           return (
             <div className="space-y-4 p-1">
@@ -1784,10 +1790,16 @@ export function ThankYouSlips() {
                   </span>
                 </div>
 
-                {/* Member */}
+                {/* Given By */}
                 <div className="flex items-center justify-between pb-3 border-b border-white/5">
-                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Member:</span>
+                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Given By:</span>
                   <span className="text-sm font-bold text-white text-right max-w-[60%] break-words">{senderName}</span>
+                </div>
+
+                {/* Received By */}
+                <div className="flex items-center justify-between pb-3 border-b border-white/5">
+                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Received By:</span>
+                  <span className="text-sm font-bold text-white text-right max-w-[60%] break-words">{receiverName}</span>
                 </div>
 
                 {/* Date */}
@@ -1798,33 +1810,25 @@ export function ThankYouSlips() {
 
                 {/* Amount */}
                 <div className="flex items-center justify-between pb-3 border-b border-white/5">
-                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">{
-                    String(senderId) === String(currentUserId) ? "Business Received:" : "Business Amount:"
-                  }</span>
+                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Amount:</span>
                   <span className="text-base font-extrabold text-emerald-400 text-right max-w-[60%] truncate">{formattedAmount}</span>
                 </div>
 
-                {/* From */}
-                <div className="flex items-center justify-between pb-3 border-b border-white/5">
-                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">From:</span>
-                  <span className="text-sm font-bold text-white text-right max-w-[60%] break-words">{senderName}</span>
-                </div>
-
-                {/* To (Only for Master Admin and Chapter Admin) */}
-                {showToField && (
-                  <div className="flex items-center justify-between pb-3 border-b border-white/5">
-                    <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">To:</span>
-                    <span className="text-sm font-bold text-white text-right max-w-[60%] break-words">{receiverName}</span>
-                  </div>
-                )}
-
-                {/* Notes */}
+                {/* Description */}
                 <div className="flex flex-col gap-1.5 pt-1">
-                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Notes:</span>
+                  <span className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Description:</span>
                   <p className="text-xs text-neutral-200 leading-relaxed italic bg-black/20 p-3 rounded-xl border border-white/5">
-                    {selectedSlipForDetails.notes || 'Thank you'}
+                    {descriptionText}
                   </p>
                 </div>
+                {selectedSlipForDetails.notes && (selectedSlipForDetails as any).businessRequirement && selectedSlipForDetails.notes !== (selectedSlipForDetails as any).businessRequirement && (
+                  <div className="flex flex-col gap-1 pt-1">
+                    <span className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider">Remarks:</span>
+                    <p className="text-xs text-neutral-300 leading-relaxed italic bg-black/20 p-2.5 rounded-xl border border-white/5">
+                      {selectedSlipForDetails.notes}
+                    </p>
+                  </div>
+                )}
               </div>
               <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
                 <div className="flex items-center gap-2">

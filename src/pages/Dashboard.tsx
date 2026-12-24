@@ -23,7 +23,8 @@ import { Modal } from '../components/Modal';
 import { supabase } from '../lib/supabaseClient';
 import { calculateSubscriptionDetails } from '../utils/timeUtils';
 import { deduplicateSlips } from '../utils/deduplicateSlips';
-import { deduplicateById, deduplicateGuests, deduplicateReferrals, resolveSlipAmount } from '../utils/referralAnalytics';
+import { deduplicateById, deduplicateGuests, deduplicateReferrals, isDeletedOrArchivedUser, resolveSlipAmount } from '../utils/referralAnalytics';
+import { getDirectorySnapshot } from '../utils/directoryCache';
 import { calculateProfileCompletion } from '../utils/profileUtils';
 import { calculateMemberGrowthScore, isDateInRange, calculateMemberGrowthScoreData, calculateChapterGrowthScoreData, getWorkspaceChecklistTasks, syncGrowthScoreToDatabase, getISTDayBounds, getISTDateString } from '../utils/growthScore';
 import {
@@ -408,6 +409,7 @@ export function Analytics() {
 
 
   // Chapter-specific telemetry states
+  const [allDirectoryUsers, setAllDirectoryUsers] = useState<any[]>([]);
   const [allUsersList, setAllUsersList] = useState<any[]>([]);
   const [chapterUsers, setChapterUsers] = useState<any[]>([]);
   const [allSlips, setAllSlips] = useState<any[]>([]);
@@ -610,6 +612,21 @@ export function Analytics() {
       setChapterUsers(chapterMems);
     });
 
+    // Fetch complete cross-chapter + historical directory snapshot strictly for accurate name resolution
+    let isDirectoryMounted = true;
+    const loadFullDirectory = () => {
+      getDirectorySnapshot()
+        .then((snap) => {
+          if (isDirectoryMounted) {
+            setAllDirectoryUsers(snap.allUsers || snap.users || []);
+          }
+        })
+        .catch(() => {});
+    };
+    loadFullDirectory();
+    window.addEventListener('members-refresh', loadFullDirectory);
+    window.addEventListener('dashboard-refresh', loadFullDirectory);
+
     const candidateLowerSet = new Set(userCandidateIds.map(id => String(id || '').trim().toLowerCase()).filter(Boolean));
 
     // 2. Subscribe to thank you slips
@@ -691,6 +708,9 @@ export function Analytics() {
     });
 
     return () => {
+      isDirectoryMounted = false;
+      window.removeEventListener('members-refresh', loadFullDirectory);
+      window.removeEventListener('dashboard-refresh', loadFullDirectory);
       unsubUsers();
       unsubSlips();
       unsubSubRequests();
@@ -1137,12 +1157,13 @@ export function Analytics() {
       });
     };
 
+    (allDirectoryUsers || []).forEach(register);
     (allUsersList || []).forEach(register);
     (chapterUsers || []).forEach(register);
     if (profile) register(profile);
 
     return map;
-  }, [allUsersList, chapterUsers, profile]);
+  }, [allDirectoryUsers, allUsersList, chapterUsers, profile]);
 
   // Robust validation helper that checks if a string is an authentic real member name
   const isValidRealName = useCallback((name?: any): boolean => {
@@ -1212,12 +1233,20 @@ export function Analytics() {
   }, [isValidRealName]);
 
   // Primary real member name resolution function
-  const resolveMemberName = useCallback((userId?: string | number | null, candidateName?: string | null, fallback: string = 'Member'): string => {
+  const resolveMemberName = useCallback((userId?: string | number | null, candidateName?: string | null, fallback: string = 'Unavailable Member'): string => {
     const targetId = userId !== undefined && userId !== null ? String(userId).trim() : '';
 
     if (targetId) {
       const targetLower = targetId.toLowerCase();
       const u = userMap.get(targetLower) ||
+        allDirectoryUsers.find(x =>
+          String(x.id || '').toLowerCase() === targetLower ||
+          String(x.uid || '').toLowerCase() === targetLower ||
+          String(x.user_id || '').toLowerCase() === targetLower ||
+          String(x.userId || '').toLowerCase() === targetLower ||
+          String(x.member_id || '').toLowerCase() === targetLower ||
+          String(x.memberId || '').toLowerCase() === targetLower
+        ) ||
         allUsersList.find(x => 
           String(x.id || '').toLowerCase() === targetLower ||
           String(x.uid || '').toLowerCase() === targetLower ||
@@ -1233,8 +1262,12 @@ export function Analytics() {
 
       if (u) {
         const extracted = extractUserName(u);
+        const deleted = isDeletedOrArchivedUser(u);
         if (extracted) {
-          return extracted;
+          return deleted ? `${extracted} (Unavailable)` : extracted;
+        }
+        if (deleted) {
+          return 'Unavailable Member';
         }
       }
 
@@ -1254,23 +1287,24 @@ export function Analytics() {
       const userFromCandidate = userMap.get(clean.toLowerCase());
       if (userFromCandidate) {
         const extracted = extractUserName(userFromCandidate);
-        if (extracted) return extracted;
+        const deleted = isDeletedOrArchivedUser(userFromCandidate);
+        if (extracted) return deleted ? `${extracted} (Unavailable)` : extracted;
       }
       if (isValidRealName(clean)) {
         return clean;
       }
     }
 
-    // If fallback is a valid real name, use it; otherwise provide a clean descriptive fallback
+    // If fallback is a valid real name, use it; otherwise provide a clean unavailable-member fallback
     if (fallback && isValidRealName(fallback)) {
       return fallback.trim();
     }
 
-    return 'Network Member';
-  }, [userMap, allUsersList, chapterUsers, profile, isValidRealName, extractUserName]);
+    return 'Unavailable Member';
+  }, [userMap, allDirectoryUsers, allUsersList, chapterUsers, profile, isValidRealName, extractUserName]);
 
   const getMemberName = useCallback((userId: string) => {
-    return resolveMemberName(userId, null, 'Network Member');
+    return resolveMemberName(userId, null, 'Unavailable Member');
   }, [resolveMemberName]);
 
   const referralsPassedCount = useMemo(() => {
@@ -2011,7 +2045,7 @@ export function Analytics() {
           id: 'ref-' + r.id,
           activity: `${senderName} referred ${receiverName}`,
           title: `${senderName} referred ${receiverName}`,
-          desc: `${senderName} referred ${receiverName}${details}`,
+          desc: `Referred By: ${senderName} • Referred To: ${receiverName}${details}`,
           type: 'referral',
           memberName: senderName,
           senderName: senderName,
@@ -2046,14 +2080,14 @@ export function Analytics() {
         activities.push({
           id: 'slip-' + s.id,
           activity: isBizClosed 
-            ? `${senderName} closed ₹${val.toLocaleString('en-IN')} with ${receiverName}`
-            : `${senderName} submitted Thank You Slip to ${receiverName}`,
+            ? `Thank You Slip • ₹${val.toLocaleString('en-IN')}`
+            : `Thank You Slip Submitted`,
           title: isBizClosed 
-            ? `${senderName} closed ₹${val.toLocaleString('en-IN')} with ${receiverName}`
+            ? `Thank You Slip: ${senderName} ➔ ${receiverName} (₹${val.toLocaleString('en-IN')})`
             : `Thank You Slip: ${senderName} ➔ ${receiverName}`,
           desc: isBizClosed 
-            ? `${senderName} closed ₹${val.toLocaleString('en-IN')} business with ${receiverName}`
-            : `${senderName} submitted thank you slip to ${receiverName}`,
+            ? `Given By: ${senderName} • Received By: ${receiverName} • ₹${val.toLocaleString('en-IN')}`
+            : `Given By: ${senderName} • Received By: ${receiverName}`,
           type: 'business',
           memberName: senderName,
           senderName: senderName,
@@ -2691,16 +2725,25 @@ export function Analytics() {
           if (st === 'closed' || st === 'completed' || st === 'converted') bColor = 'emerald';
           if (st === 'cancelled' || st === 'not_converted') bColor = 'red';
 
+          const descParts = [
+            ref.requirement || ref.business_requirement,
+            ref.notes
+          ].filter((v) => v && String(v).trim() && String(v).trim() !== '-');
+
           return {
             id: String(ref.id),
-            title: isSentByMe ? `To: ${recipientName}` : `From: ${giverName}`,
-            subtitle: `Customer: ${ref.customer_name || ref.contact_name || 'Referral'}${usePersonalStats ? ` • ${isSentByMe ? 'Referral Given' : 'Referral Received'}` : ''}`,
+            title: `${giverName} ➔ ${recipientName}`,
+            subtitle: `${ref.customer_name || ref.contact_name ? `Client: ${ref.customer_name || ref.contact_name}` : 'Referral'}${usePersonalStats ? ` • ${isSentByMe ? 'Referral Given' : 'Referral Received'}` : ''}`,
+            metaRows: [
+              { label: 'Referred By', value: giverName },
+              { label: 'Referred To', value: recipientName },
+            ],
             icon: <Share2 size={20} className="text-purple-400" />,
             badgeText: ref.status || 'Pending',
             badgeColor: bColor,
             date: ref.created_at ? formatDate(ref.created_at) : null,
             time: ref.created_at ? formatTimeStr('', ref.created_at) : null,
-            notes: ref.notes || ref.requirement || ref.business_requirement || '-'
+            notes: descParts.join(' — ') || '-'
           };
         });
 
@@ -2780,37 +2823,59 @@ export function Analytics() {
 
         const mapped = list.map((slip: any) => {
           const { linkedRef, slipSenderId, slipReceiverId, bizGiverId, bizReceiverId } = getSlipParts(slip);
-          const giverName = resolveMemberName(bizGiverId, slip.receiver_name || slip.toUserName);
-          const receiverName = resolveMemberName(bizReceiverId, slip.sender_name || slip.fromUserName);
-          const slipSenderName = resolveMemberName(slipSenderId, slip.sender_name || slip.fromUserName);
-          const slipReceiverName = resolveMemberName(slipReceiverId, slip.receiver_name || slip.toUserName);
+          const giverName = resolveMemberName(
+            bizGiverId,
+            linkedRef
+              ? (linkedRef.from_user_name || linkedRef.fromUserName || linkedRef.sender_name || slip.toUserName || slip.receiver_name)
+              : (slip.toUserName || slip.to_user_name || slip.receiver_name)
+          );
+          const receiverName = resolveMemberName(
+            bizReceiverId,
+            linkedRef
+              ? (linkedRef.to_user_name || linkedRef.toUserName || linkedRef.receiver_name || slip.fromUserName || slip.sender_name)
+              : (slip.fromUserName || slip.from_user_name || slip.sender_name)
+          );
+          const slipSenderName = resolveMemberName(slipSenderId, slip.fromUserName || slip.from_user_name || slip.sender_name);
+          const slipReceiverName = resolveMemberName(slipReceiverId, slip.toUserName || slip.to_user_name || slip.receiver_name);
           const isGiver = candidateLowerSet.has(bizGiverId.toLowerCase());
-          const isSlipSender = candidateLowerSet.has(slipSenderId.toLowerCase());
           const val = resolveSlipAmount(slip, linkedRef);
+          const slipDescParts = [
+            slip.business_requirement || slip.businessRequirement || linkedRef?.business_requirement || linkedRef?.requirement,
+            slip.notes || slip.thank_you_message
+          ].filter((v) => v && String(v).trim() && String(v).trim() !== '-');
+          const slipNotesText = slipDescParts.join(' — ') || '-';
 
           if (!isThank) {
             return {
               id: String(slip.id),
               title: slip.customer_name || slip.customerName || (isGiver ? `Business Given to ${receiverName}` : `Business Received from ${giverName}`),
-              subtitle: isGiver ? `To: ${receiverName} (Business Given)` : `From: ${giverName} (Business Received)`,
+              subtitle: isGiver ? `Business Given (${giverName} ➔ ${receiverName})` : `Business Received (${giverName} ➔ ${receiverName})`,
+              metaRows: [
+                { label: 'Given By (TYS)', value: slipSenderName },
+                { label: 'Received By (TYS)', value: slipReceiverName },
+              ],
               icon: <Briefcase size={20} className="text-emerald-400" />,
               badgeText: `₹${val.toLocaleString('en-IN')}`,
               badgeColor: 'emerald' as const,
               date: slip.created_at ? formatDate(slip.created_at) : null,
               time: slip.created_at ? formatTimeStr('', slip.created_at) : null,
-              notes: slip.notes || slip.thank_you_message || '-'
+              notes: slipNotesText
             };
           } else {
             return {
               id: String(slip.id),
-              title: slip.customer_name || slip.customerName ? `Client: ${slip.customer_name || slip.customerName}` : (isSlipSender ? `Thank You to ${slipReceiverName}` : `Thank You from ${slipSenderName}`),
-              subtitle: isSlipSender ? `Sent to: ${slipReceiverName} (Thank You Given)` : `Received from: ${slipSenderName} (Thank You Received)`,
+              title: `${slipSenderName} ➔ ${slipReceiverName}`,
+              subtitle: slip.customer_name || slip.customerName ? `Client: ${slip.customer_name || slip.customerName}` : 'Thank You Slip',
+              metaRows: [
+                { label: 'Given By', value: slipSenderName },
+                { label: 'Received By', value: slipReceiverName },
+              ],
               icon: <FileText size={20} className="text-cyan-400" />,
               badgeText: `₹${val.toLocaleString('en-IN')}`,
               badgeColor: 'emerald' as const,
               date: slip.created_at ? formatDate(slip.created_at) : null,
               time: slip.created_at ? formatTimeStr('', slip.created_at) : null,
-              notes: slip.notes || slip.thank_you_message || '-'
+              notes: slipNotesText
             };
           }
         });
@@ -3364,6 +3429,22 @@ export function Analytics() {
                 )}
               </div>
 
+              {/* Structured Participant Rows (Referred By / To or Given By / Received By) */}
+              {Array.isArray(r.metaRows) && r.metaRows.length > 0 && (
+                <div className="grid grid-cols-2 gap-2 text-[12px]">
+                  {r.metaRows.map((row: { label: string; value: string }, mIdx: number) => (
+                    <div key={mIdx} className="bg-[#0F172A] px-2.5 py-2 rounded-lg border border-white/5 min-w-0">
+                      <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                        {row.label}
+                      </span>
+                      <span className="text-white font-semibold truncate block" title={row.value}>
+                        {row.value}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Date & Time Row */}
               {(r.date || r.time) && (
                 <div className="flex items-center gap-4 text-[13px] text-neutral-300">
@@ -3384,7 +3465,7 @@ export function Analytics() {
 
               {/* Notes Row */}
               <div className="pt-3 border-t border-white/5">
-                <span className="text-[11px] font-bold text-neutral-500 uppercase tracking-wider mb-1 block">Notes / Details</span>
+                <span className="text-[11px] font-bold text-neutral-500 uppercase tracking-wider mb-1 block">Description / Notes</span>
                 <p className="text-[13px] text-neutral-300 font-medium line-clamp-2 break-words leading-relaxed" title={r.notes}>
                   {r.notes || '-'}
                 </p>

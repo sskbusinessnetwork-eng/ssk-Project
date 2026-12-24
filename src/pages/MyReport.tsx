@@ -50,6 +50,7 @@ export function MyReport() {
   
   const [loading, setLoading] = useState(true);
   const [allUsersList, setAllUsersList] = useState<any[]>([]);
+  const [allDirectoryUsers, setAllDirectoryUsers] = useState<any[]>([]);
   const [chaptersList, setChaptersList] = useState<any[]>([]);
   const [allReferrals, setAllReferrals] = useState<any[]>([]);
   const [allSlips, setAllSlips] = useState<any[]>([]);
@@ -94,6 +95,11 @@ export function MyReport() {
 
         if (isMounted) {
           setAllUsersList(snapshot.users || []);
+          setAllDirectoryUsers(
+            snapshot.allUsers && snapshot.allUsers.length > 0
+              ? snapshot.allUsers
+              : (snapshot.users || [])
+          );
           setChaptersList(snapshot.chapters || []);
           setAllReferrals(refsRes.data || []);
           const mappedSlips = (slipsRes.data || []).map((s: any) => {
@@ -742,7 +748,7 @@ export function MyReport() {
     const businessTxRows = buildBusinessTransactions({
       slips: chapterSlips,
       referrals: allReferrals,
-      users: allUsersList,
+      users: allDirectoryUsers.length > 0 ? allDirectoryUsers : allUsersList,
       viewerProfile: profile,
       scopedChapterId: userChapterId ? String(userChapterId) : undefined,
     });
@@ -1208,6 +1214,7 @@ export function MyReport() {
                 userChapterId,
                 chapterNameFallback: formattedChapterCardName,
                 allUsersList,
+                lookupUsers: allDirectoryUsers,
                 chapters: chaptersList,
                 allReferrals,
                 allSlips,

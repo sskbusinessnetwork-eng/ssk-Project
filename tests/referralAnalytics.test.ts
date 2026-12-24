@@ -9,6 +9,9 @@ import {
   getReferralParticipantIds,
   getSlipParticipantIds,
   idsMatch,
+  buildUsersLookupMap,
+  resolveReferralParticipants,
+  resolveSlipDisplayParticipants,
 } from '../src/utils/referralAnalytics';
 import { filterAndPaginateTransactions } from '../src/components/modals/BusinessValueDetailsModal';
 import { deduplicateSlips } from '../src/utils/deduplicateSlips';
@@ -413,3 +416,92 @@ test('findDuplicateReferral prevents duplicate active referrals and resolveSlipA
   assert.equal(resolveSlipAmount({ business_value: 5000 }, undefined), 5000);
   assert.equal(idsMatch('USER-A', ' user-a '), true);
 });
+
+test('resolveReferralParticipants & resolveSlipDisplayParticipants map sender/receiver IDs accurately across chapters and handle unavailable members', () => {
+  const crossChapterMember = {
+    id: 'user-cross-id',
+    uid: 'user-cross-uid',
+    name: 'Kavya Nair',
+    role: 'MEMBER',
+    chapter_id: 'chap-2',
+  };
+  const deletedMember = {
+    id: 'user-deleted-id',
+    uid: 'user-deleted-uid',
+    name: 'Rohan Joshi',
+    role: 'MEMBER',
+    chapter_id: 'chap-1',
+    status: 'DELETED',
+    deleted: true,
+  };
+
+  const usersMap = buildUsersLookupMap([
+    memberA,
+    memberB,
+    crossChapterMember,
+    deletedMember,
+  ]);
+
+  // Same-chapter referral: Aarav refers to Bhavna (never swapped)
+  const refSame = {
+    id: 'ref-same',
+    sender_id: memberA.id,
+    receiver_id: memberB.id,
+    senderName: 'Member',
+    receiverName: 'Member',
+  };
+  const resolvedSame = resolveReferralParticipants(refSame, usersMap);
+  assert.equal(resolvedSame.referredByName, 'Aarav Sharma');
+  assert.equal(resolvedSame.referredToName, 'Bhavna Patel');
+  assert.equal(resolvedSame.isReferredByUnavailable, false);
+  assert.equal(resolvedSame.isReferredToUnavailable, false);
+
+  // Cross-chapter referral & deleted receiver
+  const refCrossDeleted = {
+    id: 'ref-cross-deleted',
+    from_user_id: crossChapterMember.uid,
+    to_user_id: deletedMember.id,
+  };
+  const resolvedCross = resolveReferralParticipants(refCrossDeleted, usersMap);
+  assert.equal(resolvedCross.referredByName, 'Kavya Nair');
+  assert.equal(resolvedCross.referredToName, 'Rohan Joshi (Unavailable)');
+  assert.equal(resolvedCross.isReferredByUnavailable, false);
+  assert.equal(resolvedCross.isReferredToUnavailable, true);
+
+  // Missing user ID gracefully falls back to Unavailable Member
+  const refMissing = {
+    id: 'ref-missing',
+    sender_id: 'non-existent-id',
+    receiver_id: memberA.uid,
+  };
+  const resolvedMissing = resolveReferralParticipants(refMissing, usersMap);
+  assert.equal(resolvedMissing.referredByName, 'Unavailable Member');
+  assert.equal(resolvedMissing.referredToName, 'Aarav Sharma');
+  assert.equal(resolvedMissing.isReferredByUnavailable, true);
+  assert.equal(resolvedMissing.isReferredToUnavailable, false);
+
+  // Thank You Slip: Bhavna (from_user_id) sends TYS to Kavya (to_user_id)
+  const slipCross = {
+    id: 'slip-cross',
+    from_user_id: memberB.id,
+    to_user_id: crossChapterMember.uid,
+  };
+  const resolvedSlip = resolveSlipDisplayParticipants(slipCross, usersMap);
+  assert.equal(resolvedSlip.givenByName, 'Bhavna Patel');
+  assert.equal(resolvedSlip.receivedByName, 'Kavya Nair');
+  assert.equal(resolvedSlip.isGivenByUnavailable, false);
+  assert.equal(resolvedSlip.isReceivedByUnavailable, false);
+
+  // Thank You Slip involving deleted/missing member never shows "Member" or swaps sides
+  const slipDeleted = {
+    id: 'slip-deleted',
+    submitted_by: deletedMember.uid,
+    to_user_id: 'missing-receiver-id',
+  };
+  const resolvedSlipDeleted = resolveSlipDisplayParticipants(slipDeleted, usersMap);
+  assert.equal(resolvedSlipDeleted.givenByName, 'Rohan Joshi (Unavailable)');
+  assert.equal(resolvedSlipDeleted.receivedByName, 'Unavailable Member');
+  assert.equal(resolvedSlipDeleted.isGivenByUnavailable, true);
+  assert.equal(resolvedSlipDeleted.isReceivedByUnavailable, true);
+});
+

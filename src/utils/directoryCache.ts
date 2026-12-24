@@ -2,6 +2,7 @@ import { supabase } from '../lib/supabaseClient';
 
 export interface DirectorySnapshot {
   users: any[];
+  allUsers?: any[];
   chapters: any[];
   categories: any[];
   fetchedAt: number;
@@ -155,6 +156,7 @@ export async function getDirectorySnapshot(options?: {
 
     const snapshot: DirectorySnapshot = {
       users: activeUsers,
+      allUsers: usersRes?.data || [],
       chapters: chaptersRes?.data || [],
       categories: categoriesRes?.data || [],
       fetchedAt: Date.now()

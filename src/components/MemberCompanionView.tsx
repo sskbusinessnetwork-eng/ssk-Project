@@ -567,31 +567,36 @@ export const MemberCompanionView = React.memo(function MemberCompanionView({
                 const isReceiver = currentUid && String(act.toUserId || '').toLowerCase() === currentUid;
 
                 if (isSender && act.receiverName) {
-                  displayTitle = `Referral sent to ${act.receiverName}`;
-                  displayDesc = `You referred ${act.receiverName}`;
+                  displayTitle = `Referral Given to ${act.receiverName}`;
+                  displayDesc = `Referred By: ${act.senderName || 'You'} • Referred To: ${act.receiverName}`;
                 } else if (isReceiver && act.senderName) {
-                  displayTitle = `Referral received from ${act.senderName}`;
-                  displayDesc = `Referral received from ${act.senderName}`;
+                  displayTitle = `Referral Received from ${act.senderName}`;
+                  displayDesc = `Referred By: ${act.senderName} • Referred To: ${act.receiverName || 'You'}`;
                 } else if (act.senderName && act.receiverName) {
-                  displayTitle = `${act.senderName} referred ${act.receiverName}`;
-                  displayDesc = `${act.senderName} referred ${act.receiverName}`;
+                  displayTitle = `${act.senderName} ➔ ${act.receiverName}`;
+                  displayDesc = `Referred By: ${act.senderName} • Referred To: ${act.receiverName}`;
                 }
               } else if (act.type === 'business') {
                 const isSender = currentUid && String(act.fromUserId || '').toLowerCase() === currentUid;
                 const isReceiver = currentUid && String(act.toUserId || '').toLowerCase() === currentUid;
-                const val = act.amount || 0;
+                const val = Number(act.amount || 0);
+                const formattedVal = val > 0 ? `₹${val.toLocaleString('en-IN')}` : '';
 
-                if (val > 0) {
-                  if (isSender && act.receiverName) {
-                    displayTitle = `₹${Number(val).toLocaleString('en-IN')} Business Given`;
-                    displayDesc = `Closed ₹${Number(val).toLocaleString('en-IN')} with ${act.receiverName}`;
-                  } else if (isReceiver && act.senderName) {
-                    displayTitle = `₹${Number(val).toLocaleString('en-IN')} Business Received`;
-                    displayDesc = `Received ₹${Number(val).toLocaleString('en-IN')} from ${act.senderName}`;
-                  } else if (act.senderName && act.receiverName) {
-                    displayTitle = `${act.senderName} closed ₹${Number(val).toLocaleString('en-IN')} with ${act.receiverName}`;
-                    displayDesc = `${act.senderName} closed ₹${Number(val).toLocaleString('en-IN')} business with ${act.receiverName}`;
-                  }
+                if (isSender && act.receiverName) {
+                  displayTitle = formattedVal
+                    ? `${formattedVal} Business Received`
+                    : `Thank You Slip Sent to ${act.receiverName}`;
+                  displayDesc = `Given By: ${act.senderName || 'You'} • Received By: ${act.receiverName}`;
+                } else if (isReceiver && act.senderName) {
+                  displayTitle = formattedVal
+                    ? `${formattedVal} Business Given`
+                    : `Thank You Slip from ${act.senderName}`;
+                  displayDesc = `Given By: ${act.senderName} • Received By: ${act.receiverName || 'You'}`;
+                } else if (act.senderName && act.receiverName) {
+                  displayTitle = formattedVal
+                    ? `${formattedVal} • ${act.senderName} ➔ ${act.receiverName}`
+                    : `Thank You Slip: ${act.senderName} ➔ ${act.receiverName}`;
+                  displayDesc = `Given By: ${act.senderName} • Received By: ${act.receiverName}`;
                 }
               } else if (act.type === 'testimonial') {
                 const isSender = currentUid && String(act.fromUserId || '').toLowerCase() === currentUid;
