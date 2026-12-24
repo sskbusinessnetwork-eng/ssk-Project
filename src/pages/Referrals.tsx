@@ -964,6 +964,8 @@ export function Referrals() {
         to_user_id: targetReferrerId,
         customer_name: selectedReferral.contactName || refRecord?.contact_name || refRecord?.customer_name || '',
         business_value: Number(thankYouData.businessValue),
+        amount: Number(thankYouData.businessValue),
+        chapter_id: refRecord?.chapter_id || selectedReferral.chapter_id || profile?.chapter_id || null,
         notes: thankYouData.notes || '',
         thank_you_message: thankYouData.notes || '',
         created_at: new Date().toISOString()
@@ -1462,7 +1464,7 @@ export function Referrals() {
               <p className="text-xl font-black text-white mt-1">
                 ₹{filteredMasterReferrals.reduce((sum, r) => {
                   const slip = thankYouSlips.find(s => String(s.referralId || s.referral_id) === String(r.id));
-                  return sum + (slip ? Number(slip.businessValue || 0) : 0);
+                  return sum + (slip ? resolveSlipAmount(slip, r) : 0);
                 }, 0).toLocaleString('en-IN')}
               </p>
             </div>
@@ -1575,7 +1577,7 @@ export function Referrals() {
                             </span>
                           </td>
                           <td className="p-4 align-top text-right whitespace-nowrap font-bold text-white">
-                            {slip ? `₹${Number(slip.businessValue || 0).toLocaleString('en-IN')}` : '—'}
+                            {slip ? `₹${resolveSlipAmount(slip, ref).toLocaleString('en-IN')}` : '—'}
                           </td>
                         </tr>
                       );
@@ -2278,28 +2280,32 @@ export function Referrals() {
               </div>
 
               {/* Status Specific Info */}
-              {(selectedReferral.status === 'Completed' || selectedReferral.status === 'COMPLETED' || selectedReferral.status === 'CONVERTED' || selectedReferral.status === 'Converted to Business') && (
+              {(selectedReferral.status === 'Completed' || selectedReferral.status === 'COMPLETED' || selectedReferral.status === 'CONVERTED' || selectedReferral.status === 'Converted to Business') && (() => {
+                const matchedSlip = thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id));
+                const slipAmt = matchedSlip ? resolveSlipAmount(matchedSlip, selectedReferral) : 0;
+                return (
                 <div className="p-4 bg-emerald-950/20 rounded-[16px] border border-emerald-900/30">
                   <div className="flex items-center gap-2 mb-3">
                     <CheckCircle2 size={18} className="text-emerald-400" />
                     <p className="text-[10px] font-bold text-emerald-400 uppercase tracking-widest">Referral Converted</p>
                   </div>
-                  {thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id)) && (
+                  {matchedSlip && (
                     <div className="space-y-2">
                       <div className="flex justify-between items-center">
                         <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-tight">Amount Generated</span>
-                        <span className="text-sm font-bold text-emerald-400">₹{thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id))?.businessValue.toLocaleString()}</span>
+                        <span className="text-sm font-bold text-emerald-400">₹{slipAmt.toLocaleString('en-IN')}</span>
                       </div>
-                      {thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id))?.notes && (
+                      {matchedSlip.notes && (
                         <div>
                           <p className="text-[10px] font-bold text-emerald-400 uppercase tracking-tight mb-1">Thank You Note</p>
-                          <p className="text-xs font-medium text-emerald-400 italic">"{thankYouSlips.find(s => String(s.referralId || (s as any).referral_id || '') === String(selectedReferral.id))?.notes}"</p>
+                          <p className="text-xs font-medium text-emerald-400 italic">"{matchedSlip.notes}"</p>
                         </div>
                       )}
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
               {(selectedReferral.status === 'Rejected' || selectedReferral.status === 'NOT_CONVERTED') && (
                 <div className="p-4 bg-red-950/20 rounded-[16px] border border-red-900/30">

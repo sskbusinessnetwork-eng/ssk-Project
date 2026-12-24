@@ -94,17 +94,10 @@ export function Positions() {
       setLoading(false);
     });
 
-    // Subscribe to history
-    const qHistory = query(collection(db, 'position_history'), where('chapter_id', '==', selectedChapterId));
-    const unsubHistory = onSnapshot(qHistory, (snap) => {
-      const hist = (snap?.docs || []).map(d => ({ id: d.id, ...d.data() } as any));
-      hist.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-      setHistory(hist);
-    });
+    setHistory([]);
 
     return () => {
       unsub1();
-      unsubHistory();
     };
   }, [selectedChapterId]);
 
@@ -151,15 +144,18 @@ export function Positions() {
           }, 8_000);
 
           const contentType = res.headers.get('content-type') || '';
-          if (res.ok && contentType.includes('application/json')) {
+          if (contentType.includes('application/json')) {
             const data = await res.json();
-            if (data.success) {
+            if (res.ok && data.success) {
               success = true;
-            } else {
-              throw new Error(data.error || 'Failed to update position via API');
+            } else if (res.status === 400 || res.status === 403 || res.status === 404) {
+              throw new Error(data.error || 'Failed to update position');
             }
           }
         } catch (err: any) {
+          if (err?.message && (err.message.includes('Unauthorized') || err.message.includes('Only') || err.message.includes('Invalid'))) {
+            throw err;
+          }
           console.warn("API fetch failed or returned error, trying direct database update:", err);
         }
 

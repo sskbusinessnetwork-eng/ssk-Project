@@ -374,6 +374,7 @@ export function SubmitThankYouSlipModal({
 
         const updatePayload: Record<string, any> = {
           business_value: Number(formData.businessValue),
+          amount: Number(formData.businessValue),
           notes: notesText,
           thank_you_message: notesText,
           contact_name: customerName,
@@ -502,6 +503,8 @@ export function SubmitThankYouSlipModal({
         contact_phone: contactPhone,
         business_requirement: businessRequirement,
         business_value: Number(formData.businessValue),
+        amount: Number(formData.businessValue),
+        chapter_id: effectiveSender?.chapter_id || (effectiveSender as any)?.chapterId || profile?.chapter_id || null,
         notes: formData.notes ? formData.notes.trim() : '',
         thank_you_message: formData.notes ? formData.notes.trim() : '',
         created_at: new Date().toISOString()

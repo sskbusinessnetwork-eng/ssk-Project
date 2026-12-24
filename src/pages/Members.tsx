@@ -402,6 +402,8 @@ export function Members() {
         actualChapterAdminName = chapterAdminUser.name || actualChapterAdminName;
       }
 
+      const syncedSub = buildSyncedSubscriptionPayload(newMemberData.subscriptionStart, newMemberData.subscriptionEnd);
+
       // 3. MEMBER DATA STRUCTURE
       const memberProfile = {
         name: newMemberData.name.trim(),
@@ -418,7 +420,7 @@ export function Members() {
         disabled: false,
         deleted: false,
         blocked: false,
-        password: newMemberData.password,
+        password: bcrypt.hashSync(newMemberData.password, 10),
         password_changed: false,
         passwordChanged: false,
         must_change_password: true,
@@ -428,12 +430,12 @@ export function Members() {
         chapterName: finalChapterName,
         createdByName: actualChapterAdminName,
         createdByRole: "CHAPTER_ADMIN",
-        admin_id: adminId,
-        adminId: adminId,
+        admin_id: actualChapterAdminId,
+        adminId: actualChapterAdminId,
         created_by: adminId,
         callerId: adminId,
         createdAt: new Date().toISOString(),
-        ...buildSyncedSubscriptionPayload(newMemberData.subscriptionStart, newMemberData.subscriptionEnd),
+        ...syncedSub,
         subscriptionType: "Annual",
         renewalRequested: false
       };
@@ -441,6 +443,22 @@ export function Members() {
       // 4. SAVE TO DATABASE (via authoritative single-record insert)
       const res = await addDoc(collection(db, "users"), memberProfile);
       const newUserId = res.id;
+      if (newUserId) {
+        await subscriptionService.upsertSubscription({
+          user_id: newUserId,
+          member_name: memberProfile.name,
+          chapter_id: finalChapterId,
+          chapter_name: finalChapterName,
+          position_name: 'Member',
+          subscription_start: syncedSub.subscription_start,
+          subscription_end: syncedSub.subscription_end,
+          membership_status: syncedSub.subscriptionStatus,
+          account_status: 'Active',
+          created_by: adminId
+        });
+      }
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
       
       // Create notifications
       try {
@@ -499,6 +517,7 @@ export function Members() {
     if (!selectedMember) return;
 
     setIsSubmitting(true);
+    setError(null);
     try {
       const targetMemberId = selectedMember.uid || selectedMember.id;
       if (!targetMemberId) {
@@ -507,6 +526,22 @@ export function Members() {
       const normalizedPhone = editMemberData.phone?.trim()
         ? normalizePhoneNumber(editMemberData.phone)
         : selectedMember.phone;
+
+      if (normalizedPhone) {
+        const editedDigits = normalizePhoneDigits(normalizedPhone);
+        const { data: existingRows, error: phoneErr } = await supabase
+          .from('users')
+          .select('id, phone, deleted, status');
+        if (phoneErr) throw phoneErr;
+        const dup = (existingRows || []).some((u: any) => {
+          if (String(u.id) === String(targetMemberId)) return false;
+          if (u.deleted === true || u.deleted === 'true' || u.status === 'DELETED') return false;
+          return editedDigits && normalizePhoneDigits(u.phone) === editedDigits;
+        });
+        if (dup) {
+          throw new Error('This phone number is already registered to another member.');
+        }
+      }
 
       const updates: Partial<UserProfile> & Record<string, any> = {
         name: editMemberData.name.trim(),
@@ -519,14 +554,18 @@ export function Members() {
         address: editMemberData.address
       };
 
-      if (editMemberData.password && editMemberData.password.trim()) {
-        if (editMemberData.password.trim().length < 6) {
+      if ((editMemberData as any).password && (editMemberData as any).password.trim()) {
+        if ((editMemberData as any).password.trim().length < 6) {
           throw new Error('Password must be at least 6 characters long.');
         }
-        updates.password = bcrypt.hashSync(editMemberData.password.trim(), 10);
+        updates.password = bcrypt.hashSync((editMemberData as any).password.trim(), 10);
       }
 
       await databaseService.update('users', targetMemberId, updates);
+      await supabase
+        .from('member_subscriptions')
+        .update({ member_name: updates.name, updated_at: new Date().toISOString() })
+        .eq('user_id', targetMemberId);
       invalidateDocsCache('users');
       invalidateDirectoryCache();
       setIsEditModalOpen(false);
@@ -549,6 +588,7 @@ export function Members() {
   };
 
   const openEditModal = (member: UserProfile) => {
+    setError(null);
     setSelectedMember(member);
     setEditMemberData({
       name: member.name || member.displayName || '',
@@ -679,7 +719,24 @@ export function Members() {
 
   const updateStatus = async (uid: string, membershipStatus: UserProfile['membershipStatus']) => {
     try {
-      await databaseService.update('users', uid, { membershipStatus });
+      await databaseService.update('users', uid, {
+        status: membershipStatus,
+        membershipStatus,
+        membership_status: membershipStatus,
+        account_status: membershipStatus === 'ACTIVE' ? 'Active' : 'Suspended'
+      });
+      await supabase
+        .from('member_subscriptions')
+        .update({
+          membership_status: membershipStatus,
+          account_status: membershipStatus === 'ACTIVE' ? 'Active' : 'Suspended',
+          updated_at: new Date().toISOString()
+        })
+        .eq('user_id', uid);
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
+      window.dispatchEvent(new Event('members-refresh'));
+      window.dispatchEvent(new Event('dashboard-refresh'));
       setSuccessMessage(`Status updated to ${membershipStatus} successfully!`);
       triggerSuccessToast(`Status updated to ${membershipStatus} successfully!`);
       setTimeout(() => setSuccessMessage(null), 3000);
@@ -755,11 +812,48 @@ export function Members() {
     const chapter = chapters.find(c => c.id === newChapterId);
     if (!member || !chapter) return;
 
+    const oldChapterId = member.chapter_id || (member as any).chapterId;
     try {
       await databaseService.update('users', memberId, {
         chapter_id: newChapterId,
-        chapter_name: chapter.chapter_name
+        chapter_name: chapter.chapter_name,
+        chapterName: chapter.chapter_name,
+        role: 'MEMBER',
+        position: 'member',
+        chapter_position: 'MEMBER'
       });
+
+      if (oldChapterId && String(oldChapterId) !== String(newChapterId)) {
+        const { data: oldChap } = await supabase
+          .from('chapters')
+          .select('chapter_admin_id, president_id, vice_president_id, treasurer_id')
+          .eq('id', oldChapterId)
+          .maybeSingle();
+        if (oldChap) {
+          const chapPatch: Record<string, any> = {};
+          if (String(oldChap.chapter_admin_id) === String(memberId)) chapPatch.chapter_admin_id = null;
+          if (String(oldChap.president_id) === String(memberId)) chapPatch.president_id = null;
+          if (String(oldChap.vice_president_id) === String(memberId)) chapPatch.vice_president_id = null;
+          if (String(oldChap.treasurer_id) === String(memberId)) chapPatch.treasurer_id = null;
+          if (Object.keys(chapPatch).length > 0) {
+            await supabase.from('chapters').update(chapPatch).eq('id', oldChapterId);
+          }
+        }
+      }
+
+      await supabase
+        .from('member_subscriptions')
+        .update({
+          chapter_id: newChapterId,
+          chapter_name: chapter.chapter_name,
+          position_name: 'Member',
+          updated_at: new Date().toISOString()
+        })
+        .eq('user_id', memberId);
+
+      invalidateDocsCache('users');
+      invalidateDocsCache('chapters');
+      invalidateDirectoryCache();
       triggerSuccessToast('Member transferred successfully!');
       window.dispatchEvent(new Event('members-refresh'));
       window.dispatchEvent(new Event('dashboard-refresh'));
@@ -932,7 +1026,7 @@ export function Members() {
                 className="h-11 px-6 bg-primary text-white rounded-[12px] text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-[0_2px_10px_rgba(0,0,0,0.02)] shadow-primary/10 flex items-center gap-2 hover:bg-primary/90 hover:shadow-[0_4px_20px_rgba(0,0,0,0.03)]"
               >
                 <Plus size={16} />
-                + Add Member
+                Add Member
               </button>
             )}
             {isMasterAdmin && (
@@ -1040,7 +1134,7 @@ export function Members() {
               </div>
             </div>
 
-            <MemberTable currentUserId={profile?.uid}
+            <MemberTable currentUserId={profile?.uid || profile?.id}
               members={filteredMembers}
               adminMap={adminMap}
               loading={loading}

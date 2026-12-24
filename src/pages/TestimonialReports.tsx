@@ -9,35 +9,50 @@ import { useAuth } from '../hooks/useAuth';
 import { getCleanFullName } from '../utils/authUtils';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ReportExportPayload } from '../utils/reportExport';
-import { deduplicateById } from '../utils/referralAnalytics';
+import { deduplicateById, isDeletedOrArchivedUser } from '../utils/referralAnalytics';
 
 export function TestimonialReports() {
   const [testimonials, setTestimonials] = useState<Testimonial[]>([]);
   const [loading, setLoading] = useState(true);
   const [members, setMembers] = useState<Record<string, UserProfile>>({});
+  const [chaptersMap, setChaptersMap] = useState<Record<string, string>>({});
   const { profile } = useAuth();
   const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
   const userChapterId = String(profile?.chapter_id || (profile as any)?.chapterId || '').trim();
 
   useEffect(() => {
-    // Fetch members for lookup
-    const fetchMembers = async () => {
-      const membersQuery = query(collection(db, 'users'));
-      const snapshot = await getDocs(membersQuery);
+    // Fetch members & chapters for lookup
+    const fetchMembersAndChapters = async () => {
+      const [snapshot, chaptersSnap] = await Promise.all([
+        getDocs(query(collection(db, 'users'))),
+        getDocs(query(collection(db, 'chapters')))
+      ]);
+
+      const chapMap: Record<string, string> = {};
+      chaptersSnap.forEach(docSnap => {
+        const c = docSnap.data() as any;
+        const cName = c.chapter_name || c.name || '';
+        if (cName) {
+          chapMap[docSnap.id.toLowerCase()] = cName;
+          if (c.id) chapMap[String(c.id).toLowerCase()] = cName;
+        }
+      });
+      setChaptersMap(chapMap);
+
       const membersMap: Record<string, UserProfile> = {};
       snapshot.forEach(docSnap => {
         const u = docSnap.data() as UserProfile;
-        if ((u as any).deleted === true || (u as any).deleted === 'true' || String((u as any).status || '').toUpperCase() === 'DELETED') {
+        if (isDeletedOrArchivedUser(u)) {
           return;
         }
-        membersMap[docSnap.id] = u;
-        if (u.uid) membersMap[String(u.uid)] = u;
-        if ((u as any).id) membersMap[String((u as any).id)] = u;
+        membersMap[docSnap.id.toLowerCase()] = u;
+        if (u.uid) membersMap[String(u.uid).toLowerCase()] = u;
+        if ((u as any).id) membersMap[String((u as any).id).toLowerCase()] = u;
       });
       setMembers(membersMap);
     };
 
-    fetchMembers();
+    fetchMembersAndChapters();
 
     const testimonialsQuery = query(collection(db, 'testimonials'));
     const unsubscribe = onSnapshot(testimonialsQuery, (snapshot) => {
@@ -52,17 +67,21 @@ export function TestimonialReports() {
     return () => unsubscribe();
   }, []);
 
+  const getMember = (id: string) => {
+    if (!id) return undefined;
+    return members[id.trim().toLowerCase()];
+  };
+
+  const resolveChapterName = (t: any, authorObj?: UserProfile, receiverObj?: UserProfile) => {
+    const cId = String(t.chapter_id || t.chapterId || receiverObj?.chapter_id || (receiverObj as any)?.chapterId || authorObj?.chapter_id || (authorObj as any)?.chapterId || '').trim().toLowerCase();
+    if (cId && chaptersMap[cId]) return chaptersMap[cId];
+    return (receiverObj as any)?.chapterName || (receiverObj as any)?.chapter_name || (authorObj as any)?.chapterName || (authorObj as any)?.chapter_name || 'N/A';
+  };
+
   const scopedTestimonials = useMemo(() => {
     const deduped = deduplicateById(testimonials);
     if (isMasterAdmin || !userChapterId) return deduped;
     const targetChap = userChapterId.toLowerCase();
-    const getMember = (id: string) => {
-      if (!id) return undefined;
-      if (members[id]) return members[id];
-      const lower = id.toLowerCase();
-      const matchKey = Object.keys(members).find(k => k.toLowerCase() === lower);
-      return matchKey ? members[matchKey] : undefined;
-    };
     return deduped.filter((t: any) => {
       const tChap = String(t.chapter_id || t.chapterId || '').trim().toLowerCase();
       if (tChap) return tChap === targetChap;
@@ -100,11 +119,13 @@ export function TestimonialReports() {
           { key: 'testimonial', header: 'Testimonial' },
         ],
         rows: scopedTestimonials.map((t: any) => {
-          const authId = String(t.authorMemberId || t.author_id || t.sender_id || '');
-          const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || '');
-          const author = getCleanFullName(members[authId]?.name) || 'Unknown';
-          const receiver = getCleanFullName(members[recId]?.name) || 'Unknown';
-          const chapter = members[recId]?.chapterName || members[authId]?.chapterName || 'N/A';
+          const authId = String(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId || t.giver_id || '');
+          const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || t.to_user_id || t.toUserId || '');
+          const authorObj = getMember(authId);
+          const receiverObj = getMember(recId);
+          const author = getCleanFullName(authorObj?.name) || 'Unknown';
+          const receiver = getCleanFullName(receiverObj?.name) || 'Unknown';
+          const chapter = resolveChapterName(t, authorObj, receiverObj);
           return {
             id: t.id || '',
             date: format(t.createdAt || t.created_at, 'dd MMM yyyy'),
@@ -153,11 +174,13 @@ export function TestimonialReports() {
             </thead>
             <tbody className="divide-y divide-neutral-200">
               {scopedTestimonials.map((t: any) => {
-                const authId = String(t.authorMemberId || t.author_id || t.sender_id || '');
-                const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || '');
-                const author = getCleanFullName(members[authId]?.name) || 'Unknown';
-                const receiver = getCleanFullName(members[recId]?.name) || 'Unknown';
-                const chapter = members[recId]?.chapterName || members[authId]?.chapterName || 'N/A';
+                const authId = String(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId || t.giver_id || '');
+                const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || t.to_user_id || t.toUserId || '');
+                const authorObj = getMember(authId);
+                const receiverObj = getMember(recId);
+                const author = getCleanFullName(authorObj?.name) || 'Unknown';
+                const receiver = getCleanFullName(receiverObj?.name) || 'Unknown';
+                const chapter = resolveChapterName(t, authorObj, receiverObj);
                 
                 return (
                   <tr key={t.id} className="hover:bg-neutral-50/50 transition-colors">

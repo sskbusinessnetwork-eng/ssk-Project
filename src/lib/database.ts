@@ -1185,6 +1185,7 @@ export async function addDoc(collectionRef: any, data: any) {
   }
 
   if (collectionPath === 'thank_you_slips') {
+    const resolvedSlipVal = Number(cleanData.business_value ?? cleanData.businessValue ?? cleanData.amount ?? cleanData.businessAmount ?? 0);
     const cleanSlipPayload = {
       referral_id: cleanData.referral_id || cleanData.referralId || null,
       sender_id: cleanData.sender_id || cleanData.senderId || cleanData.from_user_id || cleanData.fromUserId || cleanData.submitted_by || cleanData.submittedBy || null,
@@ -1192,8 +1193,10 @@ export async function addDoc(collectionRef: any, data: any) {
       submitted_by: cleanData.submitted_by || cleanData.submittedBy || cleanData.from_user_id || cleanData.fromUserId || null,
       from_user_id: cleanData.from_user_id || cleanData.fromUserId || cleanData.submitted_by || cleanData.submittedBy || null,
       to_user_id: cleanData.to_user_id || cleanData.toUserId || null,
+      chapter_id: cleanData.chapter_id || cleanData.chapterId || null,
       customer_name: cleanData.customer_name || cleanData.customerName || '',
-      business_value: Number(cleanData.business_value || cleanData.businessValue || cleanData.businessAmount || 0),
+      business_value: resolvedSlipVal,
+      amount: resolvedSlipVal,
       notes: cleanData.notes || cleanData.thankYouMessage || cleanData.businessDescription || '',
       thank_you_message: cleanData.thank_you_message || cleanData.notes || cleanData.thankYouMessage || '',
       created_at: cleanData.created_at || cleanData.createdAt || new Date().toISOString()
@@ -1694,11 +1697,19 @@ export async function updateDoc(docRef: any, partialData: any) {
 export async function deleteDoc(docRef: any) {
   const { path, id } = docRef;
   if (path === 'users') {
+    let callerId: string | undefined;
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('user') : null;
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        callerId = parsed.uid || parsed.id || parsed.profile?.id || parsed.profile?.uid;
+      }
+    } catch {}
     try {
       await fetchWithTimeout('/api/members/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid: id })
+        body: JSON.stringify({ uid: id, callerId })
       }, 10_000);
     } catch (e) {
       console.warn("API delete notice:", e);
@@ -1716,7 +1727,10 @@ export async function deleteDoc(docRef: any) {
     } catch (e) {}
   }
   const { error } = await supabase.from(path).delete().eq('id', id);
-  if (error) console.error("deleteDoc error:", error);
+  if (error) {
+    console.error("deleteDoc error:", error);
+    throw new Error(error.message || 'Database delete failed');
+  }
   invalidateDocsCache(path);
 }
 

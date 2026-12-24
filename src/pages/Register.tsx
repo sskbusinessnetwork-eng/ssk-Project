@@ -52,7 +52,7 @@ export function Register() {
 
         <div className="bg-white rounded-[3rem] md:rounded-[4rem] soft-shadow border border-white/60 p-10 md:p-12">
           <RegisterForm onSuccess={(role) => {
-            const dashboardPath = getDashboardPath(role);
+            const dashboardPath = getDashboardPath(role, 'member');
             navigate(dashboardPath, { replace: true });
           }} />
         </div>

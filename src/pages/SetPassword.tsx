@@ -65,63 +65,83 @@ export function SetPassword() {
 
     setLoading(true);
     try {
-      // 1. Verify current password from Supabase
-      const { data: userData, error: userError } = await supabase
+      const userId = profile.uid || profile.id;
+      const phone = profile.phone || profile.phone_number;
+
+      // 1. Verify current password from Supabase (check master_admins when role is MASTER_ADMIN)
+      let currentStoredPassword: string | null = null;
+      let userRowExists = false;
+
+      const { data: userData } = await supabase
         .from('users')
-        .select('password')
-        .eq('id', profile.uid)
-        .single();
-        
-      if (userError) {
-        throw new Error(`Failed to fetch user record: ${userError.message}`);
+        .select('id, password')
+        .eq('id', userId)
+        .maybeSingle();
+
+      if (userData) {
+        userRowExists = true;
+        currentStoredPassword = userData.password;
       }
-      
-      if (!userData) {
+
+      if (profile.role === 'MASTER_ADMIN') {
+        const masterQuery = supabase.from('master_admins').select('id, password');
+        const { data: masterData, error: masterFetchError } = phone
+          ? await masterQuery.eq('phone_number', phone).maybeSingle()
+          : await masterQuery.eq('id', userId).maybeSingle();
+        if (masterFetchError && !userRowExists) {
+          throw new Error(`Failed to fetch admin record: ${masterFetchError.message}`);
+        }
+        if (masterData?.password) {
+          currentStoredPassword = masterData.password;
+        }
+      }
+
+      if (!currentStoredPassword && !userRowExists && profile.role !== 'MASTER_ADMIN') {
         throw new Error('User record not found.');
       }
 
-      const isMatch = userData.password === currentPassword || 
-                      (userData.password && userData.password.startsWith('$2') && bcrypt.compareSync(currentPassword, userData.password));
+      const isMatch = currentStoredPassword === currentPassword ||
+                      (Boolean(currentStoredPassword) && currentStoredPassword!.startsWith('$2') && bcrypt.compareSync(currentPassword, currentStoredPassword!));
       if (!isMatch) {
-        newErrors.currentPassword = "❌ Incorrect current password. Please try again.";
+        newErrors.currentPassword = "Incorrect current password. Please try again.";
         setErrors(newErrors);
         setLoading(false);
         return;
       }
 
       const hashedPassword = bcrypt.hashSync(newPassword, 10);
-
       const nowIso = new Date().toISOString();
 
-      // 2. Update password in users table
-      await databaseService.update('users', profile.uid, {
-        password: hashedPassword,
-        mustChangePassword: false,
-        must_change_password: false,
-        passwordChanged: true,
-        password_changed: true,
-        accountStatus: 'Active',
-        account_status: 'Active',
-        membershipStatus: 'ACTIVE',
-        status: 'ACTIVE',
-        updatedAt: nowIso
-      });
+      // 2. Update password in users table if present
+      if (userRowExists) {
+        await databaseService.update('users', userId, {
+          password: hashedPassword,
+          mustChangePassword: false,
+          must_change_password: false,
+          passwordChanged: true,
+          password_changed: true,
+          accountStatus: 'Active',
+          account_status: 'Active',
+          membershipStatus: 'ACTIVE',
+          status: 'ACTIVE',
+          updatedAt: nowIso
+        });
+      }
 
       // 3. Update master_admins table if applicable
       if (profile.role === 'MASTER_ADMIN') {
-        const phone = profile.phone || profile.phone_number;
-        if (phone) {
-          const { error: masterAdminUpdateError } = await supabase
-            .from('master_admins')
-            .update({ 
-              password: hashedPassword,
-              updated_at: nowIso
-            })
-            .eq('phone_number', phone);
-            
-          if (masterAdminUpdateError) {
-             console.error("Failed to update master_admins password", masterAdminUpdateError);
-          }
+        const updateQuery = supabase
+          .from('master_admins')
+          .update({
+            password: hashedPassword,
+            updated_at: nowIso
+          });
+        const { error: masterAdminUpdateError } = phone
+          ? await updateQuery.eq('phone_number', phone)
+          : await updateQuery.eq('id', userId);
+
+        if (masterAdminUpdateError) {
+          throw new Error(`Failed to update admin password: ${masterAdminUpdateError.message}`);
         }
       }
 
@@ -152,7 +172,7 @@ export function SetPassword() {
   };
 
   const handleContinue = () => {
-    navigate(getDashboardPath(profile?.role));
+    navigate(getDashboardPath(profile?.role, profile?.position));
   };
 
   return (

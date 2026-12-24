@@ -130,12 +130,23 @@ export function MyReport() {
   }, []);
 
   const handleApplyFilter = () => {
-    if (filterStartDate && filterEndDate) {
-      setActiveDateRange({
-        start: getISTDayBounds(filterStartDate).start,
-        end: getISTDayBounds(filterEndDate).end,
-      });
+    if (!filterStartDate && !filterEndDate) {
+      setActiveDateRange(null);
+      setIsFilterModalOpen(false);
+      return;
     }
+    if (!filterStartDate || !filterEndDate) {
+      showError('Please select both Start Date and End Date.');
+      return;
+    }
+    if (filterStartDate > filterEndDate) {
+      showError('Start Date cannot be after End Date.');
+      return;
+    }
+    setActiveDateRange({
+      start: getISTDayBounds(filterStartDate).start,
+      end: getISTDayBounds(filterEndDate).end,
+    });
     setIsFilterModalOpen(false);
   };
 
@@ -387,27 +398,33 @@ export function MyReport() {
       scrollToError();
       return;
     }
+    if (reportStartDate > reportEndDate) {
+      showError("Start Date cannot be after End Date.");
+      scrollToError();
+      return;
+    }
     
     setIsGenerating(true);
     setTimeout(() => {
       const { start } = getISTDayBounds(reportStartDate);
       const { end } = getISTDayBounds(reportEndDate);
+      const targetChap = String(userChapterId || '').trim().toLowerCase();
 
       const isInChapter = (id: any) => {
         if (!id) return false;
-        return chapterUserIdSet.has(String(id));
+        return chapterUserIdSet.has(String(id).trim().toLowerCase());
       };
 
       const isGuestInChapter = (g: any) => {
-        const gChap = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || (g as any).chapterId || '').trim();
-        if (gChap && gChap === String(userChapterId)) return true;
-        const inviterId = String(g.invited_by_user_id || (g as any).invitedByUserId || g.invited_by || (g as any).invitedBy || g.createdBy || (g as any).created_by || g.inviterId || (g as any).inviter_id || g.user_id || (g as any).memberId || '').trim();
+        const gChap = String(g.chapter_id || (g as any).invited_by_chapter || (g as any).invitedByChapter || (g as any).chapterId || '').trim().toLowerCase();
+        if (gChap && targetChap && gChap === targetChap) return true;
+        const inviterId = String(g.invited_by_user_id || (g as any).invitedByUserId || g.invited_by || (g as any).invitedBy || g.createdBy || (g as any).created_by || g.inviterId || (g as any).inviter_id || g.user_id || (g as any).memberId || '').trim().toLowerCase();
         return isInChapter(inviterId);
       };
 
-      const calcSlipsValue = (slips: any[], refs: any[]) => {
+      const calcSlipsValue = (slips: any[]) => {
         return slips.reduce((sum, s) => {
-          const ref = refs.find(r => String(r.id) === String(s.referralId || s.referral_id));
+          const ref = chapterReferralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
           return sum + resolveSlipAmount(s, ref);
         }, 0);
       };
@@ -420,11 +437,18 @@ export function MyReport() {
           (Array.isArray(m.participantIds) && m.participantIds.some((pid: any) => isInChapter(pid)));
       };
 
-      // Period Data
-      const pReferrals = allReferrals.filter(r => isNormalReferral(r) && isDateInRange(r.created_at || r.createdAt, start, end) && isInChapter(r.fromUserId || r.sender_id));
-      const pTestimonials = testimonials.filter(t => isDateInRange(t.created_at || t.createdAt, start, end) && isInChapter(t.authorMemberId || t.author_id));
-      const pOneToOnes = oneToOnes.filter(m => isDateInRange(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt, start, end) && isO2OInChapter(m));
-      const pMeetings = meetings.filter(m => !isMeetingCancelled(m) && isDateInRange(m.date || m.meeting_date || m.createdAt, start, end) && String(m.chapter_id || m.chapterId) === String(userChapterId));
+      const getSlipSender = (s: any) => {
+        const ref = chapterReferralById.get(String(s.referralId || s.referral_id || '').trim().toLowerCase());
+        return ref
+          ? (ref.fromUserId || ref.from_user_id || ref.sender_id)
+          : (s.toUserId || s.to_user_id || s.receiver_id);
+      };
+
+      // Period Data (using deduplicated source arrays)
+      const pReferrals = dedupedAllReferrals.filter(r => isNormalReferral(r) && isDateInRange(r.created_at || r.createdAt, start, end) && isInChapter(r.fromUserId || r.from_user_id || r.sender_id));
+      const pTestimonials = dedupedAllTestimonials.filter(t => isDateInRange(t.created_at || t.createdAt, start, end) && isInChapter(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId));
+      const pOneToOnes = deduplicateById(oneToOnes).filter(m => isDateInRange(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt, start, end) && isO2OInChapter(m));
+      const pMeetings = deduplicateById(meetings).filter(m => !isMeetingCancelled(m) && isDateInRange(m.date || m.meeting_date || m.createdAt, start, end) && String(m.chapter_id || m.chapterId || '').trim().toLowerCase() === targetChap);
       
       let pMembersAttended = 0;
       pMeetings.forEach(m => {
@@ -433,62 +457,54 @@ export function MyReport() {
         }
       });
 
-      const pGuestInvitations = guestInvitations.filter(g => {
+      const pGuestInvitations = dedupedAllGuests.filter(g => {
         const d = parseSafeDate(g.meeting_date || g.attendance_updated_at || g.created_at || g.createdAt);
         return d && isDateInRange(d, start, end) && isGuestInChapter(g) && (String(g.status || g.attendance_status || '').toLowerCase() === 'present' || String(g.status || g.attendance_status || '').toLowerCase() === 'attended');
       });
 
-      const pSlips = allSlips.filter(s => isDateInRange(s.created_at || s.createdAt, start, end) && (isInChapter(s.fromUserId || s.from_user_id || s.submitted_by) || isInChapter(s.toUserId || s.to_user_id)));
-      const pBusinessSlips = pSlips.filter(s => {
-        const ref = allReferrals.find(r => String(r.id) === String(s.referralId || s.referral_id));
-        const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id);
-        return isInChapter(senderId);
-      });
-      const pBusinessGenerated = calcSlipsValue(pBusinessSlips, allReferrals);
+      const pSlips = dedupedAllSlips.filter(s => isDateInRange(s.created_at || s.createdAt, start, end) && (isInChapter(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id) || isInChapter(s.toUserId || s.to_user_id || s.receiver_id)));
+      const pBusinessSlips = pSlips.filter(s => isInChapter(getSlipSender(s)));
+      const pBusinessGenerated = calcSlipsValue(pBusinessSlips);
 
       const pGrowthScoreData = calculateChapterGrowthScoreData({
         chapterMembers: chapterUsers,
         activeDateRange: { start, end },
-        allReferrals,
+        allReferrals: dedupedAllReferrals,
         oneToOnes,
         meetings,
-        guestInvitations,
-        testimonials,
-        allSlips
+        guestInvitations: dedupedAllGuests,
+        testimonials: dedupedAllTestimonials,
+        allSlips: dedupedAllSlips
       });
       const pScoreVal = Math.min(100, Math.max(0, Math.round(pGrowthScoreData.score)));
 
       // Cumulative Data
       const endMs = end.getTime();
-      const cReferrals = allReferrals.filter(r => {
+      const cReferrals = dedupedAllReferrals.filter(r => {
         if (!isNormalReferral(r)) return false;
         const d = parseSafeDate(r.created_at || r.createdAt);
-        return d && d.getTime() <= endMs && isInChapter(r.fromUserId || r.sender_id);
+        return d && d.getTime() <= endMs && isInChapter(r.fromUserId || r.from_user_id || r.sender_id);
       });
-      const cTestimonials = testimonials.filter(t => {
+      const cTestimonials = dedupedAllTestimonials.filter(t => {
         const d = parseSafeDate(t.created_at || t.createdAt);
-        return d && d.getTime() <= endMs && isInChapter(t.authorMemberId || t.author_id);
+        return d && d.getTime() <= endMs && isInChapter(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId);
       });
-      const cOneToOnes = oneToOnes.filter(m => {
+      const cOneToOnes = deduplicateById(oneToOnes).filter(m => {
         const d = parseSafeDate(m.date || m.meeting_date || (m as any).scheduled_date || m.created_at || m.createdAt);
         return d && d.getTime() <= endMs && isO2OInChapter(m);
       });
       
-      const cGuestInvitations = guestInvitations.filter(g => {
+      const cGuestInvitations = dedupedAllGuests.filter(g => {
         const d = parseSafeDate(g.meeting_date || g.attendance_updated_at || g.created_at || g.createdAt);
         return d && d.getTime() <= endMs && isGuestInChapter(g) && (String(g.status || g.attendance_status || '').toLowerCase() === 'present' || String(g.status || g.attendance_status || '').toLowerCase() === 'attended');
       });
 
-      const cSlips = allSlips.filter(s => {
+      const cSlips = dedupedAllSlips.filter(s => {
         const d = parseSafeDate(s.created_at || s.createdAt);
-        return d && d.getTime() <= endMs && (isInChapter(s.fromUserId || s.from_user_id || s.submitted_by) || isInChapter(s.toUserId || s.to_user_id));
+        return d && d.getTime() <= endMs && (isInChapter(s.fromUserId || s.from_user_id || s.submitted_by || s.sender_id) || isInChapter(s.toUserId || s.to_user_id || s.receiver_id));
       });
-      const cBusinessSlips = cSlips.filter(s => {
-        const ref = allReferrals.find(r => String(r.id) === String(s.referralId || s.referral_id));
-        const senderId = ref ? String(ref.fromUserId || ref.from_user_id || ref.sender_id) : String(s.toUserId || s.to_user_id);
-        return isInChapter(senderId);
-      });
-      const cBusinessGenerated = calcSlipsValue(cBusinessSlips, allReferrals);
+      const cBusinessSlips = cSlips.filter(s => isInChapter(getSlipSender(s)));
+      const cBusinessGenerated = calcSlipsValue(cBusinessSlips);
 
       setReportData({
         chapterName: formattedChapterTitle,

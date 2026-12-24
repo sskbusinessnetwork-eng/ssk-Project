@@ -150,23 +150,27 @@ export function PositionManagement({ chapterAdminId: propChapterAdminId, isMaste
         }, 8_000);
 
         const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
+        if (contentType.includes('application/json')) {
           const data = await res.json();
-          if (data.success) {
+          if (res.ok && data.success) {
             success = true;
           } else {
             errorMsg = data.error || 'Failed to update position';
+            if (res.status === 400 || res.status === 403 || res.status === 404) {
+              throw new Error(errorMsg);
+            }
           }
         } else {
-          // Endpoint returned 404 or HTML error - fall back to direct Supabase update
           console.warn("API route unavailable or non-JSON response, using direct database update...");
         }
       } catch (err: any) {
+        if (err?.message && errorMsg && err.message === errorMsg) {
+          throw err;
+        }
         console.warn("API fetch failed, trying direct database update:", err);
       }
 
       if (!success) {
-        // Direct Supabase update fallback
         await updateMemberPositionDirectly(
           userId,
           positionName,
@@ -309,12 +313,14 @@ export function PositionManagement({ chapterAdminId: propChapterAdminId, isMaste
               {filteredMembers.length > 0 ? (
                 <div className="space-y-1">
                   {filteredMembers.map(member => {
-                    const isCurrent = getPositionHolder(modalPosition)?.uid === member.uid;
+                    const holder = getPositionHolder(modalPosition);
+                    const memberId = member.uid || member.id;
+                    const isCurrent = Boolean(holder && (holder.uid || holder.id) === memberId);
                     return (
                       <button
-                        key={member.uid}
-                        disabled={updatingId === member.uid}
-                        onClick={() => handleAssignPosition(member.uid, modalPosition)}
+                        key={memberId}
+                        disabled={updatingId === memberId}
+                        onClick={() => handleAssignPosition(memberId, modalPosition)}
                         className={cn(
                           "w-full text-left p-3 rounded-[12px] transition-colors flex items-center justify-between group",
                           isCurrent ? "bg-primary/5 border border-primary/20" : "hover:bg-neutral-50 border border-transparent"
@@ -330,7 +336,7 @@ export function PositionManagement({ chapterAdminId: propChapterAdminId, isMaste
                           <p className="text-xs text-neutral-500 mt-0.5">Category: {member.category || member.businessName || 'No Category'}</p>
                         </div>
                         
-                        {updatingId === member.uid ? (
+                        {updatingId === memberId ? (
                           <div className="w-4 h-4 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
                         ) : (
                           <div className={cn(

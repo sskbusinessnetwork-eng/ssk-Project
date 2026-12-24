@@ -24,6 +24,7 @@ import { subscriptionService } from '../services/subscriptionService';
 import { showError, showSuccess, scrollToError } from '../services/toastService';
 import { ReportExportMenu } from '../components/ReportExportMenu';
 import { ReportExportPayload } from '../utils/reportExport';
+import { invalidateDirectoryCache } from '../utils/directoryCache';
 
 export function ManageSubscriptions() {
   const { profile } = useAuth();
@@ -175,9 +176,11 @@ export function ManageSubscriptions() {
       if (u.role === 'MASTER_ADMIN') return false;
       if (u.deleted === true || (u.deleted as any) === 'true' || u.status === 'DELETED' || u.membershipStatus === 'DELETED') return false;
       
-      const matchesSearch = u.name?.toLowerCase().includes(search.toLowerCase()) || 
-                            u.phone?.includes(search) || 
-                            u.email?.toLowerCase().includes(search.toLowerCase());
+      const q = search.trim().toLowerCase();
+      const matchesSearch = !q ||
+                            (u.name || '').toLowerCase().includes(q) || 
+                            (u.phone || '').includes(q) || 
+                            (u.email || '').toLowerCase().includes(q);
       const userChapterId = String(u.chapter_id || (u as any).chapterId || '').trim();
       const matchesChapter = !chapterFilter || userChapterId === chapterFilter;
       const matchesPosition = !positionFilter || (u.role === 'CHAPTER_ADMIN' && positionFilter === 'chapter_admin') || (u.position || 'MEMBER').toLowerCase() === positionFilter.toLowerCase() || (u.role || 'MEMBER').toLowerCase() === positionFilter.toLowerCase();
@@ -251,6 +254,7 @@ export function ManageSubscriptions() {
       const endDateFormatted = formatDateForStorageDMY(endYmd);
       
       const userId = selectedUser.uid || selectedUser.id;
+      const syncedMemStatus = editForm.membershipStatus || (editForm.subscriptionStatus === 'Active' ? 'ACTIVE' : 'SUSPENDED');
       await databaseService.update('users', userId, {
         subscription_start: startDateFormatted,
         subscriptionStart: startDateFormatted,
@@ -259,9 +263,12 @@ export function ManageSubscriptions() {
         subscriptionEnd: endDateFormatted,
         subscriptionEndDate: endDateFormatted,
         subscriptionStatus: editForm.subscriptionStatus,
-        membershipStatus: editForm.membershipStatus,
+        membershipStatus: syncedMemStatus,
+        membership_status: syncedMemStatus,
+        status: syncedMemStatus,
+        account_status: syncedMemStatus === 'ACTIVE' ? 'Active' : 'Suspended',
         renewedAt: new Date().toISOString(),
-        renewedBy: profile?.uid,
+        renewedBy: profile?.uid || profile?.id || null,
         renewalRequested: false
       });
 
@@ -278,8 +285,8 @@ export function ManageSubscriptions() {
         position_name: userPos,
         subscription_start: startDateFormatted,
         subscription_end: endDateFormatted,
-        membership_status: editForm.membershipStatus || editForm.subscriptionStatus || 'Active',
-        account_status: editForm.membershipStatus || 'Active',
+        membership_status: syncedMemStatus,
+        account_status: syncedMemStatus === 'ACTIVE' ? 'Active' : 'Suspended',
         created_by: profile?.uid || profile?.id || null
       });
 
@@ -305,6 +312,7 @@ export function ManageSubscriptions() {
       }
       
       invalidateDocsCache('users');
+      invalidateDirectoryCache();
       window.dispatchEvent(new Event('members-refresh'));
       window.dispatchEvent(new Event('dashboard-refresh'));
       setEditModalOpen(false);

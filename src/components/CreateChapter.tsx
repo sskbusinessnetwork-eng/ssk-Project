@@ -13,6 +13,8 @@ import {
   formatDateForStorageDMY,
   getSubscriptionDates,
 } from '../utils/memberStatus';
+import { invalidateDocsCache } from '../lib/database';
+import { invalidateDirectoryCache } from '../utils/directoryCache';
 
 interface LeaderForm {
   userId?: string;
@@ -256,10 +258,20 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
 
         if (chUpdateErr) {
           console.error("Failed to update chapter details:", chUpdateErr);
-          setErrorPopup("Failed to save subscription dates. Please try again.");
+          setErrorPopup(chUpdateErr.message || "Failed to update chapter details. Please try again.");
           setLoading(false);
           return;
         }
+
+        const updatedChapterName = formData.chapter_name.trim();
+        await supabase
+          .from('users')
+          .update({ chapter_name: updatedChapterName, updated_at: new Date().toISOString() })
+          .eq('chapter_id', editChapterId);
+        await supabase
+          .from('member_subscriptions')
+          .update({ chapter_name: updatedChapterName, updated_at: new Date().toISOString() })
+          .eq('chapter_id', editChapterId);
 
         // 3. Update leadership users
         for (const pos of positions) {
@@ -385,6 +397,9 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
           }
         }
 
+        invalidateDocsCache('chapters');
+        invalidateDocsCache('users');
+        invalidateDirectoryCache();
         setSuccessPopup(true);
         window.dispatchEvent(new Event('dashboard-refresh'));
         window.dispatchEvent(new CustomEvent('users-updated'));
@@ -412,17 +427,23 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
         return;
       }
 
-      // 1. Check for existing users with these phone numbers
+      // 1. Check for existing users with these phone numbers (ignore soft-deleted users)
       for (const pos of positions) {
         const phone = normalizePhoneNumber(leaders[pos].mobile);
-        const { data: existing, error: checkError } = await supabase.from('users').select('id').eq('phone', phone).limit(1);
+        const { data: existing, error: checkError } = await supabase
+          .from('users')
+          .select('id, deleted, status')
+          .eq('phone', phone);
         if (checkError) {
           console.error("User check error:", checkError);
-          setErrorPopup(checkError.message || "Failed to save subscription dates. Please try again.");
+          setErrorPopup(checkError.message || "Failed to verify mobile number availability. Please try again.");
           setLoading(false);
           return;
         }
-        if (existing && existing.length > 0) {
+        const activeMatch = (existing || []).some(
+          (row: any) => !(row.deleted === true || row.deleted === 'true' || row.status === 'DELETED')
+        );
+        if (activeMatch) {
           newErrors[`${String(pos)}_mobile`] = "This phone number is already registered. Please use a different phone number.";
           setErrors(newErrors);
           setErrorPopup("This phone number is already registered. Please use a different phone number.");
@@ -452,7 +473,7 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
       const { error: chapterError } = await supabase.from('chapters').insert(chapterData);
       if (chapterError) {
         console.error("Chapter insert error:", chapterError);
-        setErrorPopup(chapterError.message || "Failed to save subscription dates. Please try again.");
+        setErrorPopup(chapterError.message || "Failed to create chapter. Please try again.");
         setLoading(false);
         return;
       }
@@ -558,6 +579,9 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
           throw new Error(`Unable to link members to the chapter: ${chapterUpdateError.message}`);
         }
 
+        invalidateDocsCache('chapters');
+        invalidateDocsCache('users');
+        invalidateDirectoryCache();
         setSuccessPopup(true);
         window.dispatchEvent(new Event('dashboard-refresh'));
         window.dispatchEvent(new CustomEvent('users-updated'));
@@ -568,11 +592,11 @@ export function CreateChapter({ onSuccess, editChapterId }: { onSuccess?: () => 
         if (createdUsers.length > 0) {
            await supabase.from('users').delete().in('id', createdUsers);
         }
-        setErrorPopup("Failed to save subscription dates. Please try again.");
+        setErrorPopup(insertError?.message || "Failed to create chapter and leadership accounts. Please try again.");
       }
     } catch (err: any) {
       console.error("Chapter creation error:", err);
-      setErrorPopup("Failed to save subscription dates. Please try again.");
+      setErrorPopup(err?.message || "Failed to save chapter details. Please try again.");
     } finally {
       setLoading(false);
     }

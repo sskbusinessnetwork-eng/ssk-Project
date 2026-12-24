@@ -1539,10 +1539,11 @@ export function OneToOneMeetings() {
           <div className="flex flex-col gap-3">
             {upcomingMeetings.length > 0 ? (
               upcomingMeetings.map((meeting) => {
-                const senderId = String(meeting.sender_id || meeting.organizer_id || meeting.creatorId);
-                const receiverId = String(meeting.receiver_id || meeting.member_id || (meeting.participantIds && meeting.participantIds[0]));
-                const myIds = [String(profile?.id), String(profile?.uid), String(currentUserRecord?.id), String(currentUserRecord?.uid)];
-                const isCreator = myIds.includes(senderId) || myIds.includes(receiverId);
+                const senderId = String(meeting.sender_id || meeting.organizer_id || meeting.creatorId || '');
+                const receiverId = String(meeting.receiver_id || meeting.member_id || (meeting.participantIds && meeting.participantIds[0]) || '');
+                const myIds = [profile?.id, profile?.uid, currentUserRecord?.id, currentUserRecord?.uid].filter(Boolean).map(String);
+                const isCreator = myIds.includes(senderId);
+                const canManage = isAdmin || isCreator || myIds.includes(receiverId);
                 return (
                   <MeetingCard
                     key={meeting.id}
@@ -1550,6 +1551,7 @@ export function OneToOneMeetings() {
                     usersByIdMap={usersByIdMap}
                     isCreator={isCreator}
                     isAdmin={isAdmin}
+                    canManage={canManage}
                     onUpdate={handleOpenAttendanceModal}
                   />
                 );
@@ -1615,10 +1617,11 @@ export function OneToOneMeetings() {
           <div className="flex flex-col gap-3">
             {pastMeetings.length > 0 ? (
               pastMeetings.map((meeting) => {
-                const senderId = String(meeting.sender_id || meeting.organizer_id || meeting.creatorId);
-                const receiverId = String(meeting.receiver_id || meeting.member_id || (meeting.participantIds && meeting.participantIds[0]));
-                const myIds = [String(profile?.id), String(profile?.uid), String(currentUserRecord?.id), String(currentUserRecord?.uid)];
-                const isCreator = myIds.includes(senderId) || myIds.includes(receiverId);
+                const senderId = String(meeting.sender_id || meeting.organizer_id || meeting.creatorId || '');
+                const receiverId = String(meeting.receiver_id || meeting.member_id || (meeting.participantIds && meeting.participantIds[0]) || '');
+                const myIds = [profile?.id, profile?.uid, currentUserRecord?.id, currentUserRecord?.uid].filter(Boolean).map(String);
+                const isCreator = myIds.includes(senderId);
+                const canManage = isAdmin || isCreator || myIds.includes(receiverId);
                 return (
                   <MeetingCard
                     key={meeting.id}
@@ -1626,6 +1629,7 @@ export function OneToOneMeetings() {
                     usersByIdMap={usersByIdMap}
                     isCreator={isCreator}
                     isAdmin={isAdmin}
+                    canManage={canManage}
                     onUpdate={handleOpenAttendanceModal}
                   />
                 );
@@ -1649,7 +1653,7 @@ export function OneToOneMeetings() {
           if (!isSubmitting) {
             setIsModalOpen(false);
             setFormData({ title: '', participantId: '', date: '', time: '', venue: '', notes: '' });
-            setLocationType('Custom');
+            setLocationType('');
             setSearchTerm('');
             setIsDropdownOpen(false);
           }
@@ -1982,6 +1986,14 @@ export function OneToOneMeetings() {
 
           const senderName = getUserFullName(senderRecord) || 'Creator';
           const receiverName = getUserFullName(receiverRecord) || 'Receiver';
+          const myIds = [profile?.id, profile?.uid, currentUserRecord?.id, currentUserRecord?.uid].filter(Boolean).map(String);
+          const isModalCreator = myIds.includes(String(senderId || ''));
+          const isModalCancelled = String(updatingMeeting.status || '').trim().toUpperCase() === 'CANCELLED' || updatingMeeting.isCancelled === true;
+          const modalPartnerLabel = isAdmin
+            ? `${senderName} & ${receiverName}`
+            : isModalCreator
+              ? receiverName
+              : senderName;
 
           const formattedMeetingDate = updatingMeeting.date ? format(new Date(updatingMeeting.date), 'dd MMM yyyy') : 'N/A';
           const formattedMeetingTime = updatingMeeting.time ? formatTime12h(updatingMeeting.time) : 'N/A';
@@ -1999,7 +2011,7 @@ export function OneToOneMeetings() {
               <div className="p-4 bg-[#151C2E] rounded-[16px] border border-white/5 space-y-3">
                 <div className="flex justify-between items-center text-xs">
                   <span className="text-neutral-400 font-bold uppercase tracking-wider">Meeting With:</span>
-                  <span className="font-bold text-white text-sm">{receiverName}</span>
+                  <span className="font-bold text-white text-sm">{modalPartnerLabel}</span>
                 </div>
                 <div className="flex justify-between items-center text-xs">
                   <span className="text-neutral-400 font-bold uppercase tracking-wider">Meeting Date:</span>
@@ -2081,43 +2093,45 @@ export function OneToOneMeetings() {
               </div>
 
               {/* Meeting Status Section */}
-              <div className="space-y-3 pt-2 border-t border-white/5">
-                <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Meeting Status</p>
-                <div className="grid grid-cols-1 gap-3">
-                  <button
-                    type="button"
-                    onClick={handleMarkAsCompleted}
-                    disabled={isSubmitting}
-                    className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-[14px] font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/20 disabled:opacity-50 cursor-pointer"
-                  >
-                    <CheckCircle2 size={16} />
-                    <span>Mark as Completed</span>
-                  </button>
+              {!isModalCancelled && (
+                <div className="space-y-3 pt-2 border-t border-white/5">
+                  <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Meeting Status</p>
+                  <div className="grid grid-cols-1 gap-3">
+                    <button
+                      type="button"
+                      onClick={handleMarkAsCompleted}
+                      disabled={isSubmitting}
+                      className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-[14px] font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/20 disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCircle2 size={16} />
+                      <span>Mark as Completed</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAttendanceModalOpen(false);
-                      setIsRescheduleModalOpen(true);
-                    }}
-                    disabled={isSubmitting}
-                    className="w-full py-3.5 bg-[#151C2E] hover:bg-[#1C2538] text-white border border-white/10 rounded-[14px] font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-                  >
-                    <RotateCcw size={16} className="text-primary" />
-                    <span>Reschedule Meeting</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAttendanceModalOpen(false);
+                        setIsRescheduleModalOpen(true);
+                      }}
+                      disabled={isSubmitting}
+                      className="w-full py-3.5 bg-[#151C2E] hover:bg-[#1C2538] text-white border border-white/10 rounded-[14px] font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RotateCcw size={16} className="text-primary" />
+                      <span>Reschedule Meeting</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={handleCancelMeeting}
-                    disabled={isSubmitting}
-                    className="w-full py-3.5 bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 rounded-[14px] font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-                  >
-                    <X size={16} />
-                    <span>Cancel Meeting</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={handleCancelMeeting}
+                      disabled={isSubmitting}
+                      className="w-full py-3.5 bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 rounded-[14px] font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      <X size={16} />
+                      <span>Cancel Meeting</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           );
         })()}
@@ -2343,6 +2357,7 @@ interface MeetingCardProps {
   usersByIdMap: Map<string, any>;
   isCreator: boolean;
   isAdmin?: boolean;
+  canManage?: boolean;
   onUpdate?: (meeting: OneToOneMeeting) => void;
 }
 
@@ -2374,7 +2389,7 @@ function isMeetingOverdue(meeting: OneToOneMeeting): boolean {
   return false;
 }
 
-const MeetingCard = memo<MeetingCardProps>(function MeetingCard({ meeting, usersByIdMap, isCreator, isAdmin, onUpdate }) {
+const MeetingCard = memo<MeetingCardProps>(function MeetingCard({ meeting, usersByIdMap, isCreator, isAdmin, canManage = false, onUpdate }) {
   const senderId = meeting.sender_id || meeting.organizer_id || meeting.creatorId;
   const receiverId = meeting.receiver_id || meeting.member_id || (meeting.participantIds && meeting.participantIds[0]);
 
@@ -2436,17 +2451,24 @@ const MeetingCard = memo<MeetingCardProps>(function MeetingCard({ meeting, users
         </span>
         
         <div className="flex items-center gap-2">
-          {!isCompleted && !isCancelled && (
+          {!isCompleted && !isCancelled && canManage && (
             <button 
+              type="button"
               onClick={(e) => { e.stopPropagation(); onUpdate?.(meeting); }}
               className="text-[10px] sm:text-xs font-bold text-white bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-lg transition-colors border border-white/10"
             >
               UPDATE MEETING
             </button>
           )}
-          <button className="text-[10px] sm:text-xs font-bold text-primary bg-primary/10 hover:bg-primary/20 px-3 py-1.5 rounded-lg transition-colors border border-primary/20">
-            VIEW
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); onUpdate?.(meeting); }}
+              className="text-[10px] sm:text-xs font-bold text-primary bg-primary/10 hover:bg-primary/20 px-3 py-1.5 rounded-lg transition-colors border border-primary/20"
+            >
+              VIEW
+            </button>
+          )}
         </div>
       </div>
     </div>

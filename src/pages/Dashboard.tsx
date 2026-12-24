@@ -1661,10 +1661,12 @@ export function Analytics() {
   }, [chapterUsers]);
 
   const leadershipStats = useMemo(() => {
-    const chapterAdmins = chapterUsers.filter(u => u.role === 'CHAPTER_ADMIN' || u.position === 'chapter_admin').length;
-    const presidents = chapterUsers.filter(u => u.position === 'president').length;
-    const vicePresidents = chapterUsers.filter(u => u.position === 'vice_president' || u.position === 'vice-president').length;
-    const treasurers = chapterUsers.filter(u => u.position === 'treasurer').length;
+    const norm = (val: any) => String(val || '').trim().toLowerCase();
+    const getPos = (u: any) => norm(u.position || u.chapter_position);
+    const chapterAdmins = chapterUsers.filter(u => norm(u.role) === 'chapter_admin' || getPos(u) === 'chapter_admin').length;
+    const presidents = chapterUsers.filter(u => getPos(u) === 'president').length;
+    const vicePresidents = chapterUsers.filter(u => ['vice_president', 'vice-president', 'vice president'].includes(getPos(u))).length;
+    const treasurers = chapterUsers.filter(u => getPos(u) === 'treasurer').length;
 
     return {
       chapterAdmins,
@@ -1734,16 +1736,26 @@ export function Analytics() {
       return chapterUsers.filter(u => isDateInRange(u.createdAt || u.created_at, activeDateRange.start, activeDateRange.end)).length;
     }
     const now = new Date();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-    return chapterUsers.filter(u => u.createdAt >= startOfMonth).length;
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+    return chapterUsers.filter(u => isDateInRange(u.createdAt || u.created_at, startOfMonth, endOfMonth)).length;
   }, [chapterUsers, activeDateRange]);
 
   const chapterTestimonialsCount = useMemo(() => {
+    const isApproved = (t: any) => String(t.status || '').trim().toUpperCase() === 'APPROVED';
     if (profile?.role === 'MASTER_ADMIN') {
-      return effectiveTestimonials.filter(t => t.status === 'APPROVED').length;
+      return effectiveTestimonials.filter(isApproved).length;
     }
-    return effectiveTestimonials.filter(t => t.chapter_id === profile?.chapter_id && t.status === 'APPROVED').length;
-  }, [effectiveTestimonials, profile]);
+    const targetChap = String(profile?.chapter_id || profile?.chapterId || '').trim().toLowerCase();
+    return effectiveTestimonials.filter(t => {
+      if (!isApproved(t)) return false;
+      const tChap = String(t.chapter_id || t.chapterId || '').trim().toLowerCase();
+      if (tChap) return tChap === targetChap;
+      const authorId = String(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId || '').trim().toLowerCase();
+      const recipientId = String(t.recipientMemberId || t.receiver_id || t.recipient_id || t.to_user_id || t.toUserId || '').trim().toLowerCase();
+      return chapterUserIdSet.has(authorId) || chapterUserIdSet.has(recipientId);
+    }).length;
+  }, [effectiveTestimonials, profile, chapterUserIdSet]);
 
   const chapterMeetingsCount = useMemo(() => {
     if (profile?.role === 'MASTER_ADMIN') {
@@ -1758,16 +1770,31 @@ export function Analytics() {
 
   const topPerformingChapters = useMemo(() => {
     if (profile?.role !== 'MASTER_ADMIN') return [];
-    
+
+    const chapterNameById = new Map<string, string>();
+    (allChapters || []).forEach((c: any) => {
+      const cId = String(c.id || c.chapter_id || '').trim().toLowerCase();
+      const cName = c.name || c.chapter_name;
+      if (cId && cName) chapterNameById.set(cId, String(cName).trim());
+    });
+
     const chapterBusinessMap: Record<string, number> = {};
-    
+
     effectiveSlips.forEach(slip => {
-      const user = chapterUsers.find(u => u.uid === slip.fromUserId);
-      if (user && user.chapterName) {
-        if (!chapterBusinessMap[user.chapterName]) {
-          chapterBusinessMap[user.chapterName] = 0;
-        }
-        chapterBusinessMap[user.chapterName] += (Number(slip.businessValue) || 0);
+      const refId = String(slip.referralId || slip.referral_id || '').trim().toLowerCase();
+      const ref = refId ? referralByIdMap.get(refId) : undefined;
+      const senderRaw = slip.fromUserId || slip.from_user_id || slip.submitted_by || slip.sender_id || (ref ? (ref.toUserId || ref.to_user_id || ref.receiver_id) : '');
+      const senderKey = String(senderRaw || '').trim().toLowerCase();
+      const user = senderKey ? userMap.get(senderKey) : undefined;
+
+      const slipChapId = String(slip.chapter_id || slip.chapterId || user?.chapter_id || user?.chapterId || '').trim().toLowerCase();
+      const resolvedName =
+        user?.chapterName ||
+        user?.chapter_name ||
+        (slipChapId ? chapterNameById.get(slipChapId) : undefined);
+
+      if (resolvedName) {
+        chapterBusinessMap[resolvedName] = (chapterBusinessMap[resolvedName] || 0) + resolveSlipAmount(slip, ref);
       }
     });
 
@@ -1775,7 +1802,7 @@ export function Analytics() {
       .map(([name, business]) => ({ name, business }))
       .sort((a, b) => b.business - a.business)
       .slice(0, 5);
-  }, [effectiveSlips, chapterUsers, profile]);
+  }, [effectiveSlips, profile?.role, allChapters, referralByIdMap, userMap]);
 
   // Dynamic Recent Activities based on real database records with full real-name resolution
   const dynamicRecentActivities = useMemo(() => {
@@ -1860,40 +1887,43 @@ export function Analytics() {
         });
       }
 
-      if (u.status === 'ACTIVE' || isMemberActive(u)) {
-        activities.push({
-          id: 'mem-act-' + (u.uid || u.id),
-          activity: `Membership Activated: ${uName}`,
-          title: `${uName} Activated`,
-          desc: `${uName}'s membership activated in ${chName}`,
-          type: 'member',
-          memberName: uName,
-          chapterName: chName,
-          chapter_id: u.chapter_id || u.chapterId,
-          dateTime: new Date(u.updatedAt || u.updated_at || u.createdAt || Date.now()).getTime(),
-          time: new Date(u.updatedAt || u.updated_at || u.createdAt || Date.now()).getTime(),
-          status: 'ACTIVE',
-          fromUserId: u.uid || u.id,
-          icon: UserCheck,
-          bg: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-        });
-      } else if (u.status === 'INACTIVE' || u.status === 'SUSPENDED') {
-        activities.push({
-          id: 'mem-deact-' + (u.uid || u.id),
-          activity: `Membership Deactivated: ${uName}`,
-          title: `${uName} Deactivated`,
-          desc: `${uName}'s membership deactivated in ${chName}`,
-          type: 'member',
-          memberName: uName,
-          chapterName: chName,
-          chapter_id: u.chapter_id || u.chapterId,
-          dateTime: new Date(u.updatedAt || u.updated_at || u.createdAt || Date.now()).getTime(),
-          time: new Date(u.updatedAt || u.updated_at || u.createdAt || Date.now()).getTime(),
-          status: 'INACTIVE',
-          fromUserId: u.uid || u.id,
-          icon: UserX,
-          bg: 'bg-red-500/10 text-red-400 border-red-500/20'
-        });
+      const updTime = new Date(u.updatedAt || u.updated_at || u.createdAt || u.created_at || Date.now()).getTime();
+      if (!isNaN(updTime) && !isNaN(regTime) && updTime - regTime > 60000) {
+        if (u.status === 'ACTIVE' || isMemberActive(u)) {
+          activities.push({
+            id: 'mem-act-' + (u.uid || u.id),
+            activity: `Membership Activated: ${uName}`,
+            title: `${uName} Activated`,
+            desc: `${uName}'s membership activated in ${chName}`,
+            type: 'member',
+            memberName: uName,
+            chapterName: chName,
+            chapter_id: u.chapter_id || u.chapterId,
+            dateTime: updTime,
+            time: updTime,
+            status: 'ACTIVE',
+            fromUserId: u.uid || u.id,
+            icon: UserCheck,
+            bg: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+          });
+        } else if (u.status === 'INACTIVE' || u.status === 'SUSPENDED') {
+          activities.push({
+            id: 'mem-deact-' + (u.uid || u.id),
+            activity: `Membership Deactivated: ${uName}`,
+            title: `${uName} Deactivated`,
+            desc: `${uName}'s membership deactivated in ${chName}`,
+            type: 'member',
+            memberName: uName,
+            chapterName: chName,
+            chapter_id: u.chapter_id || u.chapterId,
+            dateTime: updTime,
+            time: updTime,
+            status: 'INACTIVE',
+            fromUserId: u.uid || u.id,
+            icon: UserX,
+            bg: 'bg-red-500/10 text-red-400 border-red-500/20'
+          });
+        }
       }
 
       if (u.position && u.position !== 'member') {
@@ -3886,7 +3916,7 @@ const getGreeting = () => {
           onOpenFilterModal={handleOpenFilterModal}
           currentMonthMetrics={STATIC_CURRENT_MONTH_METRICS}
           hasLoggedOneToOne={hasScheduledOneToOne}
-          hasSentThankYouSlip={false}
+          hasSentThankYouSlip={businessReceivedCount > 0}
           recommendation={STATIC_RECOMMENDATION}
           isHighlightActive={isChecklistHighlighted}
           chapterName={resolvedChapterName}

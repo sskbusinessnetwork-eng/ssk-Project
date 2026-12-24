@@ -6,13 +6,14 @@ import { useNavigate } from 'react-router-dom';
 import { databaseService } from '../services/databaseService';
 import { notificationService } from '../services/notificationService';
 import { supabase } from '../lib/supabaseClient';
-import { getSubscriptionDates, isMemberActive } from '../utils/memberStatus';
+import { isMemberActive } from '../utils/memberStatus';
 
 export function SubscriptionExpired() {
   const navigate = useNavigate();
   const { profile, logout, refreshProfile } = useAuth();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   const isAlreadyRequested = profile?.renewalRequested || false;
 
@@ -34,11 +35,13 @@ export function SubscriptionExpired() {
 
   const handleRequestRenewal = async () => {
     if (!profile) return;
+    const userId = profile.uid || profile.id;
     setIsSubmitting(true);
     setSuccessMsg('');
+    setErrorMsg('');
     try {
       // 1. Update the user profile to set renewal_requested = true
-      await databaseService.update('users', profile.uid, {
+      await databaseService.update('users', userId, {
         renewalRequested: true,
         renewalRequestedAt: new Date().toISOString()
       });
@@ -48,13 +51,12 @@ export function SubscriptionExpired() {
       if (profile.role === 'MEMBER' && !isChapterAdmin) {
         const chapterId = profile.chapterId || (profile as any).chapter_id;
         if (chapterId) {
-          // Find all chapter admins for this chapter
           const { data: admins, error } = await supabase
             .from('users')
             .select('id')
             .eq('chapter_id', chapterId)
-            .eq('position', 'chapter_admin');
-          
+            .or('role.eq.CHAPTER_ADMIN,position.eq.chapter_admin');
+
           if (!error && admins && admins.length > 0) {
             for (const admin of admins) {
               await notificationService.sendNotification({
@@ -63,19 +65,17 @@ export function SubscriptionExpired() {
                 type: 'SUBSCRIPTION',
                 title: 'Renewal Request',
                 message: `${profile.name} has submitted a membership renewal request.`,
-                relatedUserId: profile.uid || profile.id,
+                relatedUserId: userId,
                 link: '/manage-subscriptions'
               });
             }
           }
         }
       } else if (isChapterAdmin) {
-        // Find all master admins
         const { data: masterAdmins, error } = await supabase
-          .from('users')
-          .select('id')
-          .eq('role', 'MASTER_ADMIN');
-        
+          .from('master_admins')
+          .select('id');
+
         if (!error && masterAdmins && masterAdmins.length > 0) {
           for (const admin of masterAdmins) {
             await notificationService.sendNotification({
@@ -84,7 +84,7 @@ export function SubscriptionExpired() {
               type: 'SUBSCRIPTION',
               title: 'Chapter Admin Renewal Request',
               message: `${profile.name} (Chapter Admin) has requested renewal of their chapter membership.`,
-              relatedUserId: profile.uid || profile.id,
+              relatedUserId: userId,
               link: '/manage-subscriptions'
             });
           }
@@ -93,20 +93,21 @@ export function SubscriptionExpired() {
 
       // 3. Create a confirmation notification for the user themselves
       await notificationService.sendNotification({
-        userId: profile.uid || profile.id,
+        userId,
         role: profile.role,
         type: 'SUBSCRIPTION',
         title: 'Renewal Request Submitted',
         message: 'Your membership renewal request has been submitted.',
-        relatedUserId: profile.uid || profile.id,
+        relatedUserId: userId,
         link: '/subscriptions'
       });
 
       // 4. Refresh local profile state
       await refreshProfile();
       setSuccessMsg('Your renewal request has been submitted successfully.');
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error requesting renewal:', error);
+      setErrorMsg(error?.message || 'Failed to submit renewal request. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -136,19 +137,15 @@ export function SubscriptionExpired() {
           <p className="text-[#9CA3AF] font-medium text-sm leading-relaxed px-2">
             Your subscription has expired. Please renew your subscription to continue using SSK Business Network.
           </p>
-          <div className="text-[10px] text-gray-600 mt-4 break-all bg-black/50 p-2 rounded text-left">
-            DEBUG INFO:<br/>
-            Account Status: {profile?.account_status || profile?.accountStatus || 'N/A'}<br/>
-            Membership Status: {profile?.membership_status || profile?.membershipStatus || profile?.status || 'N/A'}<br/>
-            Sub Start: {getSubscriptionDates(profile).startDisplay || 'N/A'}<br/>
-            Sub End: {getSubscriptionDates(profile).endDisplay || 'N/A'}<br/>
-            Role: {profile?.role}<br/>
-            Is Locked: {profile?.is_locked || profile?.locked ? 'Yes' : 'No'}
-          </div>
         </div>
 
         {/* Status Indicators & Submission Forms */}
         <div className="space-y-4 pt-2">
+          {errorMsg && (
+            <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-3 text-xs text-red-400 font-medium">
+              {errorMsg}
+            </div>
+          )}
           {successMsg || isAlreadyRequested ? (
             <div 
               

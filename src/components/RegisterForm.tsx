@@ -1,10 +1,10 @@
 import bcrypt from "bcryptjs";
 import React from 'react';
 import { motion } from 'motion/react';
-import { Phone, ShieldCheck, Lock, User, AlertCircle, Eye, EyeOff, Building2, CheckCircle2 } from 'lucide-react';
+import { Phone, Lock, User, AlertCircle, Eye, EyeOff, CheckCircle2 } from 'lucide-react';
 import { PhoneInputWithPicker } from './PhoneInputWithPicker';
 import { db } from '../lib/database';
-import {  doc, setDoc, collection, getDocs, query, where, limit  } from '../lib/database';
+import { doc, setDoc, collection } from '../lib/database';
 import { UserRole } from '../types';
 import { Link } from 'react-router-dom';
 import { supabase } from '../lib/supabaseClient';
@@ -23,7 +23,6 @@ export function RegisterForm({ onSuccess }: RegisterFormProps) {
     confirmPassword: '',
     displayName: '',
     role: 'MEMBER' as UserRole,
-    chapterName: '',
     businessName: '',
     state: '',
     city: '',
@@ -61,62 +60,57 @@ export function RegisterForm({ onSuccess }: RegisterFormProps) {
         throw new Error('Password should be at least 6 characters.');
       }
 
-      if (formData.role === 'MEMBER' || formData.role === 'CHAPTER_ADMIN') {
-        if (formData.role === 'CHAPTER_ADMIN' && !formData.chapterName.trim()) {
-          throw new Error('Chapter Name is required.');
-        }
-        if (!formData.state.trim()) throw new Error('State is required.');
-        if (!formData.city.trim()) throw new Error('City is required.');
-        if (!formData.area.trim()) throw new Error('Area is required.');
-        if (!formData.address.trim()) throw new Error('Address is required.');
-      }
+      if (!formData.state.trim()) throw new Error('State is required.');
+      if (!formData.city.trim()) throw new Error('City is required.');
+      if (!formData.area.trim()) throw new Error('Area is required.');
+      if (!formData.address.trim()) throw new Error('Address is required.');
 
       const cleanPhone = formData.phone.replace(/\D/g, '');
       if (cleanPhone.length < 10) throw new Error('Please enter a valid 10-digit phone number.');
       
       const normalizedPhone = normalizePhoneNumber(formData.phone);
       
-      // Check if user already exists
+      // Check if user already exists (ignore soft-deleted rows)
       const { data: existingUser, error: checkError } = await supabase
         .from('users')
-        .select('id')
+        .select('id, deleted')
         .eq('phone', normalizedPhone)
-        .limit(1);
+        .limit(5);
 
       if (checkError) throw checkError;
-      if (existingUser && existingUser.length > 0) {
+      if (existingUser && existingUser.some((u: any) => u.deleted !== true)) {
         throw new Error('This phone number is already registered. Please use a different phone number.');
       }
 
-      // Generate a new UID manually since we're not using Firebase Auth
       const newUserRef = doc(collection(db, 'users'));
       const uid = newUserRef.id;
 
-      // Create user profile in Firestore with password
+      // Public self-registration is strictly restricted to MEMBER accounts
       const userProfile = {
         id: uid,
         uid,
         name: displayName,
         phone: normalizedPhone,
-        password: bcrypt.hashSync(password, 10), // Store hashed password securely
-        role: formData.role,
-        membershipStatus: 'ACTIVE',
-        chapterName: formData.role === 'CHAPTER_ADMIN' ? formData.chapterName : undefined,
-        businessName: formData.role === 'CHAPTER_ADMIN' ? formData.businessName : undefined,
-        state: formData.state,
-        city: formData.city,
-        area: formData.area,
-        address: formData.address,
+        password: bcrypt.hashSync(password, 10),
+        role: 'MEMBER' as UserRole,
+        position: 'member',
+        membershipStatus: 'PENDING',
+        status: 'PENDING',
+        account_status: 'Pending',
+        businessName: formData.businessName.trim() || undefined,
+        state: formData.state.trim(),
+        city: formData.city.trim(),
+        area: formData.area.trim(),
+        address: formData.address.trim(),
         createdAt: new Date().toISOString()
       };
 
       await setDoc(newUserRef, userProfile);
 
-      // Sync AuthContext + localStorage session
       await login(userProfile as any);
 
       setIsSuccess(true);
-      if (onSuccess) onSuccess(formData.role);
+      if (onSuccess) onSuccess('MEMBER');
     } catch (err: any) {
       console.error('Registration error:', err.message || err);
       let message = err.message || 'Failed to create account.';
@@ -254,61 +248,23 @@ export function RegisterForm({ onSuccess }: RegisterFormProps) {
 
       <div className="space-y-4">
         <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-[0.3em] flex items-center gap-2 ml-2">
-          <ShieldCheck size={12} className="text-primary" /> Select Role
+          Business Name (Optional)
         </label>
-        <select
-          required
-          value={formData.role}
-          onChange={(e) => setFormData({ ...formData, role: e.target.value as UserRole })}
-          className="w-full px-6 py-5 rounded-[2rem] border border-white/5 bg-[#111827] focus:bg-[#151C2E] focus:border-primary focus:ring-8 focus:ring-primary/5 outline-none transition-all font-bold text-white"
-        >
-          <option value="MEMBER" className="bg-[#111827] text-white">Member</option>
-          <option value="CHAPTER_ADMIN" className="bg-[#111827] text-white">Chapter Admin</option>
-          <option value="MASTER_ADMIN" className="bg-[#111827] text-white">Master Admin</option>
-        </select>
-        <p className="text-[10px] text-neutral-400 italic font-medium ml-2 leading-relaxed">Admin roles require verification before full access is granted.</p>
+        <input
+          type="text"
+          value={formData.businessName}
+          onChange={(e) => setFormData({ ...formData, businessName: e.target.value })}
+          placeholder="Enter your business name"
+          className="w-full px-6 py-5 rounded-[2rem] border border-white/5 bg-[#111827] focus:bg-[#151C2E] focus:border-primary focus:ring-8 focus:ring-primary/5 outline-none transition-all font-bold text-white placeholder:text-neutral-500"
+        />
       </div>
 
-      {formData.role === 'CHAPTER_ADMIN' && (
-        <motion.div 
-          initial={{ opacity: 0, y: -10 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="space-y-8 p-6 bg-[#111827] rounded-[3rem] border border-white/5"
-        >
-          <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-[0.3em] mb-4 ml-2">Chapter Details</p>
-          
-          <div className="space-y-3">
-            <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-[0.3em] ml-2">Chapter Name <span className="text-red-500">*</span></label>
-            <input
-              required
-              type="text"
-              value={formData.chapterName}
-              onChange={(e) => setFormData({ ...formData, chapterName: e.target.value })}
-              placeholder="Enter chapter name"
-              className="w-full px-6 py-4 rounded-[1.5rem] border border-white/5 bg-[#151C2E] focus:border-primary outline-none transition-all font-bold text-white text-xs placeholder:text-neutral-500"
-            />
-          </div>
-
-          <div className="space-y-3">
-            <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-[0.3em] ml-2">Business Name (Optional)</label>
-            <input
-              type="text"
-              value={formData.businessName}
-              onChange={(e) => setFormData({ ...formData, businessName: e.target.value })}
-              placeholder="Enter business name"
-              className="w-full px-6 py-4 rounded-[1.5rem] border border-white/5 bg-[#151C2E] focus:border-primary outline-none transition-all font-bold text-white text-xs placeholder:text-neutral-500"
-            />
-          </div>
-        </motion.div>
-      )}
-
-      {(formData.role === 'MEMBER' || formData.role === 'CHAPTER_ADMIN') && (
-        <motion.div 
-          initial={{ opacity: 0, y: -10 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="space-y-8 p-6 bg-[#111827] rounded-[3rem] border border-white/5"
-        >
-          <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-[0.3em] mb-4 ml-2">Location Details</p>
+      <motion.div 
+        initial={{ opacity: 0, y: -10 }}
+        animate={{ opacity: 1, y: 0 }}
+        className="space-y-8 p-6 bg-[#111827] rounded-[3rem] border border-white/5"
+      >
+        <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-[0.3em] mb-4 ml-2">Location Details</p>
           
           <div className="space-y-3">
             <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-[0.3em] ml-2">State</label>
@@ -358,7 +314,6 @@ export function RegisterForm({ onSuccess }: RegisterFormProps) {
             />
           </div>
         </motion.div>
-      )}
 
       <div className="flex justify-center mb-6">
         <div id="recaptcha-container-register"></div>

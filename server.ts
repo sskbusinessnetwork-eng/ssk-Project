@@ -1214,12 +1214,23 @@ async function startServer() {
 
       const { data: memberRow, error: fetchErr } = await adminSupabase
         .from('users')
-        .select('id, uid, profile_photo')
+        .select('id, uid, chapter_id, profile_photo')
         .or(`id.eq.${memberId},uid.eq.${memberId}`)
         .maybeSingle();
 
       if (fetchErr || !memberRow) {
         return res.status(404).json({ success: false, error: "Member not found." });
+      }
+
+      if (callerRole !== 'MASTER_ADMIN') {
+        const callerChap = String(caller?.chapter_id || '').trim();
+        const memberChap = String(memberRow?.chapter_id || '').trim();
+        if (!callerChap || !memberChap || callerChap !== memberChap) {
+          return res.status(403).json({
+            success: false,
+            error: "You can only update wallet balances for members in your own chapter."
+          });
+        }
       }
 
       let photoUrl = '';
@@ -1495,11 +1506,69 @@ async function startServer() {
 
   // Delete Member endpoint (both /api/members/delete and /api/auth/delete-user)
   app.post(["/api/members/delete", "/api/auth/delete-user"], async (req, res) => {
-    const uid = req.body.uid || req.body.id;
+    const uid = req.body?.uid || req.body?.id;
+    const bodyCallerId = req.body?.callerId;
     if (!uid) {
       return res.status(400).json({ error: "Missing uid parameter" });
     }
     try {
+      let resolvedCallerId = bodyCallerId ? String(bodyCallerId).trim() : '';
+      const token = req.headers.authorization?.split(" ")[1];
+      if (!resolvedCallerId && token) {
+        try {
+          const { data: { user } } = await supabase.auth.getUser(token);
+          if (user?.id) resolvedCallerId = user.id;
+        } catch {}
+      }
+
+      if (!resolvedCallerId) {
+        return res.status(403).json({ error: "Unauthorized: Missing caller credentials." });
+      }
+
+      let callerRole = '';
+      let callerChapterId = '';
+      const { data: callerUser } = await adminSupabase
+        .from('users')
+        .select('id, role, position, chapter_id')
+        .or(`id.eq.${resolvedCallerId},uid.eq.${resolvedCallerId}`)
+        .maybeSingle();
+
+      if (callerUser) {
+        callerRole = String(callerUser.role || '').toUpperCase().trim();
+        callerChapterId = String(callerUser.chapter_id || '').trim();
+      } else {
+        const { data: callerMaster } = await adminSupabase
+          .from('master_admins')
+          .select('id')
+          .eq('id', resolvedCallerId)
+          .maybeSingle();
+        if (callerMaster) {
+          callerRole = 'MASTER_ADMIN';
+        }
+      }
+
+      const isMaster = callerRole === 'MASTER_ADMIN';
+      const isChapAdmin = callerRole === 'CHAPTER_ADMIN';
+      if (!isMaster && !isChapAdmin) {
+        return res.status(403).json({ error: "Only Master Admin or Chapter Admin can delete members." });
+      }
+
+      if (isChapAdmin) {
+        const { data: targetRow } = await adminSupabase
+          .from('users')
+          .select('id, chapter_id, role')
+          .eq('id', uid)
+          .maybeSingle();
+        if (targetRow) {
+          if (String(targetRow.role || '').toUpperCase() === 'MASTER_ADMIN') {
+            return res.status(403).json({ error: "Cannot delete a Master Admin account." });
+          }
+          if (!callerChapterId || String(targetRow.chapter_id || '').trim() !== callerChapterId) {
+            return res.status(403).json({ error: "You can only delete members belonging to your own chapter." });
+          }
+        }
+      }
+
       // 1. Delete associated subscriptions
       await adminSupabase
         .from("member_subscriptions")
@@ -1534,15 +1603,39 @@ async function startServer() {
   app.post("/api/thank-you-slips/create", async (req, res) => {
     try {
       const slipData = req.body || {};
+      const resolvedValue = Number(slipData.business_value ?? slipData.businessValue ?? slipData.amount ?? slipData.businessAmount ?? 0);
+      const refId = slipData.referral_id || slipData.referralId || null;
+      const fromUserId = slipData.from_user_id || slipData.fromUserId || slipData.submitted_by || slipData.submittedBy || null;
+      let resolvedChapterId = slipData.chapter_id || slipData.chapterId || null;
+
+      if (!resolvedChapterId && refId) {
+        const { data: refRow } = await adminSupabase
+          .from('referrals')
+          .select('chapter_id')
+          .eq('id', String(refId))
+          .maybeSingle();
+        if (refRow?.chapter_id) resolvedChapterId = refRow.chapter_id;
+      }
+      if (!resolvedChapterId && fromUserId) {
+        const { data: uRow } = await adminSupabase
+          .from('users')
+          .select('chapter_id')
+          .eq('id', String(fromUserId))
+          .maybeSingle();
+        if (uRow?.chapter_id) resolvedChapterId = uRow.chapter_id;
+      }
+
       const cleanDbPayload = {
-        referral_id: slipData.referral_id || slipData.referralId || null,
-        sender_id: slipData.sender_id || slipData.senderId || slipData.from_user_id || slipData.fromUserId || slipData.submitted_by || slipData.submittedBy || null,
+        referral_id: refId,
+        sender_id: slipData.sender_id || slipData.senderId || fromUserId,
         receiver_id: slipData.receiver_id || slipData.receiverId || slipData.to_user_id || slipData.toUserId || null,
-        submitted_by: slipData.submitted_by || slipData.submittedBy || slipData.from_user_id || slipData.fromUserId || null,
-        from_user_id: slipData.from_user_id || slipData.fromUserId || slipData.submitted_by || slipData.submittedBy || null,
+        submitted_by: slipData.submitted_by || slipData.submittedBy || fromUserId,
+        from_user_id: fromUserId,
         to_user_id: slipData.to_user_id || slipData.toUserId || null,
+        chapter_id: resolvedChapterId,
         customer_name: slipData.customer_name || slipData.customerName || '',
-        business_value: Number(slipData.business_value || slipData.businessValue || slipData.businessAmount || 0),
+        business_value: resolvedValue,
+        amount: resolvedValue,
         notes: slipData.notes || slipData.thankYouMessage || slipData.businessDescription || '',
         thank_you_message: slipData.thank_you_message || slipData.notes || slipData.thankYouMessage || '',
         created_at: slipData.created_at || slipData.createdAt || new Date().toISOString()
@@ -1735,12 +1828,30 @@ async function startServer() {
         });
       }
 
-      // Fetch caller account
-      const { data: caller, error: callerErr } = await adminSupabase
+      // Fetch caller account (users table, fallback to master_admins)
+      let { data: caller, error: callerErr } = await adminSupabase
         .from('users')
         .select('*')
         .or(`id.eq.${callerId},uid.eq.${callerId}`)
         .maybeSingle();
+
+      if (!caller) {
+        const { data: ma } = await adminSupabase
+          .from('master_admins')
+          .select('*')
+          .eq('id', callerId)
+          .maybeSingle();
+        if (ma) {
+          caller = {
+            ...ma,
+            uid: ma.id,
+            name: ma.full_name || 'Master Admin',
+            role: 'MASTER_ADMIN',
+            position: 'master_admin'
+          };
+          callerErr = null;
+        }
+      }
 
       if (callerErr || !caller) {
         return res.status(403).json({
@@ -2218,12 +2329,30 @@ async function startServer() {
         });
       }
 
-      // Fetch caller account
-      const { data: caller, error: callerErr } = await adminSupabase
+      // Fetch caller account (users table, fallback to master_admins)
+      let { data: caller, error: callerErr } = await adminSupabase
         .from('users')
         .select('*')
         .or(`id.eq.${callerId},uid.eq.${callerId}`)
         .maybeSingle();
+
+      if (!caller) {
+        const { data: ma } = await adminSupabase
+          .from('master_admins')
+          .select('*')
+          .eq('id', callerId)
+          .maybeSingle();
+        if (ma) {
+          caller = {
+            ...ma,
+            uid: ma.id,
+            name: ma.full_name || 'Master Admin',
+            role: 'MASTER_ADMIN',
+            position: 'master_admin'
+          };
+          callerErr = null;
+        }
+      }
 
       if (callerErr || !caller) {
         return res.status(403).json({

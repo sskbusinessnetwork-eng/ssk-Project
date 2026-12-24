@@ -39,7 +39,8 @@ export function EditMemberModal({
         state: member.state || '',
         city: member.city || '',
         area: member.area || '',
-        address: member.address || ''
+        address: member.address || '',
+        password: ''
       });
     }
   }, [member, setFormData]);

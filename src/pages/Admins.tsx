@@ -16,6 +16,7 @@ import bcrypt from 'bcryptjs';
 import { invalidateDocsCache } from '../lib/database';
 import { invalidateDirectoryCache } from '../utils/directoryCache';
 import { addCalendarYearsYMD, buildSyncedSubscriptionPayload, getTodayISTYMD } from '../utils/memberStatus';
+import { showError, showSuccess as triggerSuccessToast } from '../services/toastService';
 
 export function Admins() {
   const { profile } = useAuth();
@@ -126,14 +127,53 @@ export function Admins() {
         throw new Error('This phone number is already registered. Please use a different phone number.');
       }
 
+      const trimmedChapterName = formData.chapterName.trim();
+      let resolvedChapterId: string | undefined = (editingAdmin?.chapter_id || (editingAdmin as any)?.chapterId) || undefined;
+
+      if (trimmedChapterName) {
+        const { data: existingChap } = await supabase
+          .from('chapters')
+          .select('id, chapter_name')
+          .ilike('chapter_name', trimmedChapterName)
+          .limit(1)
+          .maybeSingle();
+
+        if (existingChap?.id) {
+          resolvedChapterId = existingChap.id;
+        } else if (resolvedChapterId) {
+          await supabase
+            .from('chapters')
+            .update({ chapter_name: trimmedChapterName, updated_at: new Date().toISOString() })
+            .eq('id', resolvedChapterId);
+        } else {
+          const newChapId = typeof crypto !== 'undefined' && crypto.randomUUID
+            ? crypto.randomUUID()
+            : `chap_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          const { error: chInsertErr } = await supabase.from('chapters').insert({
+            id: newChapId,
+            chapter_name: trimmedChapterName,
+            meeting_venue: trimmedChapterName,
+            status: 'ACTIVE',
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          });
+          if (!chInsertErr) {
+            resolvedChapterId = newChapId;
+          }
+        }
+      }
+
       if (editingAdmin && editingId) {
         const updateData: Record<string, any> = {
           name: formData.name.trim(),
           phone: normalizedPhone,
           email: formData.email.trim(),
-          chapterName: formData.chapterName.trim(),
+          chapterName: trimmedChapterName,
+          chapter_name: trimmedChapterName,
+          ...(resolvedChapterId ? { chapter_id: resolvedChapterId } : {}),
           businessName: formData.businessName.trim(),
-          membershipStatus: formData.membershipStatus
+          membershipStatus: formData.membershipStatus,
+          status: formData.membershipStatus
         };
 
         if (formData.password && formData.password.trim()) {
@@ -148,7 +188,14 @@ export function Admins() {
         }
 
         await databaseService.update('users', editingId, updateData);
+        if (resolvedChapterId) {
+          await supabase
+            .from('chapters')
+            .update({ chapter_admin_id: editingId, updated_at: new Date().toISOString() })
+            .eq('id', resolvedChapterId);
+        }
         invalidateDocsCache('users');
+        invalidateDocsCache('chapters');
         invalidateDirectoryCache();
         window.dispatchEvent(new Event('dashboard-refresh'));
         window.dispatchEvent(new Event('members-refresh'));
@@ -165,7 +212,9 @@ export function Admins() {
           name: formData.name.trim(),
           phone: normalizedPhone,
           email: formData.email.trim(),
-          chapterName: formData.chapterName.trim(),
+          chapterName: trimmedChapterName,
+          chapter_name: trimmedChapterName,
+          ...(resolvedChapterId ? { chapter_id: resolvedChapterId } : {}),
           businessName: formData.businessName.trim(),
           password: bcrypt.hashSync(formData.password.trim(), 10),
           role: 'CHAPTER_ADMIN',
@@ -186,8 +235,16 @@ export function Admins() {
           renewalRequested: false,
           createdAt: new Date().toISOString()
         };
-        await databaseService.create('users', newAdmin);
+        const createdAdmin: any = await databaseService.create('users', newAdmin);
+        const createdAdminId = typeof createdAdmin === 'string' ? createdAdmin : (createdAdmin?.id || createdAdmin?.uid);
+        if (resolvedChapterId && createdAdminId) {
+          await supabase
+            .from('chapters')
+            .update({ chapter_admin_id: createdAdminId, updated_at: new Date().toISOString() })
+            .eq('id', resolvedChapterId);
+        }
         invalidateDocsCache('users');
+        invalidateDocsCache('chapters');
         invalidateDirectoryCache();
         window.dispatchEvent(new Event('dashboard-refresh'));
         window.dispatchEvent(new Event('members-refresh'));
@@ -210,12 +267,15 @@ export function Admins() {
     try {
       await databaseService.delete('users', uid);
       invalidateDocsCache('users');
+      invalidateDocsCache('chapters');
       invalidateDirectoryCache();
       window.dispatchEvent(new Event('dashboard-refresh'));
       window.dispatchEvent(new Event('members-refresh'));
       setDeleteConfirmId(null);
+      triggerSuccessToast('Admin account deleted successfully.');
     } catch (error: any) {
       console.error("Error deleting admin: ", error.message);
+      showError(error?.message || 'Failed to delete admin account.');
     }
   };
 
@@ -267,7 +327,7 @@ export function Admins() {
         <div className="bg-white rounded-[24px] border border-neutral-200 shadow-sm overflow-hidden">
           <div className="p-6 border-b border-neutral-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="relative flex-1 max-w-md">
-              <Search className="absolute left-3 top-1/2 -tranneutral-y-1/2 text-neutral-500" size={18} />
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" size={18} />
               <input
                 type="text"
                 placeholder="Search admins by name or phone..."
@@ -300,11 +360,12 @@ export function Admins() {
                   </tr>
                 ) : filteredAdmins.length > 0 ? (
                   filteredAdmins.map((admin) => {
+                    const adminId = admin.uid || admin.id;
                     return (
                       <tr 
-                        key={admin.uid} 
+                        key={adminId} 
                         className="hover:bg-neutral-50 transition-colors group cursor-pointer"
-                        onClick={() => navigate(`/profile?id=${admin.uid}`)}
+                        onClick={() => navigate(`/profile?id=${adminId}`)}
                       >
                         <td className="px-6 py-4">
                           <div className="flex items-center gap-3">
@@ -318,7 +379,12 @@ export function Admins() {
                                   {admin.phone}
                                 </span>
                                 {admin.phone && (
-                                  <a href={`tel:${admin.phone}`} className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center hover:bg-emerald-500 hover:text-white transition-colors" title="Call">
+                                  <a
+                                    href={`tel:${admin.phone}`}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center hover:bg-emerald-500 hover:text-white transition-colors"
+                                    title="Call"
+                                  >
                                     <PhoneCall size={10} />
                                   </a>
                                 )}
@@ -353,7 +419,7 @@ export function Admins() {
                         <td className="px-6 py-4 text-center">
                           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-neutral-100 text-neutral-900 rounded-lg text-xs font-bold">
                             <UserPlus size={14} className="text-neutral-500" />
-                            {memberCounts[admin.uid] || 0}
+                            {memberCounts[adminId] || 0}
                           </div>
                         </td>
                         <td className="px-6 py-4 text-right">
@@ -365,7 +431,7 @@ export function Admins() {
                               <Edit2 size={18} />
                             </button>
                             <button 
-                              onClick={() => setDeleteConfirmId(admin.uid)}
+                              onClick={() => setDeleteConfirmId(adminId)}
                               className="p-2 text-neutral-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
                             >
                               <Trash2 size={18} />
@@ -397,11 +463,13 @@ export function Admins() {
                 <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-emerald-500 mx-auto"></div>
               </div>
             ) : filteredAdmins.length > 0 ? (
-              filteredAdmins.map((admin) => (
+              filteredAdmins.map((admin) => {
+                const adminId = admin.uid || admin.id;
+                return (
                 <div 
-                  key={admin.uid}
+                  key={adminId}
                   className="p-4 space-y-4 active:bg-neutral-50 transition-colors"
-                  onClick={() => navigate(`/profile?id=${admin.uid}`)}
+                  onClick={() => navigate(`/profile?id=${adminId}`)}
                 >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
@@ -428,7 +496,12 @@ export function Admins() {
                       <div className="flex items-center gap-2">
                         <p className="text-xs font-bold text-neutral-700">{admin.phone || 'N/A'}</p>
                         {admin.phone && (
-                          <a href={`tel:${admin.phone}`} className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center hover:bg-emerald-500 hover:text-white transition-colors shrink-0" title="Call">
+                          <a
+                            href={`tel:${admin.phone}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center hover:bg-emerald-500 hover:text-white transition-colors shrink-0"
+                            title="Call"
+                          >
                             <PhoneCall size={10} />
                           </a>
                         )}
@@ -436,11 +509,11 @@ export function Admins() {
                     </div>
                     <div className="space-y-1">
                       <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Chapter</p>
-                      <p className="text-xs font-bold text-neutral-700 truncate">{admin.businessName || 'N/A'}</p>
+                      <p className="text-xs font-bold text-neutral-700 truncate">{admin.chapterName || 'N/A'}</p>
                     </div>
                     <div className="space-y-1">
                       <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Members</p>
-                      <p className="text-xs font-bold text-neutral-700">{memberCounts[admin.uid] || 0}</p>
+                      <p className="text-xs font-bold text-neutral-700">{memberCounts[adminId] || 0}</p>
                     </div>
                   </div>
 
@@ -452,14 +525,15 @@ export function Admins() {
                       Edit
                     </button>
                     <button 
-                      onClick={() => setDeleteConfirmId(admin.uid)}
+                      onClick={() => setDeleteConfirmId(adminId)}
                       className="flex-1 py-2 bg-neutral-100 text-neutral-600 rounded-lg text-[10px] font-bold uppercase tracking-widest hover:bg-red-50 hover:text-red-600 transition-all"
                     >
                       Delete
                     </button>
                   </div>
                 </div>
-              ))
+                );
+              })
             ) : (
               <div className="p-12 text-center">
                 <Shield size={32} className="text-neutral-300 mx-auto mb-4" />
@@ -512,8 +586,7 @@ export function Admins() {
                 value={formData.name}
                 onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                 placeholder="Enter admin's full name"
-                 disabled={!!editingAdmin && editingAdmin.uid !== profile?.uid}
-                className={`w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all ${!!editingAdmin && editingAdmin.uid !== profile?.uid ? "bg-neutral-100 text-neutral-500 cursor-not-allowed" : ""}`}
+                className="w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
               />
             </div>
 
@@ -527,8 +600,7 @@ export function Admins() {
                     value={formData.phone}
                     onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
                     placeholder="e.g. 9876543210"
-                    disabled={!!editingAdmin && editingAdmin.uid !== profile?.uid}
-                    className={`w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all ${!!editingAdmin && editingAdmin.uid !== profile?.uid ? "bg-neutral-100 text-neutral-500 cursor-not-allowed" : ""}`}
+                    className="w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
                   />
                 </div>
               </div>
@@ -539,8 +611,7 @@ export function Admins() {
                   value={formData.email}
                   onChange={(e) => setFormData({ ...formData, email: e.target.value })}
                   placeholder="admin@example.com"
-                   disabled={!!editingAdmin && editingAdmin.uid !== profile?.uid}
-                  className={`w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all ${!!editingAdmin && editingAdmin.uid !== profile?.uid ? "bg-neutral-100 text-neutral-500 cursor-not-allowed" : ""}`}
+                  className="w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
                 />
               </div>
             </div>
@@ -564,8 +635,7 @@ export function Admins() {
                 value={formData.businessName}
                 onChange={(e) => setFormData({ ...formData, businessName: e.target.value })}
                 placeholder="Enter business name"
-                 disabled={!!editingAdmin && editingAdmin.uid !== profile?.uid}
-                className={`w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all ${!!editingAdmin && editingAdmin.uid !== profile?.uid ? "bg-neutral-100 text-neutral-500 cursor-not-allowed" : ""}`}
+                className="w-full px-4 py-3 rounded-[12px] border border-neutral-200 focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
               />
             </div>
 
@@ -574,7 +644,7 @@ export function Admins() {
                 {editingAdmin ? "New Password (Optional)" : "Password"}
               </label>
               <div className="relative">
-                <Lock className="absolute left-3 top-1/2 -tranneutral-y-1/2 text-neutral-500" size={18} />
+                <Lock className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" size={18} />
                 <input
                   required={!editingAdmin}
                   type={showPassword ? "text" : "password"}

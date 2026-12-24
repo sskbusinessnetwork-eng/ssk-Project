@@ -4973,7 +4973,7 @@ export function Meetings() {
             <div>
               <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest">Chapter</p>
               <p className="text-sm font-bold text-white">
-                {adminAdmins.find(a => a.uid === detailsMeeting?.adminId)?.name || 'Unknown Chapter'}
+                {detailsMeeting ? getChapterName(detailsMeeting) : 'Unknown Chapter'}
               </p>
             </div>
             <div className="text-right">
@@ -5070,15 +5070,17 @@ export function Meetings() {
       >
         <div className="space-y-4">
           <div className="divide-y divide-white/5">
-            {members.filter(m => m.adminId === detailsMeeting?.adminId || m.uid === detailsMeeting?.adminId).map((member) => {
-              const amount = detailsMeeting?.amountCollected?.[member.uid] || 0;
+            {members
+              .filter(m => !isExcludedAdminMember(m, Object.values(chaptersMap)) && (m.adminId === detailsMeeting?.adminId || (detailsMeeting?.chapter_id && String(m.chapter_id || '') === String(detailsMeeting.chapter_id))))
+              .map((member) => {
+              const amount = (member.id ? detailsMeeting?.amountCollected?.[member.id] : undefined) ?? detailsMeeting?.amountCollected?.[member.uid] ?? 0;
               return (
-                <div key={member.uid} className="py-3 flex items-center justify-between">
+                <div key={member.id || member.uid} className="py-3 flex items-center justify-between">
                   <div className="flex items-center gap-3">
                     <Avatar src={member.photoURL} name={member.name || member.displayName || 'Member'} size="w-8 h-8" className="rounded-lg" fallbackClassName="rounded-lg text-xs" />
                     <p className="text-sm font-bold text-white">{member.name || member.displayName || 'Unnamed Member'}</p>
                   </div>
-                  <span className="text-sm font-bold text-white">₹{amount.toLocaleString()}</span>
+                  <span className="text-sm font-bold text-white">₹{Number(amount).toLocaleString()}</span>
                 </div>
               );
             })}
@@ -5538,9 +5540,8 @@ export function Meetings() {
           <div className="flex flex-col divide-y divide-white/5 border border-white/5 rounded-[16px] bg-[#111827] overflow-hidden">
             {completedMeetings.length > 0 ? (
               completedMeetings.map((meeting) => {
-                const status = meeting.attendance[profile?.uid || ''];
-                const amount = meeting.amountCollected?.[profile?.uid || ''] || 0;
-                const chapterName = adminAdmins.find(a => a.uid === meeting.adminId)?.name || 'Chapter';
+                const amount = (profile?.id ? meeting.amountCollected?.[profile.id] : undefined) ?? (profile?.uid ? meeting.amountCollected?.[profile.uid] : undefined) ?? 0;
+                const chapterName = getChapterName(meeting);
                 
                 return (
                   <div key={meeting.id} className="flex flex-col p-4 gap-3 hover:bg-[#1C2538] transition-colors group">
@@ -5733,16 +5734,16 @@ export function Meetings() {
                           {g.guest_name || g.name || 'Guest'}
                         </h4>
                         <p className="text-[10px] sm:text-[11px] text-neutral-400 font-semibold mt-0.5 truncate uppercase tracking-wider">
-                          Guest • Attended
+                          Guest &bull; {g.attendance_status || g.status || 'Pending'}
                         </p>
                       </div>
                       <div className="flex items-center justify-start sm:justify-end gap-2 w-full sm:w-auto mt-1 sm:mt-0">
                         <div className="flex items-center gap-2">
                           <span className="text-xs text-neutral-300 font-medium whitespace-nowrap">
-                            {g.mobile || g.phone || 'N/A'}
+                            {g.guest_phone || g.guest_whatsapp || g.mobile || g.phone || 'N/A'}
                           </span>
-                          {(g.mobile || g.phone) && (
-                            <a href={`tel:${g.mobile || g.phone}`} className="w-6 h-6 rounded-full bg-primary/10 text-primary flex items-center justify-center hover:bg-primary hover:text-white transition-colors" title="Call Guest">
+                          {(g.guest_phone || g.guest_whatsapp || g.mobile || g.phone) && (
+                            <a href={`tel:${g.guest_phone || g.guest_whatsapp || g.mobile || g.phone}`} className="w-6 h-6 rounded-full bg-primary/10 text-primary flex items-center justify-center hover:bg-primary hover:text-white transition-colors" title="Call Guest">
                               <PhoneCall size={12} />
                             </a>
                           )}
@@ -5851,7 +5852,7 @@ export function Meetings() {
         {readOnlyMeeting && (() => {
           const meetingChapId = readOnlyMeeting.chapter_id || (readOnlyMeeting as any).chapterId || (readOnlyMeeting.adminId ? usersMap[readOnlyMeeting.adminId]?.chapter_id : null);
           const chapterObj = meetingChapId ? chaptersMap[meetingChapId] : null;
-          const scheduledBy = chapterObj?.name || chapterObj?.title || profile?.chapter_name || 'Chapter Admin';
+          const scheduledBy = chapterObj?.name || chapterObj?.chapter_name || chapterObj?.title || getChapterName(readOnlyMeeting);
           const chapterMembers = allUsers.filter(u => !isExcludedAdminMember(u, Object.values(chaptersMap)) && meetingChapId && String(u.chapter_id || (u as any)?.chapterId).trim() === String(meetingChapId).trim());
 
           return (

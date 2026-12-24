@@ -130,14 +130,12 @@ const MemberCard = memo(function MemberCard({
           >
             View
           </button>
-          {currentUserId === memberId && (
           <button
             onClick={() => onEditMember(member)}
             className="px-2 py-1 bg-[#151C2E] text-neutral-200 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 transition-colors active:scale-95 hover:bg-[#1C2538]"
           >
             Edit
           </button>
-          )}
           <button
             onClick={() => onResetPassword(member)}
             className="px-2 py-1 bg-[#151C2E] text-neutral-200 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 transition-colors active:scale-95 hover:bg-[#1C2538]"

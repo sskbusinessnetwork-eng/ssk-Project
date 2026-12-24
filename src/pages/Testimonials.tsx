@@ -51,6 +51,8 @@ export function Testimonials() {
   
   const [selectedTestimonial, setSelectedTestimonial] = useState<Testimonial | null>(null);
   const [showDetailModal, setShowDetailModal] = useState(false);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const isMasterAdmin = profile?.role === 'MASTER_ADMIN';
   const isChapterAdmin = isChapterLeaderRole(profile);
@@ -171,8 +173,15 @@ export function Testimonials() {
         } as UserProfile;
 
         userMap[String(uId)] = normalizedUser;
-        if (u.uid) userMap[String(u.uid)] = normalizedUser;
-        if (u.id) userMap[String(u.id)] = normalizedUser;
+        userMap[String(uId).trim().toLowerCase()] = normalizedUser;
+        if (u.uid) {
+          userMap[String(u.uid)] = normalizedUser;
+          userMap[String(u.uid).trim().toLowerCase()] = normalizedUser;
+        }
+        if (u.id) {
+          userMap[String(u.id)] = normalizedUser;
+          userMap[String(u.id).trim().toLowerCase()] = normalizedUser;
+        }
       });
       setUsers(userMap);
     } catch (e) {
@@ -237,17 +246,22 @@ export function Testimonials() {
     };
   }, [currentUserId, loadUsersAndChapters]);
 
-  const handleDelete = async (id: string) => {
-    if (window.confirm('Are you sure you want to delete this testimonial?')) {
-      try {
-        await databaseService.delete('testimonials', id);
-        invalidateDocsCache('testimonials');
-        triggerSuccessToast('Testimonial deleted successfully.');
-        window.dispatchEvent(new CustomEvent('testimonials-updated'));
-      } catch (error: any) {
-        console.error("Delete error", error);
-        showError(error?.message || 'Failed to delete testimonial.');
-      }
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteId || isDeleting) return;
+    setIsDeleting(true);
+    try {
+      await databaseService.delete('testimonials', pendingDeleteId);
+      invalidateDocsCache('testimonials');
+      triggerSuccessToast('Testimonial deleted successfully.');
+      window.dispatchEvent(new CustomEvent('testimonials-updated'));
+      setPendingDeleteId(null);
+      setShowDetailModal(false);
+      setSelectedTestimonial(null);
+    } catch (error: any) {
+      console.error("Delete error", error);
+      showError(error?.message || 'Failed to delete testimonial.');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -314,21 +328,22 @@ export function Testimonials() {
     }
 
     return [...filtered].sort((a, b) => (parseSafeDate(b.createdAt || (b as any).created_at)?.getTime() || 0) - (parseSafeDate(a.createdAt || (a as any).created_at)?.getTime() || 0));
-  }, [testimonials, receivedTestimonials, sentTestimonials, activeTab, deferredSearchQuery, isMasterAdmin, users, chaptersMap]);
+  }, [dedupedTestimonials, receivedTestimonials, sentTestimonials, activeTab, deferredSearchQuery, isMasterAdmin, users, chaptersMap]);
 
-  const { thisMonthCount, avgRating } = useMemo(() => {
+  const { scopedTestimonialsCount, thisMonthCount, avgRating } = useMemo(() => {
     const todayYmd = getTodayISTYMD();
     const currentYearMonth = todayYmd.slice(0, 7);
     const scopedTestimonials = isMasterAdmin
-      ? testimonials
-      : testimonials.filter((t: any) => {
-          const authId = String(t.authorMemberId || t.author_id || '');
-          const recId = String(t.receiverMemberId || t.receiver_id || '');
-          if (userCandidateIds.includes(authId) || userCandidateIds.includes(recId)) return true;
+      ? dedupedTestimonials
+      : dedupedTestimonials.filter((t: any) => {
+          const authId = String(t.authorMemberId || t.author_id || t.sender_id || t.from_user_id || t.fromUserId || '').trim().toLowerCase();
+          const recId = String(t.receiverMemberId || t.receiver_id || t.recipient_id || t.to_user_id || t.toUserId || '').trim().toLowerCase();
+          if (userCandidateIdLowerSet.has(authId) || userCandidateIdLowerSet.has(recId)) return true;
           if (isChapterAdmin && userChapterId) {
-            const tChap = String(t.chapter_id || t.chapterId || '');
-            if (tChap && tChap === String(userChapterId)) return true;
-            return String(users[authId]?.chapter_id || '') === String(userChapterId) || String(users[recId]?.chapter_id || '') === String(userChapterId);
+            const targetChap = String(userChapterId).trim().toLowerCase();
+            const tChap = String(t.chapter_id || t.chapterId || '').trim().toLowerCase();
+            if (tChap) return tChap === targetChap;
+            return String(users[authId]?.chapter_id || '').trim().toLowerCase() === targetChap || String(users[recId]?.chapter_id || '').trim().toLowerCase() === targetChap;
           }
           return false;
         });
@@ -346,10 +361,11 @@ export function Testimonials() {
       ratingSum += Number(t.rating) || 5;
     }
     return {
+      scopedTestimonialsCount: scopedTestimonials.length,
       thisMonthCount: monthCount,
       avgRating: scopedTestimonials.length > 0 ? (ratingSum / scopedTestimonials.length).toFixed(1) : '0.0'
     };
-  }, [testimonials, isMasterAdmin, isChapterAdmin, userChapterId, userCandidateIds, users]);
+  }, [dedupedTestimonials, isMasterAdmin, isChapterAdmin, userChapterId, userCandidateIdLowerSet, users]);
 
   // Active members list for selection
   const selectableMembers = useMemo(() => {
@@ -404,7 +420,7 @@ export function Testimonials() {
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <div className="bg-[#111827] p-4 rounded-[20px] border border-white/5">
             <div className="text-[#9CA3AF] text-[10px] font-bold uppercase tracking-wider">Total Testimonials</div>
-            <div className="text-2xl font-black text-white">{testimonials.length}</div>
+            <div className="text-2xl font-black text-white">{scopedTestimonialsCount}</div>
           </div>
           <div className="bg-[#111827] p-4 rounded-[20px] border border-white/5">
             <div className="text-[#9CA3AF] text-[10px] font-bold uppercase tracking-wider">This Month</div>
@@ -535,19 +551,17 @@ export function Testimonials() {
               const isReceivedTab = activeTab === 'received';
               const isSentTab = activeTab === 'sent';
 
-              // Person being displayed as primary avatar/info
-              const authId = String(t.authorMemberId || (t as any).author_id || '');
-              const recId = String(t.receiverMemberId || (t as any).receiver_id || '');
+              const authId = String(t.authorMemberId || (t as any).author_id || (t as any).sender_id || (t as any).from_user_id || '');
+              const recId = String(t.receiverMemberId || (t as any).receiver_id || (t as any).recipient_id || (t as any).to_user_id || '');
               const targetUserId = isReceivedTab ? authId : recId;
               const personUser = users[targetUserId];
-              const personName = personUser?.name || (isReceivedTab ? 'Sender' : 'Receiver');
+              const authorName = users[authId]?.name || 'Sender';
+              const receiverName = users[recId]?.name || 'Receiver';
+              const personName = activeTab === 'all' ? `${authorName} ➔ ${receiverName}` : (personUser?.name || (isReceivedTab ? 'Sender' : 'Receiver'));
               const personPhoto = personUser?.photoURL || (personUser as any)?.avatar_url;
               const personCategory = personUser?.category || (personUser as any)?.business_category || personUser?.businessName || 'Business Owner';
               const rawPos = formatPosition(personUser?.position, personUser?.role);
               const personSpecificRole = ['President', 'Vice President', 'Treasurer', 'Chapter Admin'].includes(rawPos) ? rawPos : '';
-              const personChapter = personUser?.chapterName || chaptersMap[personUser?.chapter_id || '']?.chapter_name || 'Chapter';
-
-              const canDelete = isMasterAdmin || isChapterAdmin || userCandidateIds.includes(authId);
 
               return (
                 <div
@@ -573,7 +587,9 @@ export function Testimonials() {
                            {t.status === 'APPROVED' && <Star size={10} className="text-emerald-500 shrink-0" />}
                         </div>
                         <div className="text-[10px] text-primary font-semibold truncate">
-                          {personCategory}{personSpecificRole ? ` • ${personSpecificRole}` : ''}
+                          {activeTab === 'all'
+                            ? `Given By: ${authorName} • Received By: ${receiverName}`
+                            : `${personCategory}${personSpecificRole ? ` • ${personSpecificRole}` : ''}`}
                         </div>
                       </div>
                     </div>
@@ -677,9 +693,11 @@ export function Testimonials() {
         title="Testimonial Details"
       >
         {selectedTestimonial && (() => {
-          const authId = String(selectedTestimonial.authorMemberId || (selectedTestimonial as any).author_id || '');
-          const recId = String(selectedTestimonial.receiverMemberId || (selectedTestimonial as any).receiver_id || '');
-          const detailUser = users[activeTab === 'received' ? authId : recId];
+          const authId = String(selectedTestimonial.authorMemberId || (selectedTestimonial as any).author_id || (selectedTestimonial as any).sender_id || (selectedTestimonial as any).from_user_id || '');
+          const recId = String(selectedTestimonial.receiverMemberId || (selectedTestimonial as any).receiver_id || (selectedTestimonial as any).recipient_id || (selectedTestimonial as any).to_user_id || '');
+          const authorUser = users[authId];
+          const receiverUser = users[recId];
+          const detailUser = activeTab === 'received' ? authorUser : receiverUser;
           return (
           <div className="space-y-4">
             <div className="flex items-center gap-3">
@@ -696,6 +714,17 @@ export function Testimonials() {
                 <p className="text-primary text-sm font-semibold">
                   {detailUser?.category || detailUser?.businessName || 'Business Owner'}
                 </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 bg-[#151C2E] rounded-xl border border-white/5 text-xs">
+              <div>
+                <span className="text-neutral-400 text-[10px] font-bold uppercase tracking-wider block">Given By</span>
+                <span className="text-white font-bold">{authorUser?.name || 'Member'}</span>
+              </div>
+              <div>
+                <span className="text-neutral-400 text-[10px] font-bold uppercase tracking-wider block">Received By</span>
+                <span className="text-white font-bold">{receiverUser?.name || 'Member'}</span>
               </div>
             </div>
             
@@ -731,16 +760,12 @@ export function Testimonials() {
               </span>
             </div>
             
-            {(isMasterAdmin || isChapterAdmin || userCandidateIds.includes(authId)) && (
+            {(isMasterAdmin || isChapterAdmin || userCandidateIdLowerSet.has(authId.trim().toLowerCase())) && (
               <div className="flex justify-end pt-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    handleDelete(selectedTestimonial.id);
-                    setShowDetailModal(false);
-                    setSelectedTestimonial(null);
-                  }}
-                  className="px-4 py-2 bg-red-500/10 text-red-500 hover:bg-red-500/20 rounded-lg text-xs font-bold transition-colors"
+                  onClick={() => setPendingDeleteId(selectedTestimonial.id)}
+                  className="px-4 py-2 bg-red-500/10 text-red-500 hover:bg-red-500/20 rounded-lg text-xs font-bold transition-colors cursor-pointer"
                 >
                   Delete Testimonial
                 </button>
@@ -749,6 +774,36 @@ export function Testimonials() {
           </div>
           );
         })()}
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(pendingDeleteId)}
+        onClose={() => !isDeleting && setPendingDeleteId(null)}
+        title="Delete Testimonial"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-neutral-300">
+            Are you sure you want to delete this testimonial? This action cannot be undone.
+          </p>
+          <div className="flex justify-end gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setPendingDeleteId(null)}
+              disabled={isDeleting}
+              className="px-4 py-2 rounded-lg bg-[#151C2E] text-neutral-300 hover:bg-[#1C2538] text-xs font-bold border border-white/10 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmDelete}
+              disabled={isDeleting}
+              className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+            >
+              {isDeleting ? 'Deleting...' : 'Confirm Delete'}
+            </button>
+          </div>
+        </div>
       </Modal>
 
       {/* Existing Testimonial Submission Modal */}

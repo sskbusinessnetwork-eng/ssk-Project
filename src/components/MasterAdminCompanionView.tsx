@@ -8,6 +8,7 @@ import {
 import { UserProfile } from '../types';
 import { isValid } from 'date-fns';
 import { safeFormat as format, parseSafeDate } from '../utils/dateUtils';
+import { resolveSlipAmount } from '../utils/referralAnalytics';
 
 import { cn } from '../lib/utils';
 
@@ -61,46 +62,109 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
   tasks = [],
 }: MasterAdminCompanionViewProps) {
   
+  const [overviewPeriod, setOverviewPeriod] = React.useState<'this_month' | 'last_3_months' | 'all_time'>('this_month');
+  const [isPeriodMenuOpen, setIsPeriodMenuOpen] = React.useState(false);
+
+  const periodLabels: Record<'this_month' | 'last_3_months' | 'all_time', string> = {
+    this_month: 'This Month',
+    last_3_months: 'Last 3 Months',
+    all_time: 'All Time',
+  };
+
   const formatRevenueLabel = (val: number) => {
     if (val >= 100000) return `₹${(val / 100000).toFixed(1)}L`;
     if (val >= 1000) return `₹${(val / 1000).toFixed(1)}K`;
     return `₹${Math.round(val)}`;
   };
 
-  const { revenuePoints, referralsPoints, areaPoints, maxRevenue, maxReferrals, latestRevenue } = React.useMemo(() => {
+  const { revenuePoints, referralsPoints, areaPoints, maxRevenue, maxReferrals, latestRevenue, xAxisLabels, tooltipDateLabel } = React.useMemo(() => {
     const now = new Date();
     const year = now.getFullYear();
     const month = now.getMonth();
-    
-    // Filter to current month slips
-    const monthlySlips = (allSlips || []).filter(s => {
-      const d = parseSafeDate(s.createdAt || s.created_at || s.date);
-      return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
+
+    const referralById = new Map<string, any>();
+    (allReferrals || []).forEach(r => {
+      if (r && r.id != null) referralById.set(String(r.id).trim().toLowerCase(), r);
     });
 
-    // Filter to current month referrals
-    const monthlyRefs = (allReferrals || []).filter(r => {
-      const d = parseSafeDate(r.createdAt || r.created_at || r.date);
-      return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
-    });
+    const getSlipAmt = (s: any) => {
+      const refId = String(s.referralId || s.referral_id || '').trim().toLowerCase();
+      const ref = refId ? referralById.get(refId) : undefined;
+      return resolveSlipAmount(s, ref);
+    };
 
-    const targetDays = [1, 7, 14, 21, 28, 31];
-    
-    const revenueVals = targetDays.map(day => {
-      const itemsUpToDay = monthlySlips.filter(s => {
+    let revenueVals: number[] = [];
+    let referralVals: number[] = [];
+    let axisLabels: string[] = [];
+    let tipLabel = format(now, 'dd MMM');
+
+    if (overviewPeriod === 'this_month') {
+      const monthlySlips = (allSlips || []).filter(s => {
         const d = parseSafeDate(s.createdAt || s.created_at || s.date);
-        return d ? d.getDate() <= day : false;
+        return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
       });
-      return itemsUpToDay.reduce((sum, s) => sum + (Number(s.businessValue || s.business_value || s.transactionValue) || 0), 0);
-    });
-
-    const referralVals = targetDays.map(day => {
-      const itemsUpToDay = monthlyRefs.filter(r => {
+      const monthlyRefs = (allReferrals || []).filter(r => {
         const d = parseSafeDate(r.createdAt || r.created_at || r.date);
-        return d ? d.getDate() <= day : false;
+        return d ? (d.getFullYear() === year && d.getMonth() === month) : false;
       });
-      return itemsUpToDay.length;
-    });
+      const targetDays = [1, 7, 14, 21, 28, 31];
+      revenueVals = targetDays.map(day => {
+        const itemsUpToDay = monthlySlips.filter(s => {
+          const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+          return d ? d.getDate() <= day : false;
+        });
+        return itemsUpToDay.reduce((sum, s) => sum + getSlipAmt(s), 0);
+      });
+      referralVals = targetDays.map(day => {
+        const itemsUpToDay = monthlyRefs.filter(r => {
+          const d = parseSafeDate(r.createdAt || r.created_at || r.date);
+          return d ? d.getDate() <= day : false;
+        });
+        return itemsUpToDay.length;
+      });
+      const mStr = format(now, 'MMM');
+      axisLabels = [`01 ${mStr}`, `07 ${mStr}`, `14 ${mStr}`, `21 ${mStr}`, `28 ${mStr}`, `31 ${mStr}`];
+    } else if (overviewPeriod === 'last_3_months') {
+      const windowStart = new Date(year, month - 2, 1);
+      const totalSpanMs = Math.max(now.getTime() - windowStart.getTime(), 1);
+      const buckets = Array.from({ length: 6 }, (_, idx) => new Date(windowStart.getTime() + ((totalSpanMs * idx) / 5)));
+      revenueVals = buckets.map(bucketEnd => {
+        return (allSlips || []).filter(s => {
+          const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+          return d ? (d >= windowStart && d <= bucketEnd) : false;
+        }).reduce((sum, s) => sum + getSlipAmt(s), 0);
+      });
+      referralVals = buckets.map(bucketEnd => {
+        return (allReferrals || []).filter(r => {
+          const d = parseSafeDate(r.createdAt || r.created_at || r.date);
+          return d ? (d >= windowStart && d <= bucketEnd) : false;
+        }).length;
+      });
+      axisLabels = buckets.map(d => format(d, 'dd MMM'));
+      tipLabel = '3M Total';
+    } else {
+      const allDates = [
+        ...(allSlips || []).map(s => parseSafeDate(s.createdAt || s.created_at || s.date)),
+        ...(allReferrals || []).map(r => parseSafeDate(r.createdAt || r.created_at || r.date)),
+      ].filter((d): d is Date => Boolean(d));
+      const earliest = allDates.length > 0 ? new Date(Math.min(...allDates.map(d => d.getTime()))) : new Date(year, month, 1);
+      const totalSpanMs = Math.max(now.getTime() - earliest.getTime(), 1);
+      const buckets = Array.from({ length: 6 }, (_, idx) => new Date(earliest.getTime() + ((totalSpanMs * idx) / 5)));
+      revenueVals = buckets.map(bucketEnd => {
+        return (allSlips || []).filter(s => {
+          const d = parseSafeDate(s.createdAt || s.created_at || s.date);
+          return d ? d <= bucketEnd : true;
+        }).reduce((sum, s) => sum + getSlipAmt(s), 0);
+      });
+      referralVals = buckets.map(bucketEnd => {
+        return (allReferrals || []).filter(r => {
+          const d = parseSafeDate(r.createdAt || r.created_at || r.date);
+          return d ? d <= bucketEnd : true;
+        }).length;
+      });
+      axisLabels = buckets.map(d => format(d, 'MMM yy'));
+      tipLabel = 'All Time';
+    }
 
     const maxRev = Math.max(...revenueVals, 0);
     const maxRef = Math.max(...referralVals, 0);
@@ -130,9 +194,11 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
       areaPoints: areaPath,
       maxRevenue: maxRev,
       maxReferrals: maxRef,
-      latestRevenue: revenueVals[revenueVals.length - 1] || 0
+      latestRevenue: revenueVals[revenueVals.length - 1] || 0,
+      xAxisLabels: axisLabels,
+      tooltipDateLabel: tipLabel,
     };
-  }, [allSlips, allReferrals]);
+  }, [allSlips, allReferrals, overviewPeriod]);
 
   const topLabel = maxRevenue > 0 ? formatRevenueLabel(maxRevenue) : '0';
   const midLabel = maxRevenue > 0 ? formatRevenueLabel(maxRevenue * 2 / 3) : '0';
@@ -293,9 +359,35 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
           <h3 className="text-[17px] font-bold text-white tracking-tight">
             Global Business Overview
           </h3>
-          <button className="flex items-center gap-1.5 bg-[#0B1220] border border-white/10 px-3 py-1 rounded-full text-[11px] font-bold text-white shadow-sm hover:bg-[#1F2937] transition-colors">
-            This Month <ChevronDown size={12} />
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setIsPeriodMenuOpen(prev => !prev)}
+              className="flex items-center gap-1.5 bg-[#0B1220] border border-white/10 px-3 py-1 rounded-full text-[11px] font-bold text-white shadow-sm hover:bg-[#1F2937] transition-colors cursor-pointer"
+            >
+              {periodLabels[overviewPeriod]} <ChevronDown size={12} />
+            </button>
+            {isPeriodMenuOpen && (
+              <div className="absolute right-0 mt-1.5 w-36 bg-[#0B1220] border border-white/10 rounded-xl shadow-xl z-30 py-1 overflow-hidden">
+                {(['this_month', 'last_3_months', 'all_time'] as const).map(key => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => {
+                      setOverviewPeriod(key);
+                      setIsPeriodMenuOpen(false);
+                    }}
+                    className={cn(
+                      "w-full text-left px-3 py-1.5 text-[11px] font-bold transition-colors cursor-pointer",
+                      overviewPeriod === key ? "bg-red-500/15 text-red-400" : "text-neutral-300 hover:bg-white/5"
+                    )}
+                  >
+                    {periodLabels[key]}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
         
         <div className="flex items-center gap-4 mb-4">
@@ -327,7 +419,7 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
 
             {maxRevenue === 0 && maxReferrals === 0 && (
               <text x="400" y="120" fill="#4B5563" fontSize="14" fontWeight="bold" textAnchor="middle">
-                No data available in the current month
+                No data available for {periodLabels[overviewPeriod].toLowerCase()}
               </text>
             )}
 
@@ -395,12 +487,12 @@ export const MasterAdminCompanionView = React.memo(function MasterAdminCompanion
               >
                 <rect x="525" y="90" width="70" height="32" rx="8" fill="#0B1220" stroke="rgba(255,255,255,0.15)" strokeWidth="1" filter="drop-shadow(0 4px 12px rgba(0,0,0,0.5))" />
                 <text x="560" y="103" fill="#FFFFFF" fontSize="10" fontWeight="bold" textAnchor="middle">{formatRevenueLabel(latestRevenue)}</text>
-                <text x="560" y="115" fill="#9CA3AF" fontSize="8" fontWeight="medium" textAnchor="middle">{format(new Date(), 'dd MMM')}</text>
+                <text x="560" y="115" fill="#9CA3AF" fontSize="8" fontWeight="medium" textAnchor="middle">{tooltipDateLabel}</text>
               </motion.g>
             )}
           </svg>
           <div className="flex justify-between px-6 text-[9px] font-bold text-[#4B5563] mt-1">
-            <span>01 {format(new Date(), 'MMM')}</span><span>07 {format(new Date(), 'MMM')}</span><span>14 {format(new Date(), 'MMM')}</span><span>21 {format(new Date(), 'MMM')}</span><span>28 {format(new Date(), 'MMM')}</span><span>31 {format(new Date(), 'MMM')}</span>
+            {xAxisLabels.map((lbl, i) => <span key={i}>{lbl}</span>)}
           </div>
         </div>
 

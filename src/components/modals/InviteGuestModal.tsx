@@ -10,6 +10,8 @@ import { cn } from '../../lib/utils';
 import { safeFormat as format } from '../../utils/dateUtils';
 import { normalizePhoneNumber } from '../../utils/phoneUtils';
 import { getDirectorySnapshot, fetchWithTimeout, withTimeout } from '../../utils/directoryCache';
+import { isMeetingDone } from '../../utils/recurringMeetingUtils';
+import { getTodayISTYMD } from '../../utils/memberStatus';
 
 interface InviteGuestModalProps {
   isOpen: boolean;
@@ -89,9 +91,11 @@ export function InviteGuestModal({
 
         const meetData = meetRes?.data;
         if (meetData) {
+          const todayYmd = getTodayISTYMD();
           const valid = meetData.filter((m: any) => {
-            const s = String(m.status || '').trim().toUpperCase();
-            if (s === 'COMPLETED' || s === 'CANCELLED') return false;
+            if (isMeetingDone(m)) return false;
+            const dStr = m.date ? String(m.date).slice(0, 10) : '';
+            if (dStr && dStr < todayYmd) return false;
             return true;
           });
           setUpcomingMeetings(valid);
@@ -134,6 +138,7 @@ export function InviteGuestModal({
 
     if (foundMem) {
       setMatchedMember(foundMem);
+      setDuplicateMeetingError(null);
       return;
     } else {
       setMatchedMember(null);
@@ -153,6 +158,8 @@ export function InviteGuestModal({
       } else {
         setDuplicateMeetingError(null);
       }
+    } else {
+      setDuplicateMeetingError(null);
     }
   };
 

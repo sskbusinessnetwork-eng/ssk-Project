@@ -12,6 +12,10 @@ import { supabase } from '../lib/supabaseClient';
 import { normalizePhoneNumber } from '../utils/phoneUtils';
 import { databaseService } from '../services/databaseService';
 import { showError, showSuccess as triggerSuccessToast, scrollToError } from '../services/toastService';
+import { subscriptionService } from '../services/subscriptionService';
+import { invalidateDirectoryCache } from '../utils/directoryCache';
+import { addCalendarYearsYMD, buildSyncedSubscriptionPayload, getTodayISTYMD } from '../utils/memberStatus';
+import { Modal } from '../components/Modal';
 
 export function OnboardMember() {
   const { profile } = useAuth();
@@ -26,6 +30,8 @@ export function OnboardMember() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [resetConfirmMemberId, setResetConfirmMemberId] = useState<string | null>(null);
+  const [deleteConfirmMemberId, setDeleteConfirmMemberId] = useState<string | null>(null);
   
   // Form State
   const [formData, setFormData] = useState({
@@ -124,15 +130,23 @@ export function OnboardMember() {
           email: formData.email,
           chapter_id: formData.chapterId,
           chapter_name: selectedChapterName || undefined,
-          membershipStatus: formData.status
+          chapterName: selectedChapterName || undefined,
+          membershipStatus: formData.status,
+          status: formData.status,
+          membership_status: formData.status,
+          account_status: formData.status === 'ACTIVE' ? 'Active' : 'Suspended'
         });
         invalidateDocsCache('users');
+        invalidateDirectoryCache();
         window.dispatchEvent(new Event('members-refresh'));
         window.dispatchEvent(new Event('dashboard-refresh'));
       } else {
         const memberId = generateMemberId();
         const defaultPlainPassword = 'Welcometosskbusiness';
-        
+        const startYMD = getTodayISTYMD();
+        const endYMD = addCalendarYearsYMD(startYMD, 1);
+        const syncedSub = buildSyncedSubscriptionPayload(startYMD, endYMD);
+
         const newMember = {
           memberId,
           name: formData.fullName.trim(),
@@ -152,22 +166,40 @@ export function OnboardMember() {
           disabled: false,
           deleted: false,
           blocked: false,
-          password: defaultPlainPassword,
+          password: bcrypt.hashSync(defaultPlainPassword, 10),
           password_changed: false,
           passwordChanged: false,
           must_change_password: true,
           mustChangePassword: true,
+          ...syncedSub,
+          subscriptionType: 'Annual',
           createdAt: new Date().toISOString()
         };
 
         const createdRef = await addDoc(collection(db, 'users'), newMember);
+        const createdUserId = createdRef?.id || '';
+        if (createdUserId) {
+          await subscriptionService.upsertSubscription({
+            user_id: createdUserId,
+            member_name: formData.fullName.trim(),
+            chapter_id: formData.chapterId,
+            chapter_name: selectedChapterName || undefined,
+            position_name: 'Member',
+            subscription_start: syncedSub.subscription_start,
+            subscription_end: syncedSub.subscription_end,
+            membership_status: syncedSub.subscriptionStatus,
+            account_status: 'Active',
+            created_by: profile?.uid || profile?.id || null
+          });
+        }
         invalidateDocsCache('users');
+        invalidateDirectoryCache();
         window.dispatchEvent(new Event('members-refresh'));
         window.dispatchEvent(new Event('dashboard-refresh'));
-        
+
         setCreatedMemberData({
           name: formData.fullName.trim(),
-          userId: createdRef?.id || memberId,
+          userId: createdUserId || memberId,
           phone: cleanPhone,
           password: defaultPlainPassword
         });
@@ -191,16 +223,17 @@ export function OnboardMember() {
     }
   };
 
-  const handleResetPassword = async (uid: string) => {
-    if (!confirm('Are you sure you want to reset this member\'s password? They will be forced to change it on their next login.')) return;
-    
+  const confirmResetPassword = async () => {
+    if (!resetConfirmMemberId) return;
+    const uid = resetConfirmMemberId;
     try {
       await updateDoc(doc(db, 'users', uid), { 
         must_change_password: true, 
         password_changed: false,
         password: bcrypt.hashSync('Welcometosskbusiness', 10) 
       });
-      
+      invalidateDocsCache('users');
+      setResetConfirmMemberId(null);
       triggerSuccessToast('Password reset successfully to default.');
     } catch (err: any) {
       console.error(err);
@@ -208,12 +241,15 @@ export function OnboardMember() {
     }
   };
 
-  const handleDeleteMember = async (uid: string) => {
-    if (!confirm('Are you sure you want to delete this member?')) return;
-    
+  const confirmDeleteMember = async () => {
+    if (!deleteConfirmMemberId) return;
+    const uid = deleteConfirmMemberId;
     try {
       await deleteDoc(doc(db, 'users', uid));
       setMembers(prev => prev.filter(m => (m.uid || (m as any).id) !== uid));
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
+      setDeleteConfirmMemberId(null);
       triggerSuccessToast('Member deleted successfully.');
       window.dispatchEvent(new Event('dashboard-refresh'));
       window.dispatchEvent(new Event('members-refresh'));
@@ -225,8 +261,26 @@ export function OnboardMember() {
   
   const handleToggleStatus = async (member: UserProfile) => {
     const newStatus = member.membershipStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+    const memberId = member.uid || member.id;
     try {
-      await updateDoc(doc(db, 'users', member.uid || member.id), { membershipStatus: newStatus });
+      await updateDoc(doc(db, 'users', memberId), {
+        membershipStatus: newStatus,
+        status: newStatus,
+        membership_status: newStatus,
+        account_status: newStatus === 'ACTIVE' ? 'Active' : 'Suspended'
+      });
+      await supabase
+        .from('member_subscriptions')
+        .update({
+          membership_status: newStatus,
+          account_status: newStatus === 'ACTIVE' ? 'Active' : 'Suspended',
+          updated_at: new Date().toISOString()
+        })
+        .eq('user_id', memberId);
+      invalidateDocsCache('users');
+      invalidateDirectoryCache();
+      window.dispatchEvent(new Event('dashboard-refresh'));
+      window.dispatchEvent(new Event('members-refresh'));
       triggerSuccessToast(`Member status changed to ${newStatus}.`);
     } catch (err: any) {
       console.error(err);
@@ -265,7 +319,11 @@ export function OnboardMember() {
         </div>
         
         <button
-          onClick={() => setIsModalOpen(true)}
+          onClick={() => {
+            setError(null);
+            setEditingId(null);
+            setIsModalOpen(true);
+          }}
           className="flex items-center gap-2 px-6 py-3 bg-primary text-white rounded-xl font-bold text-sm shadow-md hover:bg-primary/90 transition-colors"
         >
           <User size={18} />
@@ -382,8 +440,9 @@ export function OnboardMember() {
                   </td>
                   <td className="p-4 text-right">
                     <div className="flex items-center justify-end gap-2">
-                      {(profile?.uid || profile?.id) === (member.uid || member.id) && <button 
+                      <button 
                         onClick={() => {
+                          setError(null);
                           setEditingId(member.uid || member.id);
                           setFormData({
                             fullName: member.name,
@@ -400,7 +459,7 @@ export function OnboardMember() {
                         title="Edit Member"
                       >
                         <Edit2 size={16} />
-                      </button>}
+                      </button>
                       <button 
                         onClick={() => handleToggleStatus(member)}
                         className="p-2 text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100 rounded-lg transition-colors"
@@ -409,14 +468,14 @@ export function OnboardMember() {
                         {member.membershipStatus === 'ACTIVE' ? <X size={16} /> : <Check size={16} />}
                       </button>
                       <button 
-                        onClick={() => handleResetPassword(member.uid || member.id)}
+                        onClick={() => setResetConfirmMemberId(member.uid || member.id)}
                         className="p-2 text-primary hover:bg-primary/10 rounded-lg transition-colors"
                         title="Reset Password"
                       >
                         <KeyRound size={16} />
                       </button>
                       <button 
-                        onClick={() => handleDeleteMember(member.uid || member.id)}
+                        onClick={() => setDeleteConfirmMemberId(member.uid || member.id)}
                         className="p-2 text-red-500 hover:bg-red-50 rounded-lg transition-colors"
                         title="Delete Member"
                       >
@@ -588,6 +647,7 @@ export function OnboardMember() {
                 onClick={() => {
                   setIsModalOpen(false);
                   setEditingId(null);
+                  setError(null);
                   setFormData({
                     fullName: '', category: '', phone: '', whatsapp: '', email: '', chapterId: '', status: 'ACTIVE'
                   });
@@ -609,6 +669,62 @@ export function OnboardMember() {
           </div>
         </div>
       )}
+
+      <Modal
+        isOpen={!!resetConfirmMemberId}
+        onClose={() => setResetConfirmMemberId(null)}
+        title="Reset Member Password"
+      >
+        <div className="space-y-5 py-2">
+          <p className="text-sm text-neutral-300">
+            Are you sure you want to reset this member&apos;s password to the default password? They will be required to change it on their next login.
+          </p>
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={() => setResetConfirmMemberId(null)}
+              className="flex-1 py-2.5 bg-neutral-800 text-neutral-200 rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-neutral-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={confirmResetPassword}
+              className="flex-1 py-2.5 bg-primary text-white rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-primary/90"
+            >
+              Reset Password
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={!!deleteConfirmMemberId}
+        onClose={() => setDeleteConfirmMemberId(null)}
+        title="Delete Member"
+      >
+        <div className="space-y-5 py-2">
+          <p className="text-sm text-neutral-300">
+            Are you sure you want to delete this member? This action cannot be undone.
+          </p>
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={() => setDeleteConfirmMemberId(null)}
+              className="flex-1 py-2.5 bg-neutral-800 text-neutral-200 rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-neutral-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={confirmDeleteMember}
+              className="flex-1 py-2.5 bg-red-600 text-white rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-red-700"
+            >
+              Delete Member
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

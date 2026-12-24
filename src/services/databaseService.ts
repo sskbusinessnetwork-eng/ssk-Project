@@ -88,6 +88,7 @@ export const databaseService = {
       await deleteDoc(doc(db, path, id));
     } catch (error) {
       console.error('Database delete error:', error);
+      throw error;
     }
   },
 

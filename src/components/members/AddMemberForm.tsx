@@ -14,6 +14,9 @@ import {
   formatDateForInputYMD,
   getTodayISTYMD,
 } from '../../utils/memberStatus';
+import { isChapterLeaderRole } from '../../utils/authUtils';
+import { subscriptionService } from '../../services/subscriptionService';
+import { invalidateDirectoryCache } from '../../utils/directoryCache';
 
 export function AddMemberForm() {
   const { profile } = useAuth();
@@ -124,7 +127,7 @@ export function AddMemberForm() {
       // Fetch the logged-in Chapter Admin's profile from the database to guarantee it is secure and authentic
       const { data: adminProfile, error: profileErr } = await supabase
         .from('users')
-        .select('chapter_id, chapter_name, role, name')
+        .select('chapter_id, chapter_name, role, position, name')
         .eq('id', adminId)
         .single();
 
@@ -133,8 +136,8 @@ export function AddMemberForm() {
       }
 
       // Enforce security role check
-      if (adminProfile.role !== 'CHAPTER_ADMIN') {
-        throw new Error('Unauthorized. Only Chapter Admins are allowed to create regular members.');
+      if (!isChapterLeaderRole(adminProfile) && !isChapterLeaderRole(profile)) {
+        throw new Error('Unauthorized. Only Chapter Admins and Chapter Leaders are allowed to create regular members.');
       }
 
       const finalChapterId = adminProfile.chapter_id;
@@ -195,12 +198,14 @@ export function AddMemberForm() {
         .eq('chapter_id', finalChapterId)
         .eq('role', 'CHAPTER_ADMIN')
         .limit(1)
-        .single();
+        .maybeSingle();
       
       if (chapterAdminUser) {
         actualChapterAdminId = chapterAdminUser.id;
         actualChapterAdminName = chapterAdminUser.name || 'Chapter Admin';
       }
+
+      const syncedSub = buildSyncedSubscriptionPayload(formData.subscriptionStart, formData.subscriptionEnd);
 
       // 3. Create User Profile
       const newMember = {
@@ -213,7 +218,7 @@ export function AddMemberForm() {
         chapter_name: finalChapterName,
         chapterName: finalChapterName,
         role: 'MEMBER',
-        position: 'member' as any, // translates to 'Associate Member' in display
+        position: 'member' as any,
         status: 'ACTIVE',
         membershipStatus: 'ACTIVE' as any,
         account_status: 'ACTIVE',
@@ -221,21 +226,36 @@ export function AddMemberForm() {
         disabled: false,
         deleted: false,
         blocked: false,
-        password: formData.password,
-        ...buildSyncedSubscriptionPayload(formData.subscriptionStart, formData.subscriptionEnd),
+        password: bcrypt.hashSync(formData.password, 10),
+        ...syncedSub,
         password_changed: false,
         passwordChanged: false,
         must_change_password: true,
         mustChangePassword: true,
         admin_id: actualChapterAdminId,
         adminId: actualChapterAdminId,
-        created_by: actualChapterAdminId,
+        created_by: adminId,
         createdByName: actualChapterAdminName,
         createdAt: new Date().toISOString()
       };
 
       const res = await addDoc(collection(db, 'users'), newMember);
+      if (res?.id) {
+        await subscriptionService.upsertSubscription({
+          user_id: res.id,
+          member_name: newMember.name,
+          chapter_id: finalChapterId,
+          chapter_name: finalChapterName,
+          position_name: 'Member',
+          subscription_start: syncedSub.subscription_start,
+          subscription_end: syncedSub.subscription_end,
+          membership_status: syncedSub.subscriptionStatus,
+          account_status: 'Active',
+          created_by: adminId
+        });
+      }
       invalidateDocsCache('users');
+      invalidateDirectoryCache();
 
       // 5. Setup Success Popup data
       setCreatedMemberData({
