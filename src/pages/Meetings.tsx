@@ -8,9 +8,11 @@ import {
   XCircle, 
   UserPlus, 
   Clock, 
+  ChevronLeft,
   ChevronRight,
   ChevronDown,
   ChevronUp,
+  Loader2,
   Users,
   MapPin,
   FileText,
@@ -43,7 +45,7 @@ import { databaseService } from '../services/databaseService';
 import { walletService } from '../services/walletService';
 import { Meeting, UserProfile, AttendanceStatus } from '../types';
 import { fetchWithTimeout } from '../utils/directoryCache';
-import { where, orderBy, limit, normalizeMeetingRecord } from '../lib/database';
+import { where, orderBy, limit, normalizeMeetingRecord, keysToCamel } from '../lib/database';
 import { startOfWeek, endOfWeek, isSameDay, addDays, addWeeks, addMonths, setDate, isAfter, startOfDay, isBefore, isValid } from 'date-fns';
 import { safeFormat as format } from '../utils/dateUtils';
 import { cn } from '../lib/utils';
@@ -730,6 +732,161 @@ export function Meetings() {
 
   const userChapId = profile?.chapter_id || (profile as any)?.chapterId;
   const activeChapterId = isMasterAdmin ? selectedAdminId : userChapId;
+
+  // --- Admin Backend Pagination State (Chapter Admin & Master Admin) ---
+  const ADMIN_PAGE_SIZE = 10;
+  const [adminUpcomingExpanded, setAdminUpcomingExpanded] = useState(false);
+  const [adminUpcomingPage, setAdminUpcomingPage] = useState(1);
+  const [adminUpcomingItems, setAdminUpcomingItems] = useState<Meeting[]>([]);
+  const [adminUpcomingTotal, setAdminUpcomingTotal] = useState(0);
+  const [adminUpcomingTotalPages, setAdminUpcomingTotalPages] = useState(0);
+  const [adminUpcomingLoading, setAdminUpcomingLoading] = useState(false);
+  const [adminUpcomingError, setAdminUpcomingError] = useState<string | null>(null);
+
+  const [adminHistoryExpanded, setAdminHistoryExpanded] = useState(false);
+  const [adminHistoryPage, setAdminHistoryPage] = useState(1);
+  const [adminHistoryItems, setAdminHistoryItems] = useState<Meeting[]>([]);
+  const [adminHistoryTotal, setAdminHistoryTotal] = useState(0);
+  const [adminHistoryTotalPages, setAdminHistoryTotalPages] = useState(0);
+  const [adminHistoryAttendedCount, setAdminHistoryAttendedCount] = useState(0);
+  const [adminHistoryLoading, setAdminHistoryLoading] = useState(false);
+  const [adminHistoryError, setAdminHistoryError] = useState<string | null>(null);
+
+  const adminCallerId = String(profile?.uid || profile?.id || '').trim();
+  const adminUpcomingReqRef = useRef(0);
+  const adminHistoryReqRef = useRef(0);
+
+  const fetchAdminPaginatedMeetings = useCallback(
+    async (section: 'upcoming' | 'history', targetPage: number, isExpanded: boolean) => {
+      if (isMemberUpcomingView || !adminCallerId) return;
+      const effectiveLimit = isExpanded ? ADMIN_PAGE_SIZE : 1;
+      const effectivePage = isExpanded ? Math.max(1, targetPage) : 1;
+      const reqId = section === 'upcoming'
+        ? ++adminUpcomingReqRef.current
+        : ++adminHistoryReqRef.current;
+
+      if (section === 'upcoming') {
+        setAdminUpcomingLoading(true);
+        setAdminUpcomingError(null);
+      } else {
+        setAdminHistoryLoading(true);
+        setAdminHistoryError(null);
+      }
+
+      try {
+        const params = new URLSearchParams({
+          section,
+          page: String(effectivePage),
+          limit: String(effectiveLimit),
+          callerId: adminCallerId
+        });
+        if (isMasterAdmin && selectedAdminId) {
+          params.set('chapterId', selectedAdminId);
+        } else if (!isMasterAdmin && userChapId) {
+          params.set('chapterId', String(userChapId));
+        }
+
+        const resp = await fetchWithTimeout(`/api/meetings/paginated?${params.toString()}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' }
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.success) {
+          throw new Error(data?.message || data?.error || 'Unable to load meetings.');
+        }
+
+        // Ignore stale out-of-order responses
+        const activeReqId = section === 'upcoming'
+          ? adminUpcomingReqRef.current
+          : adminHistoryReqRef.current;
+        if (reqId !== activeReqId) return;
+
+        const normalizedItems: Meeting[] = Array.isArray(data.items)
+          ? data.items.map((row: any) => normalizeMeetingRecord(keysToCamel(row)))
+          : [];
+        const total = Number(data.total || 0);
+        const totalPagesForTen = total > 0 ? Math.ceil(total / ADMIN_PAGE_SIZE) : 0;
+
+        if (section === 'upcoming') {
+          setAdminUpcomingItems(normalizedItems);
+          setAdminUpcomingTotal(total);
+          setAdminUpcomingTotalPages(totalPagesForTen);
+        } else {
+          setAdminHistoryItems(normalizedItems);
+          setAdminHistoryTotal(total);
+          setAdminHistoryTotalPages(totalPagesForTen);
+          if (typeof data.attendedCount === 'number') {
+            setAdminHistoryAttendedCount(data.attendedCount);
+          }
+        }
+      } catch (err: any) {
+        const activeReqId = section === 'upcoming'
+          ? adminUpcomingReqRef.current
+          : adminHistoryReqRef.current;
+        if (reqId !== activeReqId) return;
+
+        const msg = err?.message || 'Unable to load meetings. Please try again.';
+        if (section === 'upcoming') {
+          setAdminUpcomingError(msg);
+        } else {
+          setAdminHistoryError(msg);
+        }
+      } finally {
+        const activeReqId = section === 'upcoming'
+          ? adminUpcomingReqRef.current
+          : adminHistoryReqRef.current;
+        if (reqId === activeReqId) {
+          if (section === 'upcoming') {
+            setAdminUpcomingLoading(false);
+          } else {
+            setAdminHistoryLoading(false);
+          }
+        }
+      }
+    },
+    [isMemberUpcomingView, adminCallerId, isMasterAdmin, selectedAdminId, userChapId]
+  );
+
+  // Reset admin pagination state when chapter filter or account changes
+  useEffect(() => {
+    if (isMemberUpcomingView) return;
+    setAdminUpcomingExpanded(false);
+    setAdminUpcomingPage(1);
+    setAdminHistoryExpanded(false);
+    setAdminHistoryPage(1);
+  }, [isMemberUpcomingView, adminCallerId, selectedAdminId, userChapId]);
+
+  useEffect(() => {
+    if (isMemberUpcomingView || !adminCallerId) return;
+    fetchAdminPaginatedMeetings('upcoming', adminUpcomingPage, adminUpcomingExpanded);
+  }, [isMemberUpcomingView, adminCallerId, adminUpcomingPage, adminUpcomingExpanded, fetchAdminPaginatedMeetings]);
+
+  useEffect(() => {
+    if (isMemberUpcomingView || !adminCallerId) return;
+    fetchAdminPaginatedMeetings('history', adminHistoryPage, adminHistoryExpanded);
+  }, [isMemberUpcomingView, adminCallerId, adminHistoryPage, adminHistoryExpanded, fetchAdminPaginatedMeetings]);
+
+  useEffect(() => {
+    if (isMemberUpcomingView || !adminCallerId) return;
+    const handleMeetingsRefresh = () => {
+      fetchAdminPaginatedMeetings('upcoming', adminUpcomingPage, adminUpcomingExpanded);
+      fetchAdminPaginatedMeetings('history', adminHistoryPage, adminHistoryExpanded);
+    };
+    window.addEventListener('meetings-updated', handleMeetingsRefresh);
+    window.addEventListener('dashboard-refresh', handleMeetingsRefresh);
+    return () => {
+      window.removeEventListener('meetings-updated', handleMeetingsRefresh);
+      window.removeEventListener('dashboard-refresh', handleMeetingsRefresh);
+    };
+  }, [
+    isMemberUpcomingView,
+    adminCallerId,
+    adminUpcomingPage,
+    adminUpcomingExpanded,
+    adminHistoryPage,
+    adminHistoryExpanded,
+    fetchAdminPaginatedMeetings
+  ]);
 
   // --- 3. Helper Functions ---
   const getChapterName = (m: Meeting): string => {
@@ -2809,10 +2966,10 @@ export function Meetings() {
 
   const displayedUpcomingMeetings = React.useMemo(() => {
     if (!isMemberUpcomingView) {
-      return paginatedUpcomingTableMeetings;
+      return adminUpcomingItems;
     }
     return getMemberUpcomingMeetingsDisplay(memberUpcomingMeetings, isMemberUpcomingExpanded);
-  }, [isMemberUpcomingView, isMemberUpcomingExpanded, memberUpcomingMeetings, paginatedUpcomingTableMeetings]);
+  }, [isMemberUpcomingView, isMemberUpcomingExpanded, memberUpcomingMeetings, adminUpcomingItems]);
 
   const configuredModalMeetingAmt = useMemo(() => {
     if (tempMeetingAmount !== '' && tempMeetingAmount !== undefined) {
@@ -3607,9 +3764,9 @@ export function Meetings() {
       generatedBy: profile?.name || profile?.displayName || 'Member',
       orientation: 'landscape',
       summary: [
-        { label: 'Total Meetings', value: scopedMeetings.length },
-        { label: 'Upcoming / Pending', value: upcomingTableMeetings.length },
-        { label: 'Completed', value: completedMeetings.length }
+        { label: 'Total Meetings', value: isMemberUpcomingView ? scopedMeetings.length : (adminUpcomingTotal + adminHistoryTotal) },
+        { label: 'Upcoming / Pending', value: isMemberUpcomingView ? upcomingTableMeetings.length : adminUpcomingTotal },
+        { label: 'Completed', value: isMemberUpcomingView ? completedMeetings.length : adminHistoryTotal }
       ],
       sections: [
         {
@@ -4052,12 +4209,34 @@ export function Meetings() {
             <div className="flex items-center gap-2">
               <div className="w-1.5 h-6 bg-primary rounded-full" />
               <h2 className="text-sm font-bold text-white uppercase tracking-widest font-display">
-                Upcoming &amp; Pending Meetings {upcomingTableMeetings.length > 0 ? `(${upcomingTableMeetings.length})` : ''}
+                Upcoming &amp; Pending Meetings {(isMemberUpcomingView ? upcomingTableMeetings.length : adminUpcomingTotal) > 0 ? `(${isMemberUpcomingView ? upcomingTableMeetings.length : adminUpcomingTotal})` : ''}
               </h2>
             </div>
+            {!isMemberUpcomingView && adminUpcomingLoading && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-neutral-400">
+                <Loader2 size={13} className="animate-spin text-primary" />
+                Loading...
+              </span>
+            )}
           </div>
 
-          {upcomingTableMeetings.length > 0 ? (
+          {!isMemberUpcomingView && adminUpcomingError ? (
+            <div className="p-6 text-center bg-[#111827] rounded-[20px] border border-red-500/20 space-y-3">
+              <p className="text-xs font-semibold text-red-400">{adminUpcomingError}</p>
+              <button
+                type="button"
+                onClick={() => fetchAdminPaginatedMeetings('upcoming', adminUpcomingPage, adminUpcomingExpanded)}
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-white text-xs font-bold uppercase tracking-wider border border-white/10 transition-colors cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : !isMemberUpcomingView && adminUpcomingLoading && displayedUpcomingMeetings.length === 0 ? (
+            <div className="p-8 text-center bg-[#111827] rounded-[20px] border border-white/5 flex items-center justify-center gap-2 text-xs text-neutral-400 font-medium">
+              <Loader2 size={16} className="animate-spin text-primary" />
+              Loading upcoming meetings...
+            </div>
+          ) : displayedUpcomingMeetings.length > 0 ? (
             <div className="w-full space-y-4">
               <div className="flex flex-col gap-3 sm:gap-4 w-full">
               {displayedUpcomingMeetings.map((meeting) => {
@@ -4209,34 +4388,70 @@ export function Meetings() {
                 </div>
               )}
 
-              {/* Pagination (Admins Only) */}
-              {!isMemberUpcomingView && totalUpcomingPages > 1 && (
-                <div className="border-t border-white/5 px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#151C2E]/30">
-                  <span className="text-[11px] text-neutral-400">
-                    Showing {(upcomingPage - 1) * upcomingPerPage + 1} to {Math.min(upcomingPage * upcomingPerPage, upcomingTableMeetings.length)} of {upcomingTableMeetings.length} meetings
-                  </span>
-                  
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => setUpcomingPage(p => Math.max(1, p - 1))}
-                      disabled={upcomingPage === 1}
-                      className="px-2 py-1 text-[11px] font-medium text-white bg-[#151C2E] border border-white/10 rounded-[6px] hover:bg-white/5 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                    >
-                      Previous
-                    </button>
-                    
-                    <span className="px-2 py-1 text-[11px] font-bold text-white bg-primary/20 border border-primary/30 rounded-[6px]">
-                      {upcomingPage}
-                    </span>
+              {/* View More / Pagination (Chapter Admin & Master Admin Only) */}
+              {!isMemberUpcomingView && !adminUpcomingExpanded && adminUpcomingTotal > 1 && (
+                <div className="flex justify-center sm:justify-start pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminUpcomingPage(1);
+                      setAdminUpcomingExpanded(true);
+                    }}
+                    disabled={adminUpcomingLoading}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#151C2E] hover:bg-[#1C2538] text-white border border-white/10 hover:border-primary/40 text-xs font-bold uppercase tracking-wider transition-all cursor-pointer shadow-sm disabled:opacity-50"
+                  >
+                    <ChevronDown size={15} className="text-primary" />
+                    <span>View More ({adminUpcomingTotal - 1} more)</span>
+                  </button>
+                </div>
+              )}
 
+              {!isMemberUpcomingView && adminUpcomingExpanded && (
+                <div className="border-t border-white/5 px-3 sm:px-4 py-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#151C2E]/40">
+                  <div className="flex items-center justify-between sm:justify-start gap-3">
+                    <span className="text-[11px] text-neutral-400">
+                      Showing {adminUpcomingTotal > 0 ? (adminUpcomingPage - 1) * ADMIN_PAGE_SIZE + 1 : 0} to {Math.min(adminUpcomingPage * ADMIN_PAGE_SIZE, adminUpcomingTotal)} of {adminUpcomingTotal} meetings
+                    </span>
                     <button
-                      onClick={() => setUpcomingPage(p => Math.min(totalUpcomingPages, p + 1))}
-                      disabled={upcomingPage === totalUpcomingPages}
-                      className="px-2 py-1 text-[11px] font-medium text-white bg-[#151C2E] border border-white/10 rounded-[6px] hover:bg-white/5 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                      type="button"
+                      onClick={() => {
+                        setAdminUpcomingExpanded(false);
+                        setAdminUpcomingPage(1);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg transition-colors cursor-pointer"
                     >
-                      Next
+                      <ChevronUp size={13} className="text-primary" />
+                      View Less
                     </button>
                   </div>
+
+                  {adminUpcomingTotalPages > 1 && (
+                    <div className="flex items-center justify-center sm:justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setAdminUpcomingPage(p => Math.max(1, p - 1))}
+                        disabled={adminUpcomingPage <= 1 || adminUpcomingLoading}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-[#151C2E] border border-white/10 rounded-lg hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        <ChevronLeft size={14} />
+                        Previous
+                      </button>
+
+                      <span className="px-3 py-1.5 text-[11px] font-bold text-white bg-primary/20 border border-primary/30 rounded-lg whitespace-nowrap">
+                        Page {adminUpcomingPage} of {adminUpcomingTotalPages}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => setAdminUpcomingPage(p => Math.min(adminUpcomingTotalPages, p + 1))}
+                        disabled={adminUpcomingPage >= adminUpcomingTotalPages || adminUpcomingLoading}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-[#151C2E] border border-white/10 rounded-lg hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        Next
+                        <ChevronRight size={14} />
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -4259,9 +4474,19 @@ export function Meetings() {
 
         {/* 2. Meeting History */}
         <div className="space-y-4">
-          <div className="flex items-center gap-2 px-1">
-            <div className="w-1.5 h-6 bg-secondary rounded-full" />
-            <h2 className="text-sm font-bold text-white uppercase tracking-widest font-display">Meeting History</h2>
+          <div className="flex items-center justify-between px-1 flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <div className="w-1.5 h-6 bg-secondary rounded-full" />
+              <h2 className="text-sm font-bold text-white uppercase tracking-widest font-display">
+                Meeting History {!isMemberUpcomingView && adminHistoryTotal > 0 ? `(${adminHistoryTotal})` : ''}
+              </h2>
+            </div>
+            {!isMemberUpcomingView && adminHistoryLoading && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-neutral-400">
+                <Loader2 size={13} className="animate-spin text-primary" />
+                Loading...
+              </span>
+            )}
           </div>
 
           {!isMasterAdmin && (
@@ -4273,7 +4498,9 @@ export function Meetings() {
                 </div>
                 <div>
                   <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest mb-1">Total Meetings</p>
-                  <p className="text-2xl font-bold text-white tracking-tight">{completedMeetings.length}</p>
+                  <p className="text-2xl font-bold text-white tracking-tight">
+                    {isMemberUpcomingView ? completedMeetings.length : adminHistoryTotal}
+                  </p>
                   <p className="text-[9px] text-neutral-400 font-medium mt-1 uppercase tracking-wider">Completed / Cancelled</p>
                 </div>
               </div>
@@ -4290,13 +4517,15 @@ export function Meetings() {
                   <div>
                     <p className="text-[10px] font-bold text-neutral-400 uppercase tracking-widest mb-1">Attendance Count</p>
                     <p className="text-2xl font-bold text-white tracking-tight">
-                      {completedMeetings.filter(m => {
-                        if (isMeetingCancelled(m)) return false;
-                        const status = m.attendance?.[profile?.uid || ''];
-                        if (!status) return false;
-                        const uStatus = status.toUpperCase();
-                        return uStatus === 'PRESENT' || uStatus === 'YES' || uStatus === 'SUBSTITUTE' || uStatus === 'LATE';
-                      }).length}
+                      {isMemberUpcomingView
+                        ? completedMeetings.filter(m => {
+                            if (isMeetingCancelled(m)) return false;
+                            const status = m.attendance?.[profile?.uid || ''];
+                            if (!status) return false;
+                            const uStatus = status.toUpperCase();
+                            return uStatus === 'PRESENT' || uStatus === 'YES' || uStatus === 'SUBSTITUTE' || uStatus === 'LATE';
+                          }).length
+                        : adminHistoryAttendedCount}
                     </p>
                     <p className="text-[9px] text-neutral-400 font-medium mt-1 uppercase tracking-wider">Meetings Attended</p>
                   </div>
@@ -4309,9 +4538,26 @@ export function Meetings() {
           )}
 
           {/* Meeting History List */}
-          {completedMeetings.length > 0 ? (
-            <div className="bg-[#111827] rounded-[18px] border border-white/5 divide-y divide-white/5 overflow-hidden shadow-sm">
-              {completedMeetings.map((meeting) => {
+          {!isMemberUpcomingView && adminHistoryError ? (
+            <div className="p-6 text-center bg-[#111827] rounded-[20px] border border-red-500/20 space-y-3">
+              <p className="text-xs font-semibold text-red-400">{adminHistoryError}</p>
+              <button
+                type="button"
+                onClick={() => fetchAdminPaginatedMeetings('history', adminHistoryPage, adminHistoryExpanded)}
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-white text-xs font-bold uppercase tracking-wider border border-white/10 transition-colors cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : !isMemberUpcomingView && adminHistoryLoading && adminHistoryItems.length === 0 ? (
+            <div className="p-8 text-center bg-[#111827] rounded-[20px] border border-white/5 flex items-center justify-center gap-2 text-xs text-neutral-400 font-medium">
+              <Loader2 size={16} className="animate-spin text-primary" />
+              Loading meeting history...
+            </div>
+          ) : (isMemberUpcomingView ? completedMeetings : adminHistoryItems).length > 0 ? (
+            <div className="space-y-4">
+              <div className="bg-[#111827] rounded-[18px] border border-white/5 divide-y divide-white/5 overflow-hidden shadow-sm">
+                {(isMemberUpcomingView ? completedMeetings : adminHistoryItems).map((meeting) => {
                 const chapterName = getChapterName(meeting);
                 const meetingTitle = meeting.title || meeting.topic || `${chapterName} Meeting`;
                 const badge = getUserAttendanceBadge(meeting, profile?.uid || profile?.id);
@@ -4372,6 +4618,74 @@ export function Meetings() {
                   </div>
                 );
               })}
+              </div>
+
+              {/* View More / Pagination for Meeting History (Chapter Admin & Master Admin Only) */}
+              {!isMemberUpcomingView && !adminHistoryExpanded && adminHistoryTotal > 1 && (
+                <div className="flex justify-center sm:justify-start pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminHistoryPage(1);
+                      setAdminHistoryExpanded(true);
+                    }}
+                    disabled={adminHistoryLoading}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#151C2E] hover:bg-[#1C2538] text-white border border-white/10 hover:border-primary/40 text-xs font-bold uppercase tracking-wider transition-all cursor-pointer shadow-sm disabled:opacity-50"
+                  >
+                    <ChevronDown size={15} className="text-primary" />
+                    <span>View More ({adminHistoryTotal - 1} older)</span>
+                  </button>
+                </div>
+              )}
+
+              {!isMemberUpcomingView && adminHistoryExpanded && (
+                <div className="border-t border-white/5 px-3 sm:px-4 py-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#151C2E]/40">
+                  <div className="flex items-center justify-between sm:justify-start gap-3">
+                    <span className="text-[11px] text-neutral-400">
+                      Showing {adminHistoryTotal > 0 ? (adminHistoryPage - 1) * ADMIN_PAGE_SIZE + 1 : 0} to {Math.min(adminHistoryPage * ADMIN_PAGE_SIZE, adminHistoryTotal)} of {adminHistoryTotal} meetings
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminHistoryExpanded(false);
+                        setAdminHistoryPage(1);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <ChevronUp size={13} className="text-primary" />
+                      View Less
+                    </button>
+                  </div>
+
+                  {adminHistoryTotalPages > 1 && (
+                    <div className="flex items-center justify-center sm:justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setAdminHistoryPage(p => Math.max(1, p - 1))}
+                        disabled={adminHistoryPage <= 1 || adminHistoryLoading}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-[#151C2E] border border-white/10 rounded-lg hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        <ChevronLeft size={14} />
+                        Previous
+                      </button>
+
+                      <span className="px-3 py-1.5 text-[11px] font-bold text-white bg-primary/20 border border-primary/30 rounded-lg whitespace-nowrap">
+                        Page {adminHistoryPage} of {adminHistoryTotalPages}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => setAdminHistoryPage(p => Math.min(adminHistoryTotalPages, p + 1))}
+                        disabled={adminHistoryPage >= adminHistoryTotalPages || adminHistoryLoading}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-[#151C2E] border border-white/10 rounded-lg hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        Next
+                        <ChevronRight size={14} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-8 text-center bg-[#111827] rounded-[20px] border border-dashed border-white/5 text-neutral-400 text-xs font-medium">

@@ -2466,6 +2466,239 @@ async function startServer() {
     }
   });
 
+  // Paginated Meetings Endpoint (Chapter Admin & Master Admin)
+  app.get("/api/meetings/paginated", async (req, res) => {
+    try {
+      const sectionRaw = String(req.query.section || '').trim().toLowerCase();
+      if (sectionRaw !== 'upcoming' && sectionRaw !== 'history') {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid section parameter. Expected 'upcoming' or 'history'.",
+          error: "Invalid section parameter."
+        });
+      }
+
+      const rawCallerId = String(req.query.callerId || req.headers['x-caller-id'] || '').trim();
+      if (!rawCallerId || rawCallerId.length > 128) {
+        return res.status(403).json({
+          success: false,
+          message: "Unauthorized request: missing or invalid caller identity.",
+          error: "Unauthorized user account."
+        });
+      }
+
+      const parsedPage = Number.parseInt(String(req.query.page ?? '1'), 10);
+      const parsedLimit = Number.parseInt(String(req.query.limit ?? '10'), 10);
+      const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1;
+      const limit = Number.isFinite(parsedLimit) ? Math.min(50, Math.max(1, parsedLimit)) : 10;
+      const requestedChapterId = String(req.query.chapterId || '').trim();
+      const rawSearch = String(req.query.search || '').trim().slice(0, 100);
+      const safeSearch = rawSearch.replace(/[^a-zA-Z0-9\s\-_.]/g, ' ').replace(/\s+/g, ' ').trim();
+
+      // Lookup caller using parameterized equality queries (avoid filter string interpolation)
+      let caller: any = null;
+      const { data: userById } = await adminSupabase
+        .from('users')
+        .select('*')
+        .eq('id', rawCallerId)
+        .maybeSingle();
+      caller = userById;
+
+      if (!caller) {
+        const { data: userByUid } = await adminSupabase
+          .from('users')
+          .select('*')
+          .eq('uid', rawCallerId)
+          .maybeSingle();
+        caller = userByUid;
+      }
+
+      if (!caller) {
+        const { data: ma } = await adminSupabase
+          .from('master_admins')
+          .select('*')
+          .eq('id', rawCallerId)
+          .maybeSingle();
+        if (ma) {
+          caller = {
+            ...ma,
+            uid: ma.id,
+            name: ma.full_name || 'Master Admin',
+            role: 'MASTER_ADMIN',
+            position: 'master_admin'
+          };
+        }
+      }
+
+      if (!caller) {
+        return res.status(403).json({
+          success: false,
+          message: "Unauthorized user account.",
+          error: "Unauthorized user account."
+        });
+      }
+
+      const role = String(caller.role || '').trim().toUpperCase();
+      const pos = String(caller.position || caller.chapter_position || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_');
+      const isMaster = role === 'MASTER_ADMIN';
+      const isAuthorized =
+        isMaster ||
+        role === 'CHAPTER_ADMIN' ||
+        role === 'ADMIN' ||
+        pos === 'chapter_admin' ||
+        pos === 'president' ||
+        pos === 'vice_president' ||
+        pos === 'treasurer' ||
+        pos === 'secretary' ||
+        pos === 'coordinator';
+
+      if (!isAuthorized) {
+        return res.status(403).json({
+          success: false,
+          message: "Only Chapter Admin or Master Admin can access paginated meeting listings.",
+          error: "Permission denied."
+        });
+      }
+
+      let effectiveChapterId = '';
+      if (isMaster) {
+        effectiveChapterId = requestedChapterId;
+      } else {
+        const callerChapId = String(caller.chapter_id || caller.chapterId || '').trim();
+        if (requestedChapterId && callerChapId && requestedChapterId !== callerChapId) {
+          return res.status(403).json({
+            success: false,
+            message: "You can only view meetings belonging to your own chapter.",
+            error: "Cross-chapter access denied."
+          });
+        }
+        if (!callerChapId) {
+          return res.json({
+            success: true,
+            section: sectionRaw,
+            items: [],
+            total: 0,
+            page,
+            limit,
+            totalPages: 0,
+            hasMore: false,
+            attendedCount: 0
+          });
+        }
+        effectiveChapterId = callerChapId;
+      }
+
+      const historyOrFilter =
+        'status.in.(COMPLETED,DONE,CANCELLED,CANCELED),is_completed.eq.true,is_cancelled.eq.true,member_notes->>__status.in.(COMPLETED,DONE,CANCELLED,CANCELED),member_notes->>__isCompleted.eq.true,member_notes->>__isCancelled.eq.true';
+
+      let query = adminSupabase
+        .from('meetings')
+        .select('*', { count: 'exact' });
+
+      if (effectiveChapterId) {
+        query = query.eq('chapter_id', effectiveChapterId);
+      }
+
+      if (sectionRaw === 'history') {
+        query = query
+          .or(historyOrFilter)
+          .order('date', { ascending: false })
+          .order('time', { ascending: false })
+          .order('id', { ascending: false });
+      } else {
+        query = query
+          .or('status.is.null,status.not.in.(COMPLETED,DONE,CANCELLED,CANCELED)')
+          .or('is_completed.is.null,is_completed.eq.false')
+          .or('is_cancelled.is.null,is_cancelled.eq.false')
+          .or('member_notes->>__status.is.null,member_notes->>__status.not.in.(COMPLETED,DONE,CANCELLED,CANCELED)')
+          .or('member_notes->>__isCompleted.is.null,member_notes->>__isCompleted.neq.true')
+          .or('member_notes->>__isCancelled.is.null,member_notes->>__isCancelled.neq.true')
+          .order('date', { ascending: true })
+          .order('time', { ascending: true })
+          .order('id', { ascending: true });
+      }
+
+      if (safeSearch) {
+        query = query.or(
+          `title.ilike.%${safeSearch}%,topic.ilike.%${safeSearch}%,location.ilike.%${safeSearch}%`
+        );
+      }
+
+      const offset = (page - 1) * limit;
+      const { data: rows, error: listErr, count } = await query.range(offset, offset + limit - 1);
+
+      if (listErr) {
+        console.error("PAGINATED MEETINGS ERROR:", listErr);
+        return res.status(500).json({
+          success: false,
+          message: "Failed to load meetings.",
+          error: listErr.message
+        });
+      }
+
+      const items = Array.isArray(rows) ? rows : [];
+      const total = typeof count === 'number' ? count : items.length;
+      const totalPages = total > 0 ? Math.ceil(total / limit) : 0;
+
+      let attendedCount: number | undefined = undefined;
+      if (sectionRaw === 'history' && !isMaster) {
+        let attQuery = adminSupabase
+          .from('meetings')
+          .select('attendance,status,is_cancelled,member_notes')
+          .or(historyOrFilter);
+        if (effectiveChapterId) {
+          attQuery = attQuery.eq('chapter_id', effectiveChapterId);
+        }
+        const { data: attRows } = await attQuery;
+        const callerKeys = [String(caller.uid || ''), String(caller.id || '')].filter(Boolean);
+        attendedCount = (attRows || []).filter((m: any) => {
+          const noteStatus = String(m.member_notes?.__status || '').trim().toUpperCase();
+          const st = String(noteStatus || m.status || '').trim().toUpperCase();
+          if (
+            st === 'CANCELLED' ||
+            st === 'CANCELED' ||
+            m.is_cancelled === true ||
+            m.member_notes?.__isCancelled === true
+          ) {
+            return false;
+          }
+          const attObj = m.attendance && typeof m.attendance === 'object' ? m.attendance : {};
+          const noteAtt =
+            m.member_notes?.__attendance && typeof m.member_notes.__attendance === 'object'
+              ? m.member_notes.__attendance
+              : {};
+          const merged = { ...attObj, ...noteAtt };
+          return callerKeys.some((k) => {
+            const val = String(merged[k] || '').trim().toUpperCase();
+            return val === 'PRESENT' || val === 'YES' || val === 'SUBSTITUTE' || val === 'LATE';
+          });
+        }).length;
+      }
+
+      return res.json({
+        success: true,
+        section: sectionRaw,
+        items,
+        total,
+        page,
+        limit,
+        totalPages,
+        hasMore: page < totalPages,
+        ...(attendedCount !== undefined ? { attendedCount } : {})
+      });
+    } catch (err: any) {
+      console.error("PAGINATED MEETINGS EXCEPTION:", err);
+      return res.status(500).json({
+        success: false,
+        message: "Internal server error while loading meetings.",
+        error: err?.message || "Server error"
+      });
+    }
+  });
+
   // Dedicated AI Agent and SEO Endpoints (guaranteed text/xml delivery without SPA redirect)
   const servePublicFile = (reqFileName: string, contentType: string) => {
     return (_req: express.Request, res: express.Response) => {
